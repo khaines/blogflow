@@ -1,6 +1,6 @@
 version: 2
 updates:
-  - package-ecosystem: "gomod"
+  - package-ecosystem: "cargo"
     directory: "/"
     schedule:
       interval: "weekly"
@@ -15,13 +15,8 @@ updates:
     groups:
       opentelemetry:
         patterns:
-          - "go.opentelemetry.io/**"
-      golang-x:
-        patterns:
-          - "golang.org/x/**"
-      google:
-        patterns:
-          - "google.golang.org/**"
+          - "opentelemetry*"
+          - "tonic"
 
   - package-ecosystem: "github-actions"
     directory: "/"

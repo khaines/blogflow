@@ -3,23 +3,24 @@
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 DATE    ?= $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
-LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.date=$(DATE)
+BUILD_ENV := BLOGFLOW_VERSION=$(VERSION) BLOGFLOW_COMMIT=$(COMMIT) BLOGFLOW_DATE=$(DATE)
 
 ## build: Compile blogflow binary
 build:
-	go build -trimpath -ldflags="$(LDFLAGS)" -o bin/blogflow ./cmd/blogflow
+	$(BUILD_ENV) cargo build --release -p blogflow-cli
+	mkdir -p bin && cp target/release/blogflow bin/blogflow
 
-## test: Run unit tests with race detector
+## test: Run unit tests
 test:
-	go test -v -count=1 -race ./...
+	cargo test --workspace
 
-## lint: Run golangci-lint static analysis
+## lint: Run clippy static analysis
 lint:
-	golangci-lint run ./...
+	cargo clippy --workspace --all-targets -- -D warnings
 
-## fmt: Format Go source files
+## fmt: Format Rust source files
 fmt:
-	gofumpt -w .
+	cargo fmt --all
 
 ## docker: Build Docker image
 docker:
@@ -85,8 +86,8 @@ e2e:
 
 ## clean: Remove build artifacts
 clean:
-	rm -rf bin/ dist/ public/ coverage.out coverage.html
-	go clean -cache -testcache
+	rm -rf bin/ dist/ public/
+	cargo clean
 
 ## docs-site: Run the documentation site locally using BlogFlow
 docs-site: build

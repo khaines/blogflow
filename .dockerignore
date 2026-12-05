@@ -5,3 +5,32 @@ hack/
 .github/
 .claude/
 data/
+
+# Rust build artifacts
+/target/
+/bin/
+
+# IDE
+.vscode/settings.json
+.vscode/launch.json
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Docker
+docker-compose.override.yml
+
+# Content (user-provided, not committed to engine repo)
+/data/
+
+# Compiled ARM templates (generated from Bicep)
+deploy/azure/**/*.json
+!deploy/azure/parameters/*.json

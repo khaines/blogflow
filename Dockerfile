@@ -1,15 +1,23 @@
-# Build stage
-FROM golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS build
+# Build stage — cargo workspace, static musl ELF
+# The rustup-managed toolchain is pinned by .rust-toolchain.toml.
+FROM rust:1.100.1-slim-bookworm AS build
 ARG VERSION=dev
 ARG COMMIT=unknown
 ARG DATE=unknown
+ENV BLOGFLOW_VERSION=${VERSION} \
+    BLOGFLOW_COMMIT=${COMMIT} \
+    BLOGFLOW_DATE=${DATE}
 WORKDIR /src
-COPY go.mod go.sum* ./
-RUN go mod download
-COPY . .
-RUN CGO_ENABLED=0 go build -trimpath \
-    -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${DATE}" \
-    -o /app ./cmd/blogflow
+# Vendored libgit2 (git2 crate) needs a C toolchain for the musl target.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends musl-tools cmake \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup target add x86_64-unknown-linux-musl
+COPY Cargo.toml Cargo.lock .rust-toolchain.toml ./
+COPY crates ./crates
+COPY defaults ./defaults
+RUN cargo build --release --target x86_64-unknown-linux-musl \
+    && cp target/x86_64-unknown-linux-musl/release/blogflow /app
 
 # Runtime stage — distroless, rootless, no shell
 # gcr.io/distroless/static-debian12:nonroot

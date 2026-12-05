@@ -1,7 +1,7 @@
 # BlogFlow
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Go](https://img.shields.io/github/go-mod/go-version/khaines/blogflow)](go.mod)
+[![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](.rust-toolchain.toml)
 [![CI](https://github.com/khaines/blogflow/actions/workflows/ci.yml/badge.svg)](https://github.com/khaines/blogflow/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/khaines/blogflow)](https://github.com/khaines/blogflow/releases/latest)
 [![Container](https://img.shields.io/badge/container-%3C25MB-brightgreen)](https://github.com/khaines/blogflow/pkgs/container/blogflow)
@@ -10,7 +10,7 @@
 
 ## What Is BlogFlow?
 
-BlogFlow is a single-binary blog engine written in Go. It embeds a complete default theme, templates, and configuration — just add markdown. An overlay FS layers your content, config, and theme files over the embedded defaults, so you only override what you need. The container image ships under 25 MB on a distroless base with no shell and no package manager. Push markdown to a content repo and BlogFlow renders your site.
+BlogFlow is a single-binary blog engine written in Rust. It embeds a complete default theme, templates, and configuration — just add markdown. An overlay FS layers your content, config, and theme files over the embedded defaults, so you only override what you need. The container image ships under 25 MB on a distroless base with no shell and no package manager. Push markdown to a content repo and BlogFlow renders your site.
 
 ## Quick Start
 
@@ -32,9 +32,9 @@ docker run -p 8080:8080 \
 
 ### Core
 
-- **Overlay FS** — external files override embedded defaults via a layered `io/fs.FS`
-- **Goldmark renderer** — GitHub Flavored Markdown with tables, task lists, footnotes, and link sanitization
-- **Chroma syntax highlighting** — fenced code blocks rendered with CSS classes
+- **Overlay FS** — external files override embedded defaults via a layered filesystem interface
+- **comrak renderer** — GitHub Flavored Markdown with tables, task lists, footnotes, and link sanitization
+- **syntect syntax highlighting** — fenced code blocks rendered with CSS classes
 - **Render cache** — in-memory LRU with configurable TTL and max entries
 - **Atom / RSS feeds** — auto-generated at `/feed.xml` with configurable item count
 - **Sitemap** — auto-generated `sitemap.xml`
@@ -51,7 +51,7 @@ docker run -p 8080:8080 \
 
 | Strategy | Trigger | Best for |
 |---|---|---|
-| **watch** | fsnotify file events | Local development — instant reload |
+| **watch** | filesystem events | Local development — instant reload |
 | **webhook** | GitHub/GitLab push event (HMAC-SHA256) | Public sites — instant sync on push |
 | **sidecar** | git-sync symlink swap | Kubernetes — no inbound ingress needed |
 | **poll** | Periodic `git pull` on a timer | Multi-replica clusters without git-sync |
@@ -60,9 +60,9 @@ docker run -p 8080:8080 \
 
 - **Prometheus metrics** — `/metrics` endpoint with request counters, latencies, and overlay FS stats
 - **RED dashboard** — request rate, error rate, duration (p50/p95/p99) plus per-path breakdowns
-- **Grafana dashboard** — [pre-built JSON](examples/grafana/) with RED, HTTP detail, overlay FS, and Go runtime panels
+- **Grafana dashboard** — [pre-built JSON](examples/grafana/) with RED, HTTP detail, overlay FS, and runtime panels
 - **OpenTelemetry tracing and metrics** — opt-in via `OTEL_*` env vars; OTLP export to any compatible backend with zero overhead when disabled
-- **Structured logging** — `slog` JSON in production, text in `--dev` mode; includes request-ID, method, path, status, duration; `trace_id`/`span_id` injected when tracing is active
+- **Structured logging** — `key=value` text logs on stderr; includes request-ID, method, path, status, duration; `trace_id`/`span_id` injected when tracing is active
 - **Request-ID** — generated per-request with proxy-aware client IP detection
 
 ### Security
@@ -118,7 +118,7 @@ Four deployment patterns — same binary, different sync strategy:
 |---|---|---|
 | Local development | `watch` | [Deployment Guide § Pattern 1](docs/deployment-guide.md#pattern-1-local-development-watch) |
 | K8s git-sync sidecar | `sidecar` | [Deployment Guide § Pattern 2](docs/deployment-guide.md#pattern-2-kubernetes--git-sync-sidecar) |
-| K8s webhook + go-git | `webhook` | [Deployment Guide § Pattern 3](docs/deployment-guide.md#pattern-3-kubernetes--webhook--go-git-pull) |
+| K8s webhook + git2 | `webhook` | [Deployment Guide § Pattern 3](docs/deployment-guide.md#pattern-3-kubernetes--webhook--git2-pull) |
 | Docker / VM production | `webhook` | [Deployment Guide § Pattern 4](docs/deployment-guide.md#pattern-4-docker-production-webhook) |
 
 For full details — architecture diagrams, Helm values, auth setup — see the **[Deployment Guide](docs/deployment-guide.md)**.
@@ -158,15 +158,15 @@ Your markdown content here.
 
 ### Supported Markdown
 
-GitHub Flavored Markdown via Goldmark: tables, task lists, strikethrough, autolinks, footnotes, and fenced code blocks with syntax highlighting.
+GitHub Flavored Markdown via comrak: tables, task lists, strikethrough, autolinks, footnotes, and fenced code blocks with syntax highlighting.
 
 ## Development
 
 ```bash
 make build        # Compile binary to bin/blogflow
-make test         # Unit tests with race detector
-make lint         # golangci-lint static analysis
-make fmt          # Format with gofumpt
+make test         # Unit tests
+make lint         # clippy static analysis
+make fmt          # Format with rustfmt
 make docker       # Build container image
 make smoke-test   # Container smoke tests (health, feeds, metrics)
 make e2e          # Docker Compose end-to-end suite
@@ -185,17 +185,17 @@ graph TD
     classDef storage fill:#d97706,stroke:#b45309,color:#fff
 
     subgraph CLI
-        main["cmd/blogflow/main.go"]:::primary
+        main["blogflow-cli<br/>bootstrap · reload · healthcheck"]:::primary
     end
 
     subgraph Internal
-        config["internal/config<br/>YAML + env + defaults"]:::secondary
-        content["internal/content<br/>Scanner · front matter · Goldmark"]:::secondary
-        theme["internal/theme<br/>Templates · overlay FS"]:::secondary
-        server["internal/server<br/>Routes · middleware · handlers"]:::primary
-        overlayfs["internal/overlayfs<br/>io/fs.FS layering"]:::primary
-        gitops["internal/gitops<br/>watch · webhook · sidecar · poll"]:::secondary
-        envfile["internal/envfile<br/>_FILE secret loader"]:::secondary
+        config["blogflow-config<br/>YAML + env + defaults"]:::secondary
+        content["blogflow-content<br/>Scanner · front matter · comrak"]:::secondary
+        theme["blogflow-theme<br/>Templates · overlay FS"]:::secondary
+        server["blogflow-server<br/>Routes · middleware · handlers"]:::primary
+        overlayfs["blogflow-overlayfs<br/>layered filesystem"]:::primary
+        gitops["blogflow-gitops<br/>watch · webhook · sidecar · poll"]:::secondary
+        envfile["blogflow-envfile<br/>_FILE secret loader"]:::secondary
     end
 
     subgraph Embedded
@@ -221,7 +221,7 @@ External theme → External content → External config → Embedded defaults
 **Content pipeline**:
 
 ```
-Markdown → YAML front matter + Goldmark → Go html/template → Render cache → HTTP response
+Markdown → YAML front matter + comrak → Go-template-syntax renderer → Render cache → HTTP response
 ```
 
 Design documents and ADRs are in [`docs/engineering/design/`](docs/engineering/design/).

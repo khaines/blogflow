@@ -8,14 +8,14 @@ description: "How to deploy BlogFlow: local dev, K8s sidecar, K8s webhook, Docke
 # Deployment Guide
 
 > How to deploy BlogFlow in four patterns: local development, Kubernetes with
-> git-sync sidecar, Kubernetes with webhook + go-git, and Docker production.
+> git-sync sidecar, Kubernetes with webhook + git2, and Docker production.
 
 ## Table of Contents
 
 - [Overview](#overview)
 - [Pattern 1: Local Development (watch)](#pattern-1-local-development-watch)
 - [Pattern 2: Kubernetes — git-sync Sidecar](#pattern-2-kubernetes--git-sync-sidecar)
-- [Pattern 3: Kubernetes — Webhook + go-git Pull](#pattern-3-kubernetes--webhook--go-git-pull)
+- [Pattern 3: Kubernetes — Webhook + git2 Pull](#pattern-3-kubernetes--webhook--git2-pull)
 - [Pattern 4: Docker Production (Webhook)](#pattern-4-docker-production-webhook)
 - [Client IP resolution](#client-ip-resolution)
 - [Health & Readiness Endpoints](#health--readiness-endpoints)
@@ -33,7 +33,7 @@ Choose a deployment pattern based on your environment and update-latency needs:
 
 | Pattern | Strategy | Trigger | Latency | Replicas | Network requirement |
 |---|---|---|---|---|---|
-| Local dev | `watch` | fsnotify file events | Instant (< 1 s) | 1 | None |
+| Local dev | `watch` | filesystem watch events | Instant (< 1 s) | 1 | None |
 | K8s sidecar | `sidecar` | git-sync symlink swap | ≤ poll period (default 60 s) | 1+ (**recommended for HA**) | Egress to git remote |
 | K8s webhook | `webhook` | GitHub push webhook | Instant on push | 1 | Ingress (webhook) + egress (git clone) |
 | K8s webhook + poll | `webhook` | Webhook + `poll_interval` | Instant (1 pod) / up to `poll_interval` (others) | 2+ (if sidecar not possible) | Ingress (webhook) + egress (git clone) |
@@ -48,9 +48,9 @@ graph TD
     classDef success fill:#16a34a,stroke:#15803d,color:#fff
     classDef muted fill:#6b7280,stroke:#4b5563,color:#fff
 
-    Start{{Which environment?}}:::muted -->|Local / dev| P1["Pattern 1: watch<br/>(fsnotify)"]:::primary
+    Start{{Which environment?}}:::muted -->|Local / dev| P1["Pattern 1: watch<br/>(notify)"]:::primary
     Start -->|Kubernetes| K8s{{How many replicas?}}:::muted
-    Start -->|Docker / VM| P4["Pattern 4: Docker webhook<br/>(go-git pull)"]:::primary
+    Start -->|Docker / VM| P4["Pattern 4: Docker webhook<br/>(git2 pull)"]:::primary
 
     K8s -->|"1 replica"| Single{{Inbound webhook<br/>available?}}:::muted
     K8s -->|"2+ replicas (HA)"| P2["✅ Pattern 2: git-sync sidecar<br/>(recommended for HA)"]:::success
@@ -72,11 +72,11 @@ graph LR
     classDef storage fill:#d97706,stroke:#b45309,color:#fff
 
     Editor["✏️ Editor"]:::external -->|"writes .md"| Content["📁 ./content/"]:::storage
-    Content -->|"fsnotify<br/>file events"| BF["⚙️ BlogFlow<br/>(watch mode)"]:::primary
+    Content -->|"notify<br/>file events"| BF["⚙️ BlogFlow<br/>(watch mode)"]:::primary
     BF -->|"serves on :8080"| Browser["🌐 Browser"]:::external
 ```
 
-The `watch` strategy uses [fsnotify](https://github.com/fsnotify/fsnotify) to
+The `watch` strategy uses the [notify](https://github.com/notify-rs/notify) crate to
 recursively monitor content directories. Changes to `.md`, `.html`, `.css`, and
 `.yaml` files trigger a debounced content reload (500 ms window). Temporary
 files, swap files, and `.git` paths are ignored.
@@ -148,7 +148,7 @@ graph LR
 
     subgraph Pod ["☸ Kubernetes Pod"]
         GS["git-sync<br/>sidecar"]:::external -- "symlink swap" --> Vol[("Shared Volume<br/>/data/content")]:::storage
-        Vol -- "fsnotify<br/>detects swap" --> BF["BlogFlow<br/>(sidecar mode)"]:::primary
+        Vol -- "watcher<br/>detects swap" --> BF["BlogFlow<br/>(sidecar mode)"]:::primary
     end
 
     BF --> Svc["K8s Service<br/>:8080"]:::muted
@@ -158,7 +158,7 @@ graph LR
 sidecar container polls the git remote on a configurable interval (default
 60 s). When new commits are found, it clones them into a new directory and
 atomically swaps a symlink to point at the new content. BlogFlow's `sidecar`
-strategy watches `/data/content` with fsnotify and detects the symlink
+strategy watches `/data/content` for filesystem events and detects the symlink
 Create/Remove/Rename events, then triggers a debounced content reload.
 
 **Why choose this pattern:**
@@ -247,7 +247,7 @@ kubectl create configmap blogflow-config \
 | `content` | `emptyDir` | git-sync | BlogFlow (read-only mount) | Shared content via symlink swap |
 | `config` | `ConfigMap` | — | BlogFlow | `site.yaml` configuration |
 | `cache` | `emptyDir` | BlogFlow | BlogFlow | Rendered page cache (ephemeral) |
-| `tmp` | `emptyDir` (Memory) | BlogFlow | BlogFlow | Go temp files in RAM |
+| `tmp` | `emptyDir` (Memory) | BlogFlow | BlogFlow | Temp files in RAM |
 | `tmp-gitsync` | `emptyDir` (Memory) | git-sync | git-sync | git-sync temp files in RAM |
 
 The content volume is an `emptyDir` shared between both containers. git-sync
@@ -312,7 +312,7 @@ volumeMounts:
 
 ---
 
-## Pattern 3: Kubernetes — Webhook + go-git Pull
+## Pattern 3: Kubernetes — Webhook + git2 Pull
 
 ### Architecture
 
@@ -327,7 +327,7 @@ graph LR
     GH -->|"POST /api/webhook"| BF
 
     subgraph K8s ["☸ Kubernetes"]
-        BF["BlogFlow<br/>(webhook mode)"]:::primary -->|"go-git<br/>clone/pull"| Vol[("Content Volume<br/>/data/content")]:::storage
+        BF["BlogFlow<br/>(webhook mode)"]:::primary -->|"git2<br/>clone/pull"| Vol[("Content Volume<br/>/data/content")]:::storage
         Vol -->|"re-scan<br/>& reload"| BF
     end
 
@@ -336,7 +336,7 @@ graph LR
 
 **How it works:** GitHub sends a push webhook to BlogFlow's `/api/webhook`
 endpoint. BlogFlow validates the HMAC-SHA256 signature, checks the branch
-filter, and then uses [go-git](https://github.com/go-git/go-git) to clone
+filter, and then uses [git2](https://github.com/libgit2/git2rs) (libgit2) to clone
 (first time) or pull (subsequent) the content repository to a read-write
 volume. Content is reloaded immediately after pull completes.
 
@@ -351,7 +351,7 @@ sequenceDiagram
     GH->>BF: POST /api/webhook<br/>(X-Hub-Signature-256)
     BF->>BF: Validate HMAC-SHA256
     BF->>BF: Check branch filter
-    BF->>Repo: go-git pull (or clone)
+    BF->>Repo: git2 pull (or clone)
     Repo-->>BF: Content
     BF->>BF: Re-scan & reload content
     BF-->>GH: 200 OK
@@ -360,7 +360,7 @@ sequenceDiagram
 **Why choose this pattern:**
 - Instant updates — no polling delay
 - Single container — simpler than the sidecar pattern
-- BlogFlow manages git directly via go-git (shallow clone, single-branch)
+- BlogFlow manages git directly via git2/libgit2 (shallow clone, single-branch)
 
 **Trade-offs:**
 - Requires inbound webhook access (Ingress must expose `/api/webhook`)
@@ -403,7 +403,7 @@ for the full Deployment):
 
           volumeMounts:
             - name: content
-              mountPath: /data/content       # read-write — go-git pulls here
+              mountPath: /data/content       # read-write — git2 pulls here
             - name: config
               mountPath: /data/config
               readOnly: true
@@ -483,19 +483,19 @@ curl -s -X POST \
 
 | Volume | Type | Access | Purpose |
 |---|---|---|---|
-| `content` | PVC (`ReadWriteOnce`) | Read-write | go-git clone/pull target |
+| `content` | PVC (`ReadWriteOnce`) | Read-write | git2 clone/pull target |
 | `config` | `ConfigMap` | Read-only | `site.yaml` |
 | `cache` | `emptyDir` | Read-write | Rendered page cache |
 | `tmp` | `emptyDir` (Memory) | Read-write | Temp files in RAM |
 
 The content volume uses a PVC (not `emptyDir`) so that cloned content survives
-pod restarts. On startup, go-git detects the existing `.git` directory and
+pod restarts. On startup, the git client detects the existing `.git` directory and
 pulls instead of re-cloning. If the pull fails (e.g., shallow clone corruption),
 it falls back to a full re-clone automatically.
 
 ### Authentication setup
 
-BlogFlow's go-git puller needs credentials to access private content repos.
+BlogFlow's git puller needs credentials to access private content repos.
 Credentials are loaded from environment variables at startup.
 
 **Option A: Personal Access Token (PAT) or GitHub App installation token**
@@ -505,7 +505,7 @@ Credentials are loaded from environment variables at startup.
 BLOGFLOW_GIT_TOKEN=ghp_YourTokenHere
 ```
 
-go-git uses this as `x-access-token` basic auth (GitHub convention).
+The git client uses this as `x-access-token` basic auth (GitHub convention).
 
 > **Credentials in the repo URL:** prefer `BLOGFLOW_GIT_TOKEN` over
 > embedding credentials in `BLOGFLOW_SYNC_REPO`
@@ -690,7 +690,7 @@ For **single-replica** deployments, webhook is the best choice:
 - **Simpler** — no sidecar container needed; BlogFlow handles git directly.
 - The single-replica problem (only one pod gets the webhook) does not apply.
 
-See the [webhook pattern above](#pattern-3-kubernetes--webhook--go-git-pull)
+See the [webhook pattern above](#pattern-3-kubernetes--webhook--git2-pull)
 for full setup instructions.
 
 ---
@@ -761,14 +761,14 @@ graph LR
     GH -->|"POST /api/webhook"| BF
 
     subgraph Docker ["🐳 Docker Host"]
-        BF["BlogFlow<br/>(Docker)"]:::primary -->|"go-git pull"| Vol[("Named Volume<br/>blogflow-content")]:::storage
+        BF["BlogFlow<br/>(Docker)"]:::primary -->|"git2 pull"| Vol[("Named Volume<br/>blogflow-content")]:::storage
         Vol -->|"re-scan<br/>& reload"| BF
     end
 
     BF -->|":8080"| Proxy["Reverse Proxy<br/>(TLS)"]:::muted
 ```
 
-This is the same webhook + go-git pull pattern as Pattern 3, but deployed with
+This is the same webhook + git2 pull pattern as Pattern 3, but deployed with
 docker compose instead of Kubernetes.
 
 ### docker-compose.yml
@@ -781,7 +781,7 @@ services:
     ports:
       - "8080:8080"
     volumes:
-      - blogflow-content:/data/content        # persistent R/W volume for go-git
+      - blogflow-content:/data/content        # persistent R/W volume for git2
       - ./config:/data/config:ro              # site.yaml
     environment:
       - BLOGFLOW_SYNC_STRATEGY=webhook
@@ -920,13 +920,13 @@ Follow the same steps as [Pattern 3](#github-webhook-setup):
 
 | Volume | Type | Access | Purpose |
 |---|---|---|---|
-| `blogflow-content` | Named Docker volume | Read-write | go-git clone/pull target; persists across restarts |
+| `blogflow-content` | Named Docker volume | Read-write | git2 clone/pull target; persists across restarts |
 | `./config` | Bind mount | Read-only | `site.yaml` |
 | `/tmp` (tmpfs) | tmpfs | Read-write | Temp files in RAM, 64 MB |
 | `/data/cache` (tmpfs) | tmpfs | Read-write | Render cache in RAM, 128 MB |
 
 The named volume `blogflow-content` persists the cloned content repo across
-container restarts. go-git detects the existing clone and pulls incrementally.
+container restarts. The git client detects the existing clone and pulls incrementally.
 
 ### Authentication setup
 
@@ -1132,8 +1132,8 @@ Prometheus metrics are always available. No extra configuration is needed.
 | RED metrics | Request rate, error rate, and duration (p50/p95/p99) per path |
 | Content analytics | Views per content item: `blogflow_content_views_total{type, slug}` |
 | Overlay FS metrics | Layer hit rate, cache hit ratio, resolve duration, negative-cache size |
-| Webhook outcomes | `blogflow_webhook_requests_total{outcome}` — every webhook request by result (see [Pattern 3](#pattern-3-kubernetes--webhook--go-git-pull) security notes) |
-| Go runtime | Goroutines, memory, GC pause duration, open file descriptors |
+| Webhook outcomes | `blogflow_webhook_requests_total{outcome}` — every webhook request by result (see [Pattern 3](#pattern-3-kubernetes--webhook--git2-pull) security notes) |
+| Runtime | Live tasks, threads, memory, GC pause duration, open file descriptors |
 | Grafana dashboard | [Pre-built JSON](../examples/grafana/) — import and go |
 
 To move metrics off the main port:
@@ -1211,11 +1211,11 @@ seconds.
 #### Log correlation
 
 When tracing is active, `trace_id` and `span_id` are automatically injected
-into every `slog` log line. Use these fields to jump from a log entry to its
+into every text log line. Use these fields to jump from a log entry to its
 distributed trace in your backend.
 
-```json
-{"time":"…","level":"INFO","msg":"request","trace_id":"abc123…","span_id":"def456…","method":"GET","path":"/"}
+```
+time=… level=INFO msg=request method=GET path=/ trace_id=abc123… span_id=def456…
 ```
 
 ### Example: docker-compose with OTel Collector
@@ -1339,7 +1339,7 @@ BlogFlow loads git authentication from environment variables at startup via
 
 - File permissions must be `0600` or `0400` (no group/other access).
 - BlogFlow validates permissions at startup and rejects unsafe keys.
-- The key is passed to go-git's SSH transport as the `git` user.
+- The key is passed to libgit2's SSH transport as the `git` user.
 
 ### Token auth
 
