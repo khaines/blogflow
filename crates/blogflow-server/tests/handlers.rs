@@ -11,8 +11,16 @@ use blogflow_server::{build_router, handlers::Deps, ServerState};
 use blogflow_theme::Engine;
 use tower::ServiceExt;
 
-#[tokio::test]
-async fn static_homepage_bypasses_templates_and_drops_the_csp_header() {
+#[test]
+fn static_homepage_bypasses_templates_and_drops_the_csp_header() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(static_homepage_bypasses_templates_and_drops_the_csp_header_inner());
+}
+
+async fn static_homepage_bypasses_templates_and_drops_the_csp_header_inner() {
     // The overlay carries the theme templates plus a static homepage.
     let mut files = BTreeMap::new();
     files.insert(

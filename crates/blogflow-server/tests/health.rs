@@ -79,8 +79,19 @@ fn strict_readiness_returns_503_with_no_content_while_plain_readiness_returns_20
     assert_eq!(health::health().body, "ok");
 }
 
-#[tokio::test]
-async fn health_endpoints_are_not_served_on_the_public_port_when_private_health_is_enabled() {
+#[test]
+fn health_endpoints_are_not_served_on_the_public_port_when_private_health_is_enabled() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        health_endpoints_are_not_served_on_the_public_port_when_private_health_is_enabled_inner()
+            .await
+    });
+}
+
+async fn health_endpoints_are_not_served_on_the_public_port_when_private_health_is_enabled_inner() {
     // Private health enabled: the public router 404s the health paths
     // (cheap guard, no middleware), while the ops router serves them.
     let mut cfg = default_config();
