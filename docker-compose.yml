@@ -1,6 +1,9 @@
 services:
   blogflow:
     build: .
+    # The image is a static musl ELF for x86_64; keep the compose build on
+    # that platform even when the host is arm64.
+    platform: linux/amd64
     command: ["--content", "/data/content", "--config", "/data/config"]
     ports:
       - "8080:8080"
