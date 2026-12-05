@@ -14,8 +14,9 @@ fn request_metrics_record_raw_status_and_status_class_bucket() {
     m.record("GET", "/posts/{slug}", 404, 0.003);
     // A 200 records "2xx".
     m.record("GET", "/{$}", 200, 0.012);
-    // An exotic method collapses to "OTHER"; an odd status to "other".
-    m.record("PROPFIND", "/static/x", 599, 0.5);
+    // An exotic method collapses to "OTHER"; a 1xx status to "other"
+    // (5xx stays 5xx — the class is status/100, not a curated set).
+    m.record("PROPFIND", "/static/x", 101, 0.5);
 
     let out = reg.render();
 
@@ -25,7 +26,7 @@ fn request_metrics_record_raw_status_and_status_class_bucket() {
         "{out}"
     );
     assert!(out.contains("blogflow_http_requests_total{method=\"GET\",path=\"/{$}\",status=\"200\"} 1"));
-    assert!(out.contains("blogflow_http_requests_total{method=\"OTHER\",path=\"/static/x\",status=\"599\"} 1"));
+    assert!(out.contains("blogflow_http_requests_total{method=\"OTHER\",path=\"/static/x\",status=\"101\"} 1"));
 
     // Duration histogram carries the status CLASS bucket, not the raw code.
     assert!(
