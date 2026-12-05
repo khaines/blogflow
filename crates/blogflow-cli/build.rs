@@ -5,12 +5,19 @@
 //! `pub static EMBEDDED_DEFAULTS: &[(&str, &[u8])]` with every file under
 //! `defaults/` (paths relative to the `defaults/` root, e.g.
 //! `templates/base.html`).
+//!
+//! Also re-runs when the version-injection env changes, so
+//! `option_env!` picks up fresh `BLOGFLOW_VERSION`/`COMMIT`/`DATE`
+//! values without rebuilding (or cache-busting) the dependency tree.
 
 use std::fs;
 use std::path::Path;
 
 fn main() {
     println!("cargo:rerun-if-changed=../../defaults");
+    for var in ["BLOGFLOW_VERSION", "BLOGFLOW_COMMIT", "BLOGFLOW_DATE"] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
 
     let defaults_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
     let mut files: Vec<(String, String)> = Vec::new();
