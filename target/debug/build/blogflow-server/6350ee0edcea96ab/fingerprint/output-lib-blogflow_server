@@ -1,1 +1,0 @@
-{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["blogflow_config","blogflow_content","blogflow_gitops","blogflow_otel","blogflow_overlayfs","blogflow_search","blogflow_theme"]}

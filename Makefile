@@ -24,7 +24,7 @@ fmt:
 
 ## docker: Build Docker image
 docker:
-	docker build --build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) --build-arg DATE=$(DATE) -t blogflow .
+	docker build --platform linux/amd64 --build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) --build-arg DATE=$(DATE) -t blogflow .
 
 ## run: Run blogflow with defaults only (no external content needed)
 run: build
