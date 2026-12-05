@@ -296,7 +296,7 @@ impl Default for WebhookConfig {
 pub struct FeedConfig {
     #[serde(default = "d_feed_enabled")]
     pub enabled: bool,
-    #[serde(default = "d_feed_type")]
+    #[serde(default = "d_feed_type", rename = "type")]
     pub type_: String,
     #[serde(default = "d_feed_items")]
     pub items: i64,
