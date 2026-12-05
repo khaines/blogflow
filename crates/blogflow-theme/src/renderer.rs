@@ -116,13 +116,21 @@ pub fn parse_file(src: &str) -> Result<ParsedFile, String> {
 
 impl Parser {
     /// Scans from the cursor for the next action, returning (open offset
-    /// in chars, action body). None means plain text to EOF.
+    /// in chars, action body). None means plain text to EOF. Offsets are
+    /// always char offsets into `self.src`, never byte offsets: templates
+    /// may contain multi-byte UTF-8 before an action.
     fn next_action(&self) -> Option<(usize, String)> {
-        let rest: String = self.src[self.pos..].iter().collect();
-        let open = find_action_open(&rest)?;
-        let after = &rest[open + 2..];
-        let close = after.find("}}")?;
-        Some((open, after[..close].to_string()))
+        let open = find_action_open(&self.src[self.pos..])?;
+        let body_start = self.pos + open + 2;
+        let mut i = body_start;
+        while i + 1 < self.src.len() {
+            if self.src[i] == '}' && self.src[i + 1] == '}' {
+                let body: String = self.src[body_start..i].iter().collect();
+                return Some((open, body));
+            }
+            i += 1;
+        }
+        None
     }
 
     /// Parses nodes until end-of-input or (when `stop`) until an
@@ -914,8 +922,7 @@ mod dbg_tests {
 }
 
 /// Finds the next `{{` action opener in `s` (character offsets).
-fn find_action_open(s: &str) -> Option<usize> {
-    let chars: Vec<char> = s.chars().collect();
+fn find_action_open(chars: &[char]) -> Option<usize> {
     let mut i = 0;
     while i + 1 < chars.len() {
         if chars[i] == '{' && chars[i + 1] == '{' {
