@@ -28,6 +28,11 @@ pub struct SidecarStrategy {
 }
 
 impl SidecarStrategy {
+    /// Upcast hook (see [`crate::sync::Strategy::as_any`]).
+    pub fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     /// Creates a new sidecar-based sync strategy. The watched directory
     /// defaults to `/data/content`; call `set_dir` to override.
     pub fn new(reloader: ContentReloader, logger: Arc<Logger>) -> SidecarStrategy {
@@ -112,6 +117,10 @@ impl SidecarStrategy {
 }
 
 impl Strategy for SidecarStrategy {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn start(&self) -> Result<(), GitopsError> {
         let mut started = self.started.lock().unwrap();
         if *started {

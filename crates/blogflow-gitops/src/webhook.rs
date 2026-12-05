@@ -65,6 +65,11 @@ pub struct WebhookStrategy {
 }
 
 impl WebhookStrategy {
+    /// Upcast hook (see [`crate::sync::Strategy::as_any`]).
+    pub fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     /// Creates a webhook strategy. Path must be non-empty and start with
     /// "/". Secret must be at least 32 bytes and is env-only. The IP
     /// resolver is mandatory — no fallback to blind X-Forwarded-For trust.
@@ -360,6 +365,10 @@ impl WebhookStrategy {
 }
 
 impl Strategy for WebhookStrategy {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn start(&self) -> Result<(), GitopsError> {
         self.logger
             .info("webhook strategy active", &[("path", blogflow_otel::Field::Str(self.config.path.clone()))]);

@@ -84,6 +84,11 @@ pub struct PollStrategy {
 }
 
 impl PollStrategy {
+    /// Upcast hook (see [`crate::sync::Strategy::as_any`]).
+    pub fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     /// Creates a poll-based sync strategy.
     pub fn new(
         interval: Duration,
@@ -147,6 +152,10 @@ impl PollStrategy {
 }
 
 impl Strategy for PollStrategy {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn start(&self) -> Result<(), GitopsError> {
         let mut started = self.inner.started.lock().unwrap();
         if *started {

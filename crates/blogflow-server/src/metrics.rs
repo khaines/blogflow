@@ -11,6 +11,7 @@ pub const BLOG_BUCKETS: [f64; 11] = [
 ];
 
 /// The HTTP request metric families.
+#[derive(Clone)]
 pub struct HttpMetrics {
     requests_total: CounterVec,
     request_duration: HistogramVec,

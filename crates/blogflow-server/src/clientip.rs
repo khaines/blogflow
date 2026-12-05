@@ -177,3 +177,17 @@ pub fn normalize_hop(hop: &str) -> Option<String> {
     }
     None
 }
+/// The gitops IP-resolver seam: the webhook strategy calls this to resolve
+/// the client IP behind trusted proxies.
+impl blogflow_gitops::IPResolver for ClientIpResolver {
+    fn client_ip(&self, remote_addr: &str, headers: &std::collections::BTreeMap<String, String>) -> String {
+        let xff = headers.get("x-forwarded-for").map(|v| v.as_str()).unwrap_or("");
+        let x_real_ip = headers.get("x-real-ip").map(|v| v.as_str()).unwrap_or("");
+        let xff_lines: Vec<String> = if xff.is_empty() {
+            Vec::new()
+        } else {
+            xff.split(',').map(|s| s.trim().to_string()).collect()
+        };
+        self.client_ip(remote_addr, &xff_lines, x_real_ip)
+    }
+}

@@ -19,3 +19,5 @@ blogflow-gitops = { path = "../blogflow-gitops" }
 blogflow-server = { path = "../blogflow-server" }
 blogflow-search = { path = "../blogflow-search" }
 blogflow-otel = { path = "../blogflow-otel" }
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }

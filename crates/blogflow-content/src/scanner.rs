@@ -45,7 +45,7 @@ impl Post {
 }
 
 /// The in-memory content index.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Index {
     /// Posts sorted by date descending (stable).
     pub posts: Vec<Post>,

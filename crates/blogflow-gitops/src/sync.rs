@@ -16,6 +16,10 @@ pub type ContentReloader = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 /// Content sync mechanism.
 pub trait Strategy: Send + Sync {
+    /// Upcast hook for concrete-type downcasting by callers that need
+    /// strategy-specific wiring (watch dirs, poll puller).
+    fn as_any(&self) -> &dyn std::any::Any;
+
     /// Begins watching/listening for content changes. Returns promptly;
     /// background work runs in a separate thread.
     fn start(&self) -> Result<(), GitopsError>;

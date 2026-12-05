@@ -37,6 +37,11 @@ struct Inner {
 }
 
 impl WatchStrategy {
+    /// Upcast hook (see [`crate::sync::Strategy::as_any`]).
+    pub fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     /// Creates a file watcher strategy.
     pub fn new(reloader: ContentReloader, logger: Arc<Logger>) -> WatchStrategy {
         WatchStrategy {
@@ -149,6 +154,10 @@ impl WatchStrategy {
 }
 
 impl Strategy for WatchStrategy {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn start(&self) -> Result<(), GitopsError> {
         let mut inner = self.inner.lock().unwrap();
         if inner.started {

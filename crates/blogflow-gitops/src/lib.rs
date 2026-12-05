@@ -17,7 +17,7 @@ pub mod webhook;
 pub use auth::{load_auth_from_env, AuthConfig, AuthMethod};
 pub use error::GitopsError;
 pub use poll::{PullExecutor, PollStrategy};
-pub use pull::{redact_error, split_http_credentials, GitPullExecutor, Puller};
+pub use pull::{redact_error, split_http_credentials, GitPullExecutor, Puller, PullerOptions};
 pub use ratelimiter::RateLimiter;
 pub use redact::{redact_credentials, sanitize_url};
 pub use sidecar::SidecarStrategy;

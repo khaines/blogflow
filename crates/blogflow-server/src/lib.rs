@@ -91,13 +91,8 @@ pub fn build_router(state: Arc<ServerState>, cfg: &Config) -> Router {
     if cfg.server.ops_port == 0 && cfg.server.metrics_port == 0 {
         router = router.route("/metrics", axum::routing::get(metrics_route));
     }
-    if let Some(fs) = &state.static_fs {
-        let fs = Arc::clone(fs);
-        router = router.route("/static/*rest", axum::routing::get(move |State(_): State<Arc<ServerState>>, axum::extract::Path(rest): axum::extract::Path<String>| {
-            let _ = &fs;
-            static_not_found()
-        }));
-        let _ = fs;
+    if state.static_fs.is_some() {
+        router = router.route("/static/{rest:.*}", axum::routing::get(static_asset));
     }
     if cfg.sync.strategy == "webhook" {
         let path = cfg.sync.webhook.path.trim_start_matches('/');
@@ -264,17 +259,82 @@ async fn metrics_route(State(state): State<Arc<ServerState>>) -> Response {
         .into_response()
 }
 
-async fn static_not_found() -> Response {
+/// Serves a file from the static overlay layer.
+async fn static_asset(
+    State(state): State<Arc<ServerState>>,
+    axum::extract::Path(rest): axum::extract::Path<String>,
+) -> Response {
+    let Some(fs) = &state.static_fs else {
+        return static_not_found();
+    };
+    let path = format!("static/{rest}");
+    let data = fs.open(&path).and_then(|mut f| f.read_all());
+    let Ok(data) = data else {
+        return static_not_found();
+    };
+    let content_type = match path.rsplit('.').next().unwrap_or("") {
+        "css" => "text/css; charset=utf-8",
+        "js" => "application/javascript; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "ico" => "image/x-icon",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "json" => "application/json; charset=utf-8",
+        "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    };
+    (
+        StatusCode::OK,
+        [("Content-Type", content_type), ("Cache-Control", "public, max-age=3600")],
+        data,
+    )
+        .into_response()
+}
+
+fn static_not_found() -> Response {
     (StatusCode::NOT_FOUND, "not found\n").into_response()
 }
 
-async fn webhook(State(state): State<Arc<ServerState>>) -> Response {
-    // The webhook pipeline is exercised through the strategy's handle();
-    // the axum wiring lives in the CLI crate.
-    match &state.webhook {
-        Some(_) => (StatusCode::OK, "ok".to_string()).into_response(),
-        None => (StatusCode::NOT_FOUND, "not found\n").into_response(),
+/// Webhook endpoint: delegates to the webhook strategy's pipeline
+/// (POST-only → IP allowlist → signature → body cap → HMAC → event
+/// allowlist → branch filter → rate limit → reload).
+async fn webhook(
+    State(state): State<Arc<ServerState>>,
+    req: axum::extract::Request,
+) -> Response {
+    let Some(strategy) = &state.webhook else {
+        return static_not_found();
+    };
+    let (parts, body) = req.into_parts();
+    let method = parts.method.as_str();
+    let mut headers = std::collections::BTreeMap::new();
+    for (name, value) in parts.headers.iter() {
+        if let Ok(v) = value.to_str() {
+            headers.insert(name.as_str().to_lowercase(), v.to_string());
+        }
     }
+    let remote_addr = parts
+        .uri
+        .host()
+        .map(|h| h.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let body_bytes = axum::body::to_bytes(body, 10 * 1024 * 1024).await.unwrap_or_default();
+    let resp = strategy.handle(method, &headers, &remote_addr, &body_bytes);
+    let mut builder = axum::http::Response::builder().status(
+        axum::http::StatusCode::from_u16(resp.status).unwrap_or(StatusCode::BAD_REQUEST),
+    );
+    for (k, v) in resp.headers {
+        if let (Ok(name), Ok(value)) = (
+            axum::http::HeaderName::from_bytes(k.as_bytes()),
+            axum::http::HeaderValue::from_str(&v),
+        ) {
+            builder = builder.header(name, value);
+        }
+    }
+    builder.body(axum::body::Body::from(resp.body)).unwrap().into_response()
 }
 
 fn not_found_response(state: &Arc<ServerState>) -> Response {
