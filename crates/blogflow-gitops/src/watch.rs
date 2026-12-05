@@ -17,7 +17,15 @@ pub const WATCHED_EXTENSIONS: [&str; 4] = [".md", ".html", ".css", ".yaml"];
 
 /// Directory base names that are never watched.
 pub const IGNORED_DIRS: [&str; 9] = [
-    ".git", "node_modules", "vendor", "__pycache__", ".cache", ".idea", ".vscode", "dist", "_site",
+    ".git",
+    "node_modules",
+    "vendor",
+    "__pycache__",
+    ".cache",
+    ".idea",
+    ".vscode",
+    "dist",
+    "_site",
 ];
 
 /// Monitors filesystem directories for changes.
@@ -49,7 +57,10 @@ impl WatchStrategy {
             logger,
             dirs: Mutex::new(Vec::new()),
             debounce: Mutex::new(Duration::from_millis(500)),
-            inner: Mutex::new(Inner { watcher: None, started: false }),
+            inner: Mutex::new(Inner {
+                watcher: None,
+                started: false,
+            }),
             stop_tx: OnceLock::new(),
             done: Mutex::new(None),
         }
@@ -68,7 +79,7 @@ impl WatchStrategy {
 
     fn loop_body(
         self: &Arc<Self>,
-        mut events: std::sync::mpsc::Receiver<notify::Result<notify::Event>>,
+        events: std::sync::mpsc::Receiver<notify::Result<notify::Event>>,
         stop: std::sync::mpsc::Receiver<()>,
     ) {
         let debounce = *self.debounce.lock().unwrap();
@@ -83,10 +94,8 @@ impl WatchStrategy {
                 // Deadline passed: reload.
                 self.logger.info("content change detected, reloading", &[]);
                 if let Err(e) = (self.reloader)() {
-                    self.logger.error(
-                        "reload failed",
-                        &[("error", blogflow_otel::Field::Str(e))],
-                    );
+                    self.logger
+                        .error("reload failed", &[("error", blogflow_otel::Field::Str(e))]);
                 }
                 deadline = None;
                 continue;
@@ -120,7 +129,7 @@ impl WatchStrategy {
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     // Deadline elapsed (or spurious wakeup): reload.
-                    if deadline.map_or(false, |d| Instant::now() >= d) {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
                         self.logger.info("content change detected, reloading", &[]);
                         if let Err(e) = (self.reloader)() {
                             self.logger
@@ -136,7 +145,9 @@ impl WatchStrategy {
     }
 
     fn try_watch_dir(&self, path: &Path) {
-        let Ok(meta) = std::fs::metadata(path) else { return };
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
+        };
         if !meta.is_dir() {
             return;
         }
@@ -176,9 +187,7 @@ impl Strategy for WatchStrategy {
         for dir in &dirs {
             watcher
                 .watch(dir, notify::RecursiveMode::Recursive)
-                .map_err(|e| {
-                    GitopsError::msg(format!("gitops: watch {:?}: {e}", dir.display()))
-                })?;
+                .map_err(|e| GitopsError::msg(format!("gitops: watch {:?}: {e}", dir.display())))?;
         }
         inner.watcher = Some(watcher);
         inner.started = true;
@@ -191,7 +200,10 @@ impl Strategy for WatchStrategy {
             logger: self.logger.clone(),
             dirs: Mutex::new(dirs),
             debounce: Mutex::new(*self.debounce.lock().unwrap()),
-            inner: Mutex::new(Inner { watcher: None, started: true }),
+            inner: Mutex::new(Inner {
+                watcher: None,
+                started: true,
+            }),
             stop_tx: OnceLock::new(),
             done: Mutex::new(None),
         });
@@ -240,7 +252,9 @@ pub fn is_ignored_file(name: &str) -> bool {
     if base.ends_with('~') {
         return true;
     }
-    let ext = Path::new(&base).extension().map(|e| e.to_string_lossy().to_string());
+    let ext = Path::new(&base)
+        .extension()
+        .map(|e| e.to_string_lossy().to_string());
     if ext.as_deref() == Some("swp") || ext.as_deref() == Some("tmp") {
         return true;
     }

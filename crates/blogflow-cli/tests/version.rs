@@ -34,6 +34,9 @@ fn version_subcommand_prints_injected_version_commit_and_date() {
 
     // With no injection at build time the line is exactly the default.
     if std::env::var("BLOGFLOW_VERSION").is_err() {
-        assert_eq!(out, "blogflow version dev (commit: unknown, built: unknown)");
+        assert_eq!(
+            out,
+            "blogflow version dev (commit: unknown, built: unknown)"
+        );
     }
 }

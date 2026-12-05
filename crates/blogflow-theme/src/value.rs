@@ -81,8 +81,10 @@ impl Value {
                 format!("[{}]", parts.join(" "))
             }
             Value::Map(m) => {
-                let parts: Vec<String> =
-                    m.iter().map(|(k, v)| format!("{k}:{}", Value::to_go_string(v))).collect();
+                let parts: Vec<String> = m
+                    .iter()
+                    .map(|(k, v)| format!("{k}:{}", Value::to_go_string(v)))
+                    .collect();
                 format!("map[{}]", parts.join(" "))
             }
         }
@@ -116,7 +118,11 @@ pub fn format_float_go(f: f64) -> String {
         return "NaN".to_string();
     }
     if f.is_infinite() {
-        return if f > 0.0 { "+Inf".to_string() } else { "-Inf".to_string() };
+        return if f > 0.0 {
+            "+Inf".to_string()
+        } else {
+            "-Inf".to_string()
+        };
     }
     if f == f.trunc() && f.abs() < 1e21 {
         format!("{f:.0}")

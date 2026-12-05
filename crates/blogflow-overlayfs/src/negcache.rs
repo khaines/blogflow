@@ -67,7 +67,9 @@ impl Default for NegCache {
 impl NegCache {
     pub(crate) fn new() -> Self {
         Self {
-            shards: (0..NEG_CACHE_SHARD_COUNT).map(|_| Mutex::new(Shard::new())).collect(),
+            shards: (0..NEG_CACHE_SHARD_COUNT)
+                .map(|_| Mutex::new(Shard::new()))
+                .collect(),
             gen: AtomicU64::new(0),
             size: AtomicI64::new(0),
             max_entries: AtomicI64::new(DEFAULT_MAX_ENTRIES),
@@ -120,12 +122,7 @@ impl NegCache {
 
     /// Stores an entry captured under `gen`; drops the store when the cache
     /// generation has moved on.
-    pub(crate) fn store_with_generation(
-        &self,
-        name: &str,
-        entry: NegCacheEntry,
-        gen: u64,
-    ) {
+    pub(crate) fn store_with_generation(&self, name: &str, entry: NegCacheEntry, gen: u64) {
         if self.max_entries.load(Ordering::Relaxed) <= 0 {
             return;
         }
@@ -184,7 +181,11 @@ impl NegCache {
     /// Clears entries whose first-candidate layer is `>= layer_index`,
     /// bumping the generation. `hook` runs while all shard locks are held
     /// (test synchronization point; nil in production).
-    pub(crate) fn invalidate_layer(&self, layer_index: usize, hook: Option<&Arc<dyn Fn() + Send + Sync>>) {
+    pub(crate) fn invalidate_layer(
+        &self,
+        layer_index: usize,
+        hook: Option<&Arc<dyn Fn() + Send + Sync>>,
+    ) {
         let mut guards = self.lock_all();
         if let Some(hook) = hook {
             hook();
@@ -226,12 +227,14 @@ impl NegCache {
     /// Test-only: total entry bound setter (Go tests write
     /// `ofs.maxNegCacheEntries` directly).
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn set_max_entries(&self, max: i64) {
         self.max_entries.store(max, Ordering::Relaxed);
     }
 
     /// Test-only: whether the shard for `name` contains `name`.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn contains(&self, name: &str) -> bool {
         self.shard(name)
             .lock()
@@ -243,14 +246,12 @@ impl NegCache {
     /// Test-only: every shard's map length equals its LRU length (Go
     /// `assertNegCacheListSync`).
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn lists_in_sync(&self) -> bool {
         self.shards.iter().all(|shard| {
             let shard = shard.lock().expect("negcache poisoned");
             shard.map.len() == shard.order.len()
-                && shard
-                    .order
-                    .iter()
-                    .all(|k| shard.map.contains_key(k))
+                && shard.order.iter().all(|k| shard.map.contains_key(k))
         })
     }
 }

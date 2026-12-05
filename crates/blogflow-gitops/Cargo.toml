@@ -10,7 +10,6 @@ description = "BlogFlow git operations and sync strategies: webhook, watch, side
 blogflow-config = { path = "../blogflow-config" }
 blogflow-envfile = { path = "../blogflow-envfile" }
 blogflow-otel = { path = "../blogflow-otel" }
-constant_time_eq = "0.4"
 git2 = { version = "0.20", default-features = false, features = ["https", "ssh"] }
 hex = "0.4"
 hmac = "0.12"

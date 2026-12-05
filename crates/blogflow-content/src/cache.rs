@@ -6,7 +6,9 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
+#[cfg(test)]
+use std::time::UNIX_EPOCH;
 
 use blogflow_config::CacheConfig;
 
@@ -41,16 +43,21 @@ impl Cache {
     /// Creates a cache governed by `cfg` (defensive defaults for
     /// zero/negative max entries or TTL).
     pub fn new(cfg: &CacheConfig) -> Cache {
-        Cache::with_clock(cfg, Arc::new(|| SystemTime::now()))
+        Cache::with_clock(cfg, Arc::new(SystemTime::now))
     }
 
     /// Creates a cache with an injectable clock (for TTL tests).
-    pub fn with_clock(
-        cfg: &CacheConfig,
-        now: Arc<dyn Fn() -> SystemTime + Send + Sync>,
-    ) -> Cache {
-        let max_entries = if cfg.max_entries <= 0 { 1000 } else { cfg.max_entries };
-        let ttl = if cfg.ttl.is_zero() { std::time::Duration::from_secs(3600) } else { cfg.ttl };
+    pub fn with_clock(cfg: &CacheConfig, now: Arc<dyn Fn() -> SystemTime + Send + Sync>) -> Cache {
+        let max_entries = if cfg.max_entries <= 0 {
+            1000
+        } else {
+            cfg.max_entries
+        };
+        let ttl = if cfg.ttl.is_zero() {
+            std::time::Duration::from_secs(3600)
+        } else {
+            cfg.ttl
+        };
         Cache {
             entries: RwLock::new(HashMap::new()),
             max_entries,

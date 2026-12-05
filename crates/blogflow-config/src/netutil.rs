@@ -70,7 +70,7 @@ pub fn parse_cidr(s: &str) -> Result<(String, u32), ()> {
 /// Validates a URL with an http/https scheme and a non-empty host.
 pub fn valid_http_url(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
-    let (scheme, rest) = match lower.split_once("://") {
+    let (scheme, _rest) = match lower.split_once("://") {
         Some(p) => p,
         None => return false,
     };

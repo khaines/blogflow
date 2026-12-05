@@ -39,7 +39,11 @@ pub struct AuthConfig {
 
 impl Default for AuthConfig {
     fn default() -> Self {
-        AuthConfig { method: AuthMethod::None, ssh_key_path: String::new(), token: String::new() }
+        AuthConfig {
+            method: AuthMethod::None,
+            ssh_key_path: String::new(),
+            token: String::new(),
+        }
     }
 }
 
@@ -49,7 +53,11 @@ pub fn load_auth_from_env() -> Result<AuthConfig, GitopsError> {
     // Check SSH key first (preferred).
     if let Ok(key_path) = std::env::var("BLOGFLOW_GIT_SSH_KEY") {
         if !key_path.is_empty() {
-            let cfg = AuthConfig { method: AuthMethod::Ssh, ssh_key_path: key_path, token: String::new() };
+            let cfg = AuthConfig {
+                method: AuthMethod::Ssh,
+                ssh_key_path: key_path,
+                token: String::new(),
+            };
             cfg.validate()?;
             return Ok(cfg);
         }
@@ -60,7 +68,11 @@ pub fn load_auth_from_env() -> Result<AuthConfig, GitopsError> {
         .map_err(|e| GitopsError::msg(format!("gitops: reading git token: {e}")))?;
     if let Some(token) = resolution.value {
         if !token.is_empty() {
-            let cfg = AuthConfig { method: AuthMethod::Token, ssh_key_path: String::new(), token };
+            let cfg = AuthConfig {
+                method: AuthMethod::Token,
+                ssh_key_path: String::new(),
+                token,
+            };
             cfg.validate()?;
             return Ok(cfg);
         }

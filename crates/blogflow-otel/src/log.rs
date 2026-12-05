@@ -64,8 +64,10 @@ impl Level {
     }
 }
 
-static TRACE_PROVIDER: OnceLock<Box<dyn Fn() -> Option<(String, String)> + Send + Sync>> =
-    OnceLock::new();
+/// The active trace-context provider (installed by the OTel init module).
+type TraceProvider = Box<dyn Fn() -> Option<(String, String)> + Send + Sync>;
+
+static TRACE_PROVIDER: OnceLock<TraceProvider> = OnceLock::new();
 
 /// Installs the provider consulted for `trace_id`/`span_id` injection. The
 /// OTel init module installs one that returns the active span context when

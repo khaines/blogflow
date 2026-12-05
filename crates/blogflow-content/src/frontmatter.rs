@@ -66,18 +66,26 @@ impl std::fmt::Display for FrontMatterError {
 impl std::error::Error for FrontMatterError {}
 
 fn err(msg: impl Into<String>) -> FrontMatterError {
-    FrontMatterError { message: msg.into() }
+    FrontMatterError {
+        message: msg.into(),
+    }
 }
 
 /// Parses front matter from a file's bytes. Returns the parsed front
 /// matter (or `None` when absent) and the body.
 pub fn parse_front_matter(data: &[u8]) -> Result<ParsedFile, FrontMatterError> {
     if !data.starts_with(b"---") {
-        return Ok(ParsedFile { front_matter: None, body: data.to_vec() });
+        return Ok(ParsedFile {
+            front_matter: None,
+            body: data.to_vec(),
+        });
     }
     // Require --- followed by newline or EOF (reject ----, ---text, …).
     if data.len() > 3 && data[3] != b'\n' && data[3] != b'\r' {
-        return Ok(ParsedFile { front_matter: None, body: data.to_vec() });
+        return Ok(ParsedFile {
+            front_matter: None,
+            body: data.to_vec(),
+        });
     }
     let mut rest = &data[3..];
     if rest.first() == Some(&b'\n') {
@@ -86,7 +94,8 @@ pub fn parse_front_matter(data: &[u8]) -> Result<ParsedFile, FrontMatterError> {
         rest = &rest[2..];
     }
 
-    let end = find_closing_delimiter(rest).ok_or_else(|| err("front matter: missing closing ---"))?;
+    let end =
+        find_closing_delimiter(rest).ok_or_else(|| err("front matter: missing closing ---"))?;
     let fm_data = &rest[..end];
     if fm_data.len() > MAX_FRONT_MATTER_SIZE {
         return Err(err(format!(
@@ -102,8 +111,8 @@ pub fn parse_front_matter(data: &[u8]) -> Result<ParsedFile, FrontMatterError> {
     }
 
     let text = String::from_utf8_lossy(fm_data).into_owned();
-    let mut fm: FrontMatter = serde_yaml::from_str(&text)
-        .map_err(|e| err(format!("front matter: {e}")))?;
+    let mut fm: FrontMatter =
+        serde_yaml::from_str(&text).map_err(|e| err(format!("front matter: {e}")))?;
 
     if !fm.image.is_empty() && !crate::sanitize::is_safe_url(fm.image.as_bytes()) {
         return Err(err("front matter: image URL uses disallowed scheme"));
@@ -131,7 +140,10 @@ pub fn parse_front_matter(data: &[u8]) -> Result<ParsedFile, FrontMatterError> {
         )));
     }
     fm.normalize();
-    Ok(ParsedFile { front_matter: Some(fm), body: body.to_vec() })
+    Ok(ParsedFile {
+        front_matter: Some(fm),
+        body: body.to_vec(),
+    })
 }
 
 impl FrontMatter {
@@ -200,7 +212,10 @@ mod tests {
         let p = parse_front_matter(data).unwrap();
         let fm = p.front_matter.unwrap();
         assert_eq!(fm.title, "Hello");
-        assert_eq!(fm.date.unwrap().format("%Y-%m-%d").to_string(), "2026-03-22");
+        assert_eq!(
+            fm.date.unwrap().format("%Y-%m-%d").to_string(),
+            "2026-03-22"
+        );
         assert_eq!(p.body, b"\nBody here\n");
 
         // No front matter.

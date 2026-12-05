@@ -96,10 +96,7 @@ pub fn build_router(state: Arc<ServerState>, cfg: &Config) -> Router {
     }
     if cfg.sync.strategy == "webhook" {
         let path = cfg.sync.webhook.path.trim_start_matches('/');
-        router = router.route(
-            &format!("/{path}"),
-            axum::routing::post(webhook),
-        );
+        router = router.route(&format!("/{path}"), axum::routing::post(webhook));
     }
 
     router.with_state(state)
@@ -216,7 +213,10 @@ async fn healthz() -> Response {
     let r = health::health();
     (
         StatusCode::from_u16(r.status).unwrap(),
-        [("Content-Type", "text/plain"), ("Cache-Control", "no-store")],
+        [
+            ("Content-Type", "text/plain"),
+            ("Cache-Control", "no-store"),
+        ],
         r.body,
     )
         .into_response()
@@ -230,7 +230,10 @@ async fn readyz(
     let r = health::ready(true, Some(state.deps.post_count()), strict);
     (
         StatusCode::from_u16(r.status).unwrap(),
-        [("Content-Type", "text/plain"), ("Cache-Control", "no-store")],
+        [
+            ("Content-Type", "text/plain"),
+            ("Cache-Control", "no-store"),
+        ],
         r.body,
     )
         .into_response()
@@ -240,7 +243,10 @@ async fn content_readyz(State(state): State<Arc<ServerState>>) -> Response {
     let r = health::content_ready(Some(state.deps.post_count()));
     (
         StatusCode::from_u16(r.status).unwrap(),
-        [("Content-Type", "text/plain"), ("Cache-Control", "no-store")],
+        [
+            ("Content-Type", "text/plain"),
+            ("Cache-Control", "no-store"),
+        ],
         r.body,
     )
         .into_response()
@@ -268,7 +274,7 @@ async fn static_asset(
         return static_not_found();
     };
     let path = format!("static/{rest}");
-    let data = fs.open(&path).and_then(|mut f| f.read_all());
+    let data = fs.open(&path).and_then(|f| f.read_all());
     let Ok(data) = data else {
         return static_not_found();
     };
@@ -288,7 +294,10 @@ async fn static_asset(
     };
     (
         StatusCode::OK,
-        [("Content-Type", content_type), ("Cache-Control", "public, max-age=3600")],
+        [
+            ("Content-Type", content_type),
+            ("Cache-Control", "public, max-age=3600"),
+        ],
         data,
     )
         .into_response()
@@ -301,10 +310,7 @@ fn static_not_found() -> Response {
 /// Webhook endpoint: delegates to the webhook strategy's pipeline
 /// (POST-only → IP allowlist → signature → body cap → HMAC → event
 /// allowlist → branch filter → rate limit → reload).
-async fn webhook(
-    State(state): State<Arc<ServerState>>,
-    req: axum::extract::Request,
-) -> Response {
+async fn webhook(State(state): State<Arc<ServerState>>, req: axum::extract::Request) -> Response {
     let Some(strategy) = &state.webhook else {
         return static_not_found();
     };
@@ -321,11 +327,12 @@ async fn webhook(
         .host()
         .map(|h| h.to_string())
         .unwrap_or_else(|| "unknown".to_string());
-    let body_bytes = axum::body::to_bytes(body, 10 * 1024 * 1024).await.unwrap_or_default();
+    let body_bytes = axum::body::to_bytes(body, 10 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
     let resp = strategy.handle(method, &headers, &remote_addr, &body_bytes);
-    let mut builder = axum::http::Response::builder().status(
-        axum::http::StatusCode::from_u16(resp.status).unwrap_or(StatusCode::BAD_REQUEST),
-    );
+    let mut builder = axum::http::Response::builder()
+        .status(axum::http::StatusCode::from_u16(resp.status).unwrap_or(StatusCode::BAD_REQUEST));
     for (k, v) in resp.headers {
         if let (Ok(name), Ok(value)) = (
             axum::http::HeaderName::from_bytes(k.as_bytes()),
@@ -334,7 +341,10 @@ async fn webhook(
             builder = builder.header(name, value);
         }
     }
-    builder.body(axum::body::Body::from(resp.body)).unwrap().into_response()
+    builder
+        .body(axum::body::Body::from(resp.body))
+        .unwrap()
+        .into_response()
 }
 
 fn not_found_response(state: &Arc<ServerState>) -> Response {
@@ -345,9 +355,5 @@ fn not_found_response(state: &Arc<ServerState>) -> Response {
 }
 
 fn internal_error() -> Response {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "Internal Server Error\n",
-    )
-        .into_response()
+    (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error\n").into_response()
 }

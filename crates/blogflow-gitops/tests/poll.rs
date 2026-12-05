@@ -24,13 +24,22 @@ impl FakePuller {
 }
 
 impl PullExecutor for FakePuller {
-    fn clone_or_pull(&self, repo_url: &str, branch: &str, dest_path: &str) -> Result<bool, GitopsError> {
+    fn clone_or_pull(
+        &self,
+        repo_url: &str,
+        branch: &str,
+        dest_path: &str,
+    ) -> Result<bool, GitopsError> {
         self.calls
             .lock()
             .unwrap()
             .push((repo_url.into(), branch.into(), dest_path.into()));
         let mut results = self.results.lock().unwrap();
-        Ok(if results.is_empty() { false } else { results.remove(0) })
+        Ok(if results.is_empty() {
+            false
+        } else {
+            results.remove(0)
+        })
     }
 }
 
@@ -77,7 +86,11 @@ fn poll_strategy_pulls_through_the_injected_executor() {
     poll.stop().expect("stop");
 
     let calls = fake.calls.lock().unwrap().clone();
-    assert!(calls.len() >= 2, "executor must be pulled repeatedly: {}", calls.len());
+    assert!(
+        calls.len() >= 2,
+        "executor must be pulled repeatedly: {}",
+        calls.len()
+    );
     for (repo, branch, dest) in &calls {
         assert_eq!(repo, "https://example.com/content.git");
         assert_eq!(branch, "main");
@@ -95,7 +108,12 @@ fn poll_strategy_pulls_through_the_injected_executor() {
 /// Bridges a shared fake through the `Arc<dyn PullExecutor>` seam.
 struct FakePullerProxy(Arc<FakePuller>);
 impl PullExecutor for FakePullerProxy {
-    fn clone_or_pull(&self, repo_url: &str, branch: &str, dest_path: &str) -> Result<bool, GitopsError> {
+    fn clone_or_pull(
+        &self,
+        repo_url: &str,
+        branch: &str,
+        dest_path: &str,
+    ) -> Result<bool, GitopsError> {
         self.0.clone_or_pull(repo_url, branch, dest_path)
     }
 }

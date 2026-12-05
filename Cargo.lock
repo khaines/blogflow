@@ -254,7 +254,6 @@ dependencies = [
  "blogflow-config",
  "blogflow-envfile",
  "blogflow-otel",
- "constant_time_eq",
  "git2",
  "hex",
  "hmac",
@@ -470,12 +469,6 @@ name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
-
-[[package]]
-name = "constant_time_eq"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
 name = "core-foundation-sys"

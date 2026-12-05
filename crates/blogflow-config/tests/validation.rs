@@ -27,7 +27,9 @@ fn out_of_range_webhook_secret_and_poll_interval_are_rejected() {
     cfg.sync.poll_interval = "10s".into();
     let err = validate(&cfg).unwrap_err();
     assert!(
-        err.errors.iter().any(|e| e.field == "sync.poll_interval" && e.message.contains(">= 30s")),
+        err.errors
+            .iter()
+            .any(|e| e.field == "sync.poll_interval" && e.message.contains(">= 30s")),
         "{err}"
     );
 
@@ -59,6 +61,9 @@ fn out_of_range_webhook_secret_and_poll_interval_are_rejected() {
         "cache.ttl",
         "search.max_index_bytes",
     ] {
-        assert!(err.errors.iter().any(|e| e.field == f), "missing {f}: {err}");
+        assert!(
+            err.errors.iter().any(|e| e.field == f),
+            "missing {f}: {err}"
+        );
     }
 }

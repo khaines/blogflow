@@ -5,9 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use blogflow_config::WebhookConfig;
-use blogflow_gitops::{
-    sign_payload, verify_signature, IPResolver, WebhookStrategy,
-};
+use blogflow_gitops::{sign_payload, verify_signature, IPResolver, WebhookStrategy};
 use blogflow_otel::Logger;
 
 const SECRET: &str = "0123456789abcdef0123456789abcdef"; // 32 bytes
@@ -46,8 +44,13 @@ fn strategy(counter: &Arc<Counter>, mutate: impl FnOnce(&mut WebhookConfig)) -> 
         ..Default::default()
     };
     mutate(&mut cfg);
-    WebhookStrategy::new(cfg, counter.reloader(), logger(), Arc::new(FixedIp("203.0.113.7")))
-        .expect("valid webhook strategy")
+    WebhookStrategy::new(
+        cfg,
+        counter.reloader(),
+        logger(),
+        Arc::new(FixedIp("203.0.113.7")),
+    )
+    .expect("valid webhook strategy")
 }
 
 fn sig_headers(sig: &str) -> BTreeMap<String, String> {
@@ -75,7 +78,11 @@ fn signature_verification_accepts_valid_hmac_and_rejects_malformed_headers() {
     assert!(!verify_signature(SECRET.as_bytes(), payload, "md4=abcd"));
     assert!(!verify_signature(SECRET.as_bytes(), payload, "sha256=zz"));
     // 63 hex digits (one short) is malformed.
-    assert!(!verify_signature(SECRET.as_bytes(), payload, &format!("sha256={}", "a".repeat(63))));
+    assert!(!verify_signature(
+        SECRET.as_bytes(),
+        payload,
+        &format!("sha256={}", "a".repeat(63))
+    ));
 
     // A valid signature through the full pipeline reloads content. The
     // default config allows only the "push" event, so the header rides along.
@@ -181,7 +188,10 @@ fn webhook_pipeline_rejects_in_the_documented_order() {
 
     // 9. Reload failure → 500.
     let w = WebhookStrategy::new(
-        WebhookConfig { secret: SECRET.to_string(), ..Default::default() },
+        WebhookConfig {
+            secret: SECRET.to_string(),
+            ..Default::default()
+        },
         Arc::new(|| Err("disk on fire".to_string())),
         logger(),
         Arc::new(FixedIp("203.0.113.7")),

@@ -53,21 +53,24 @@ fn page() -> &'static str {
 fn data() -> Value {
     use chrono::{TimeZone, Utc};
     Value::map([
-        (
-            "Site",
-            Value::map([("Title", Value::str("BlogFlow"))]),
-        ),
+        ("Site", Value::map([("Title", Value::str("BlogFlow"))])),
         ("Year", Value::str("2026")),
         (
             "Page",
             Value::map([
                 ("Title", Value::str("Hello & <World>")),
                 ("Slug", Value::str("hello-world")),
-                ("Tags", Value::Seq(vec![Value::str("go"), Value::str("rust")])),
+                (
+                    "Tags",
+                    Value::Seq(vec![Value::str("go"), Value::str("rust")]),
+                ),
                 ("Excerpt", Value::str("an excerpt")),
             ]),
         ),
-        ("Date", Value::Time(Utc.with_ymd_and_hms(2026, 3, 22, 0, 0, 0).unwrap())),
+        (
+            "Date",
+            Value::Time(Utc.with_ymd_and_hms(2026, 3, 22, 0, 0, 0).unwrap()),
+        ),
     ])
 }
 
@@ -83,7 +86,10 @@ fn renders_define_template_if_and_range_blocks() {
     let out = engine.render("templates/post.html", &data()).unwrap();
 
     // {{block}} picks up the page's {{define "title"}} override.
-    assert!(out.contains("<title>Hello &amp; &lt;World&gt;</title>"), "{out}");
+    assert!(
+        out.contains("<title>Hello &amp; &lt;World&gt;</title>"),
+        "{out}"
+    );
     // {{template "partials/header.html" .}} splices the partial define.
     assert!(out.contains("<header>BlogFlow</header>"), "{out}");
     assert!(out.contains("<footer>&copy; 2026</footer>"), "{out}");

@@ -76,7 +76,10 @@ impl Engine {
     pub fn render(&self, name: &str, data: &Value) -> Result<String, ThemeError> {
         let _span = spans::start_span("theme.Render", &[("theme.template_name", name.to_string())]);
         let (base, pages, funcs) = {
-            let st = self.state.read().map_err(|_| ThemeError::new("theme: state poisoned"))?;
+            let st = self
+                .state
+                .read()
+                .map_err(|_| ThemeError::new("theme: state poisoned"))?;
             (st.base.clone(), st.pages.clone(), st.funcs.clone())
         };
 
@@ -124,10 +127,6 @@ impl Engine {
     }
 
     fn load_templates(&self) -> Result<(), ThemeError> {
-        let funcs = {
-            let st = self.state.read().map_err(|_| ThemeError::new("theme: state poisoned"))?;
-            st.funcs.clone()
-        };
         let mut base = TemplateSet::new();
         let mut pages = BTreeMap::new();
 

@@ -14,7 +14,8 @@ use comrak::adapters::{SyntaxHighlightMeta, SyntaxHighlighterAdapter};
 use comrak::options::URLRewriter;
 use comrak::{markdown_to_html_with_plugins, Options};
 use syntect::highlighting::ThemeSet;
-use syntect::parsing::{ParseState, ScopeStack, ScopeStackOp, SyntaxSet, SCOPE_REPO};
+#[allow(deprecated)]
+use syntect::parsing::{ParseState, ScopeStack, ScopeStackOp, SCOPE_REPO};
 use syntect::util::LinesWithEndings;
 
 /// Render input size cap (Go `maxRenderSize`): 10 MB.
@@ -110,15 +111,15 @@ impl SyntaxHighlighterAdapter for ChromaHighlighter {
         let code = highlight.code;
         let ss = syntect::parsing::SyntaxSet::load_defaults_newlines();
         let ts = ThemeSet::load_defaults();
-        let theme = &ts.themes["InspiredGitHub"];
+        let _theme = &ts.themes["InspiredGitHub"];
         match ss.find_syntax_by_token(lang) {
             Some(syntax) => {
-                let mut parse_state = ParseState::new(&syntax);
+                let mut parse_state = ParseState::new(syntax);
                 let mut stack = ScopeStack::new();
                 let mut first = true;
                 for line in LinesWithEndings::from(code) {
                     if !first {
-                        write!(output, "\n")?;
+                        writeln!(output)?;
                     }
                     first = false;
                     let trimmed = line.trim_end_matches(['\n', '\r']);
@@ -206,27 +207,22 @@ fn write_stack_token(
     }
 }
 
-fn write_token(output: &mut dyn std::fmt::Write, scope: syntect::parsing::Scope, text: &str) -> std::fmt::Result {
-    let class = chroma_class(scope);
-    match class {
-        Some(class) => write!(
-            output,
-            "<span class=\"{}\">{}</span>",
-            class,
-            html_escape(text)
-        ),
-        None => write!(output, "{}", html_escape(text)),
-    }
-}
-
 /// Maps a syntect scope to the Chroma/Pygments short CSS class the
 /// equivalent Chroma token carried.
+#[allow(deprecated)]
 fn chroma_class(scope: syntect::parsing::Scope) -> Option<&'static str> {
-    let s = SCOPE_REPO.lock().expect("scope repo poisoned").to_string(scope);
+    let s = SCOPE_REPO
+        .lock()
+        .expect("scope repo poisoned")
+        .to_string(scope);
     if s.starts_with("comment") {
         Some("c1")
     } else if s.starts_with("keyword") || s.starts_with("storage") {
-        Some(if s.starts_with("storage.type") { "kt" } else { "k" })
+        Some(if s.starts_with("storage.type") {
+            "kt"
+        } else {
+            "k"
+        })
     } else if s.starts_with("string") {
         Some("s")
     } else if s.starts_with("constant.numeric") {

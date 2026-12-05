@@ -92,7 +92,7 @@ fn total_pages(total: usize, limit: i64) -> usize {
     if limit <= 0 {
         return 1;
     }
-    let pages = (total + limit as usize - 1) / limit as usize;
+    let pages = total.div_ceil(limit as usize);
     pages.max(1)
 }
 
@@ -194,13 +194,15 @@ impl SearchIndex {
 
         let mut results = Vec::new();
         if (offset as usize) < total {
-            let end = ((offset as usize + limit as usize).min(total));
+            let end = (offset as usize + limit as usize).min(total);
             let term_set: BTreeSet<String> = terms.into_iter().collect();
             for s in &ranked[offset as usize..end] {
                 let doc = &self.docs()[s.doc_id as usize];
                 let excerpt = src
                     .and_then(|src| src.by_slug.get(&doc.slug))
-                    .map(|post| make_excerpt(&post.plain_text(), &term_set, self.cfg().excerpt_length))
+                    .map(|post| {
+                        make_excerpt(&post.plain_text(), &term_set, self.cfg().excerpt_length)
+                    })
                     .unwrap_or_default();
                 results.push(SearchResult {
                     title: doc.title.clone(),
@@ -247,7 +249,10 @@ impl SearchIndex {
 
         let mut ranked: Vec<Scored> = scores
             .into_iter()
-            .map(|(doc_id, sc)| Scored { doc_id, quantized: quantize(sc) })
+            .map(|(doc_id, sc)| Scored {
+                doc_id,
+                quantized: quantize(sc),
+            })
             .collect();
         ranked.sort_by(|a, b| {
             b.quantized
@@ -257,7 +262,9 @@ impl SearchIndex {
                     let da = self.docs()[a.doc_id as usize].date;
                     let db = self.docs()[b.doc_id as usize].date;
                     db.cmp(&da).then_with(|| {
-                        self.docs()[a.doc_id as usize].slug.cmp(&self.docs()[b.doc_id as usize].slug)
+                        self.docs()[a.doc_id as usize]
+                            .slug
+                            .cmp(&self.docs()[b.doc_id as usize].slug)
                     })
                 })
         });

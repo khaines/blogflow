@@ -22,11 +22,17 @@ fn request_metrics_record_raw_status_and_status_class_bucket() {
 
     // Counter carries the RAW status code.
     assert!(
-        out.contains("blogflow_http_requests_total{method=\"GET\",path=\"/posts/{slug}\",status=\"404\"} 1"),
+        out.contains(
+            "blogflow_http_requests_total{method=\"GET\",path=\"/posts/{slug}\",status=\"404\"} 1"
+        ),
         "{out}"
     );
-    assert!(out.contains("blogflow_http_requests_total{method=\"GET\",path=\"/{$}\",status=\"200\"} 1"));
-    assert!(out.contains("blogflow_http_requests_total{method=\"OTHER\",path=\"/static/x\",status=\"101\"} 1"));
+    assert!(
+        out.contains("blogflow_http_requests_total{method=\"GET\",path=\"/{$}\",status=\"200\"} 1")
+    );
+    assert!(out.contains(
+        "blogflow_http_requests_total{method=\"OTHER\",path=\"/static/x\",status=\"101\"} 1"
+    ));
 
     // Duration histogram carries the status CLASS bucket, not the raw code.
     assert!(
@@ -37,7 +43,9 @@ fn request_metrics_record_raw_status_and_status_class_bucket() {
     assert!(out.contains("blogflow_http_request_duration_seconds_count{method=\"OTHER\",path=\"/static/x\",status=\"other\"} 1"));
 
     // The documented bucket edges are present on the duration family.
-    for le in ["0.0005", "0.001", "0.0025", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1"] {
+    for le in [
+        "0.0005", "0.001", "0.0025", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1",
+    ] {
         assert!(
             out.contains(&format!("blogflow_http_request_duration_seconds_bucket{{le=\"{le}\"")) ||
             out.contains(&format!("blogflow_http_request_duration_seconds_bucket{{method=\"GET\",path=\"/posts/{{slug}}\",status=\"4xx\",le=\"{le}\"")),

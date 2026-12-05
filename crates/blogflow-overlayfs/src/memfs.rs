@@ -41,7 +41,11 @@ impl MemFs {
     }
 
     fn get(&self, name: &str) -> Option<Vec<u8>> {
-        self.files.lock().expect("memfs poisoned").get(name).cloned()
+        self.files
+            .lock()
+            .expect("memfs poisoned")
+            .get(name)
+            .cloned()
     }
 
     fn is_dir(&self, name: &str) -> bool {
@@ -203,7 +207,10 @@ mod tests {
         ]));
         let entries = fs.read_dir("dir").unwrap();
         let names: Vec<(&str, bool)> = entries.iter().map(|e| (e.name(), e.is_dir())).collect();
-        assert_eq!(names, [("alpha.html", false), ("sub", true), ("zebra.html", false)]);
+        assert_eq!(
+            names,
+            [("alpha.html", false), ("sub", true), ("zebra.html", false)]
+        );
     }
 
     #[test]

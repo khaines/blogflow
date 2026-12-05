@@ -4,7 +4,7 @@
 use blogflow_config::SearchConfig;
 use blogflow_content::{FrontMatter, Index, Post};
 use blogflow_otel::Registry;
-use blogflow_search::{build, metrics, SearchMetrics};
+use blogflow_search::{build, metrics};
 
 fn index_of() -> Index {
     let post = Post {
@@ -33,7 +33,10 @@ fn search_metric_families_are_registered_with_the_documented_edges_and_labels() 
     let m = metrics::register(&reg);
 
     let idx = index_of();
-    let cfg = SearchConfig { max_docs: 0, ..Default::default() };
+    let cfg = SearchConfig {
+        max_docs: 0,
+        ..Default::default()
+    };
     let si = build(Some(&idx), &cfg, 42);
 
     m.record_query(metrics::STATUS_OK, std::time::Duration::from_millis(3));
@@ -62,7 +65,10 @@ fn search_metric_families_are_registered_with_the_documented_edges_and_labels() 
     }
 
     // Query-duration buckets carry the documented edges and the status label.
-    assert!(out.contains("blogflow_search_query_duration_seconds_bucket{le=\"0.0005\""), "{out}");
+    assert!(
+        out.contains("blogflow_search_query_duration_seconds_bucket{le=\"0.0005\""),
+        "{out}"
+    );
     assert!(out.contains("blogflow_search_query_duration_seconds_bucket{le=\"0.0025\""));
     assert!(out.contains("blogflow_search_query_duration_seconds_bucket{le=\"1\""));
     assert!(out.contains("blogflow_search_query_duration_seconds_count{status=\"ok\"}"));
@@ -77,8 +83,10 @@ fn search_metric_families_are_registered_with_the_documented_edges_and_labels() 
 
     // Label sets: status on query families, reason on truncated counter.
     assert!(out.contains("blogflow_search_queries_total{status=\"ok\"}"));
-    assert!(out.contains("blogflow_search_index_truncated_total{reason=\"max_docs\"}")
-        || !out.contains("blogflow_search_index_truncated_total{reason=\""));
+    assert!(
+        out.contains("blogflow_search_index_truncated_total{reason=\"max_docs\"}")
+            || !out.contains("blogflow_search_index_truncated_total{reason=\"")
+    );
 
     // Gauges reflect the last published generation.
     assert!(out.contains("blogflow_search_snapshot_generation 43"));

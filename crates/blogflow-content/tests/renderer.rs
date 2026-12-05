@@ -17,6 +17,6 @@ fn highlighted_code_blocks_emit_chroma_css_classes() {
     assert!(out.contains("class=\"nf\""), "{out}"); // function name `main`
     assert!(out.contains("class=\"mi\""), "{out}"); // numeric literal
     assert!(out.contains("class=\"c1\""), "{out}"); // comment
-    // The e2e script greps for `chroma` case-insensitively.
+                                                    // The e2e script greps for `chroma` case-insensitively.
     assert!(out.to_lowercase().contains("chroma"), "{out}");
 }

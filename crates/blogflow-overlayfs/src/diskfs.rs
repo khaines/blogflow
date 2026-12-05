@@ -43,10 +43,7 @@ impl DiskFs {
             std::io::ErrorKind::PermissionDenied => ErrorKind::Permission,
             _ => ErrorKind::Other,
         };
-        FsError::message(
-            kind,
-            format!("overlayfs: {op} {name}: {err}"),
-        )
+        FsError::message(kind, format!("overlayfs: {op} {name}: {err}"))
     }
 }
 
@@ -81,11 +78,7 @@ impl Fs for DiskFs {
         let path = self.join(name);
         // os.DirFS Stat follows symlinks.
         let meta = fs::metadata(&path).map_err(|e| Self::io_error("stat", name, &e))?;
-        Ok(FileInfo::new(
-            base_name(name),
-            meta.len(),
-            meta.is_dir(),
-        ))
+        Ok(FileInfo::new(base_name(name), meta.len(), meta.is_dir()))
     }
 
     fn read_dir(&self, name: &str) -> Result<Vec<DirEntry>, FsError> {
@@ -93,15 +86,17 @@ impl Fs for DiskFs {
             return Err(FsError::path_error("readdir", name, ErrorKind::Invalid));
         }
         let path = self.join(name);
-        let entries =
-            fs::read_dir(&path).map_err(|e| Self::io_error("readdir", name, &e))?;
+        let entries = fs::read_dir(&path).map_err(|e| Self::io_error("readdir", name, &e))?;
         let mut out: Vec<DirEntry> = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|e| Self::io_error("readdir", name, &e))?;
             // fs.ReadDir semantics: is_dir from the entry's file type
             // (symlinks are not dirs), and the result is sorted by name.
             let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            out.push(DirEntry::new(entry.file_name().to_string_lossy().into_owned(), is_dir));
+            out.push(DirEntry::new(
+                entry.file_name().to_string_lossy().into_owned(),
+                is_dir,
+            ));
         }
         out.sort_by(|a, b| a.name().cmp(b.name()));
         Ok(out)
@@ -124,13 +119,12 @@ struct DiskFile {
 impl FsFile for DiskFile {
     fn stat(&self) -> Result<FileInfo, FsError> {
         let meta = fs::metadata(&self.path).map_err(|e| {
-            FsError::message(ErrorKind::Other, format!("overlayfs: stat {}: {e}", self.path.display()))
+            FsError::message(
+                ErrorKind::Other,
+                format!("overlayfs: stat {}: {e}", self.path.display()),
+            )
         })?;
-        Ok(FileInfo::new(
-            self.name.clone(),
-            meta.len(),
-            meta.is_dir(),
-        ))
+        Ok(FileInfo::new(self.name.clone(), meta.len(), meta.is_dir()))
     }
     fn read_all(&self) -> Result<Vec<u8>, FsError> {
         fs::read(&self.path).map_err(|e| {
@@ -145,7 +139,11 @@ impl FsFile for DiskFile {
         })
     }
     fn read_dir(&self) -> Result<Vec<DirEntry>, FsError> {
-        Err(FsError::path_error("readdir", &self.name, ErrorKind::Invalid))
+        Err(FsError::path_error(
+            "readdir",
+            &self.name,
+            ErrorKind::Invalid,
+        ))
     }
 }
 
@@ -164,11 +162,7 @@ impl FsFile for DiskDir {
                 format!("overlayfs: stat {}: {e}", self.path.display()),
             )
         })?;
-        Ok(FileInfo::new(
-            self.name.clone(),
-            meta.len(),
-            meta.is_dir(),
-        ))
+        Ok(FileInfo::new(self.name.clone(), meta.len(), meta.is_dir()))
     }
     fn read_all(&self) -> Result<Vec<u8>, FsError> {
         Err(FsError::path_error("read", &self.name, ErrorKind::Invalid))

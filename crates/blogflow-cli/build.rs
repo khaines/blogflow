@@ -7,7 +7,7 @@
 //! `templates/base.html`).
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 fn main() {
     println!("cargo:rerun-if-changed=../../defaults");
@@ -16,7 +16,9 @@ fn main() {
     let mut files: Vec<(String, String)> = Vec::new();
     let mut stack = vec![defaults_dir.clone()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
         let mut entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
         entries.sort_by_key(|e| e.path());
         for entry in entries {
@@ -44,5 +46,6 @@ fn main() {
     out.push_str("];\n");
 
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
-    fs::write(Path::new(&out_dir).join("embedded_defaults.rs"), out).expect("write embedded defaults");
+    fs::write(Path::new(&out_dir).join("embedded_defaults.rs"), out)
+        .expect("write embedded defaults");
 }

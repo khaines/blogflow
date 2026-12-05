@@ -2,7 +2,6 @@
 //! before flag parsing; the default mode serves the site.
 
 use std::future::IntoFuture;
-use std::sync::Arc;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -58,12 +57,18 @@ fn main() {
     if !sync_started {
         app.logger.warn(
             "sync strategy disabled — content will not auto-reload",
-            &[("strategy", blogflow_otel::Field::Str(app.strategy.name().to_string()))],
+            &[(
+                "strategy",
+                blogflow_otel::Field::Str(app.strategy.name().to_string()),
+            )],
         );
     } else {
         app.logger.info(
             "sync strategy started",
-            &[("strategy", blogflow_otel::Field::Str(app.strategy.name().to_string()))],
+            &[(
+                "strategy",
+                blogflow_otel::Field::Str(app.strategy.name().to_string()),
+            )],
         );
     }
 
@@ -99,14 +104,24 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        app.logger.info("server ready", &[("addr", blogflow_otel::Field::Str(public_addr.clone()))]);
+        app.logger.info(
+            "server ready",
+            &[("addr", blogflow_otel::Field::Str(public_addr.clone()))],
+        );
 
-        let mut tasks = vec![tokio::spawn(axum::serve(public_listener, public).into_future())];
+        let mut tasks = vec![tokio::spawn(
+            axum::serve(public_listener, public).into_future(),
+        )];
         if ops_port > 0 {
             match tokio::net::TcpListener::bind(&ops_addr).await {
                 Ok(l) => {
-                    tasks.push(tokio::spawn(axum::serve(l, ops.expect("ops router")).into_future()));
-                    app.logger.info("ops server ready", &[("addr", blogflow_otel::Field::Str(ops_addr.clone()))]);
+                    tasks.push(tokio::spawn(
+                        axum::serve(l, ops.expect("ops router")).into_future(),
+                    ));
+                    app.logger.info(
+                        "ops server ready",
+                        &[("addr", blogflow_otel::Field::Str(ops_addr.clone()))],
+                    );
                 }
                 Err(e) => {
                     eprintln!("blogflow: failed to bind ops {ops_addr}: {e}");

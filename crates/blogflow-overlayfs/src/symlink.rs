@@ -118,10 +118,7 @@ mod tests {
         let abs_temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
         std::os::unix::fs::symlink(&abs_temp, overlay_root.join("theme/etc-passwd")).unwrap();
 
-        let err = check_symlink_safe(
-            &overlay_root.to_string_lossy(),
-            "theme/etc-passwd",
-        );
+        let err = check_symlink_safe(&overlay_root.to_string_lossy(), "theme/etc-passwd");
         assert!(err.is_some(), "expected symlink escape to be rejected");
         let err = err.unwrap();
         assert!(err.is_permission() || err.is_invalid());
@@ -171,10 +168,7 @@ mod tests {
         std::os::unix::fs::symlink(&abs_temp, overlay_root.join("leaf/escape")).unwrap();
 
         let err = check_symlink_safe(&overlay_root.to_string_lossy(), "chain/leaf/escape");
-        assert!(
-            err.is_some(),
-            "expected nested chain escape to be rejected"
-        );
+        assert!(err.is_some(), "expected nested chain escape to be rejected");
 
         fs::remove_dir_all(&overlay_root).unwrap();
     }

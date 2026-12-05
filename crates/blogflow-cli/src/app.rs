@@ -5,10 +5,10 @@
 use std::sync::Arc;
 
 use blogflow_config::{Config, Loader};
-use blogflow_content::{Cache, Index, Renderer, RendererOptions, Scanner, ScanOptions};
+use blogflow_content::{Cache, Renderer, RendererOptions, ScanOptions, Scanner};
 use blogflow_gitops::{new_strategy, sanitize_url, ContentReloader, Puller, Strategy};
-use blogflow_otel::{go_metrics, Field, Level, Logger, Registry};
-use blogflow_overlayfs::{DiskFs, Fs, MemFs, OverlayFs};
+use blogflow_otel::{Field, Level, Logger, Registry};
+use blogflow_overlayfs::{Fs, OverlayFs};
 use blogflow_server::handlers::Deps;
 use blogflow_server::{build_ops_router, build_router, ServerState};
 use blogflow_theme::Engine;
@@ -127,7 +127,10 @@ pub fn build_app(flags: &CliFlags) -> Result<App, String> {
     // Logger.
     let level = if flags.dev { Level::Debug } else { Level::Info };
     let logger = Arc::new(Logger::new(level));
-    logger.info("blogflow starting", &[("version", Field::Str(VERSION.to_string()))]);
+    logger.info(
+        "blogflow starting",
+        &[("version", Field::Str(VERSION.to_string()))],
+    );
 
     // 0. Ensure content/theme/config directories exist.
     for dir in [&flags.content, &flags.theme, &flags.config] {
@@ -141,7 +144,11 @@ pub fn build_app(flags: &CliFlags) -> Result<App, String> {
     // 1. Content overlay FS (theme → content → config → embedded defaults).
     let defaults = embedded::defaults_fs();
     let opt_path = |p: &str| -> Option<std::path::PathBuf> {
-        if p.is_empty() { None } else { Some(p.into()) }
+        if p.is_empty() {
+            None
+        } else {
+            Some(p.into())
+        }
     };
     let content_overlay: Arc<dyn Fs> = Arc::new(
         OverlayFs::new_from_paths(
@@ -156,14 +163,21 @@ pub fn build_app(flags: &CliFlags) -> Result<App, String> {
     // 2. Config (config dir → embedded defaults only).
     let config_fs: Arc<dyn Fs> = if !flags.config.is_empty() {
         Arc::new(
-            OverlayFs::new_from_paths(None, None, opt_path(&flags.config).as_deref(), Some(Arc::clone(&defaults)))
-                .map_err(|e| format!("failed to create config overlay: {e}"))?,
+            OverlayFs::new_from_paths(
+                None,
+                None,
+                opt_path(&flags.config).as_deref(),
+                Some(Arc::clone(&defaults)),
+            )
+            .map_err(|e| format!("failed to create config overlay: {e}"))?,
         )
     } else {
         Arc::clone(&defaults)
     };
     let cfg_loader = Arc::new(Loader::new(Arc::clone(&config_fs)));
-    let cfg = cfg_loader.load().map_err(|e| format!("failed to load configuration: {e}"))?;
+    let cfg = cfg_loader
+        .load()
+        .map_err(|e| format!("failed to load configuration: {e}"))?;
 
     // CLI flag overrides.
     let mut cfg = cfg;
@@ -234,14 +248,11 @@ pub fn build_app(flags: &CliFlags) -> Result<App, String> {
     deps_inner.set_search_enabled(cfg.search.enabled);
     let deps = Arc::new(deps_inner);
     if cfg.search.enabled {
-        publish_content_snapshot(
-            &deps,
-            &deps.load_index(),
-            true,
-            &cfg.search,
-            &logger,
+        publish_content_snapshot(&deps, &deps.load_index(), true, &cfg.search, &logger);
+        logger.info(
+            "search enabled",
+            &[("route", Field::Str("GET /search".into()))],
         );
-        logger.info("search enabled", &[("route", Field::Str("GET /search".into()))]);
     }
 
     // Wire config reload → handlers.
@@ -285,13 +296,19 @@ pub fn build_app(flags: &CliFlags) -> Result<App, String> {
     .map_err(|e| format!("failed to create sync strategy: {e}"))?;
 
     // Wire up the watch strategy's content dirs.
-    if let Some(ws) = strategy.as_any().downcast_ref::<blogflow_gitops::WatchStrategy>() {
+    if let Some(ws) = strategy
+        .as_any()
+        .downcast_ref::<blogflow_gitops::WatchStrategy>()
+    {
         if !flags.content.is_empty() {
             ws.set_dirs(&[std::path::PathBuf::from(&flags.content)]);
         }
     }
     // Wire up the puller for poll sync.
-    if let Some(ps) = strategy.as_any().downcast_ref::<blogflow_gitops::PollStrategy>() {
+    if let Some(ps) = strategy
+        .as_any()
+        .downcast_ref::<blogflow_gitops::PollStrategy>()
+    {
         if !cfg.sync.repo.is_empty() {
             if let Some(puller) = bootstrap_puller {
                 let executor = Arc::new(blogflow_gitops::GitPullExecutor::new(
@@ -302,7 +319,10 @@ pub fn build_app(flags: &CliFlags) -> Result<App, String> {
                 ));
                 ps.set_puller(executor, &cfg.sync.repo, &repo_branch, &repo_dest);
             } else {
-                logger.warn("poll sync not activated — git puller unavailable (check auth config)", &[]);
+                logger.warn(
+                    "poll sync not activated — git puller unavailable (check auth config)",
+                    &[],
+                );
             }
         }
     }
@@ -331,7 +351,11 @@ pub fn build_app(flags: &CliFlags) -> Result<App, String> {
 /// Clones (or pulls) the configured content repository into the content
 /// directory before the first content scan. Clone failures are logged but
 /// non-fatal — the server continues with embedded defaults.
-fn bootstrap_content(cfg: &Config, content_path: &str, logger: &Logger) -> (Puller, String, String) {
+fn bootstrap_content(
+    cfg: &Config,
+    content_path: &str,
+    logger: &Logger,
+) -> (Puller, String, String) {
     let repo_url = cfg.sync.repo.clone();
     let mut branch = cfg.sync.branch.clone();
     if branch.is_empty() {
@@ -355,10 +379,20 @@ fn bootstrap_content(cfg: &Config, content_path: &str, logger: &Logger) -> (Pull
     let auth_cfg = match blogflow_gitops::load_auth_from_env() {
         Ok(a) => a,
         Err(e) => {
-            logger.error("content bootstrap: failed to load git auth", &[("error", Field::Str(e.to_string()))]);
+            logger.error(
+                "content bootstrap: failed to load git auth",
+                &[("error", Field::Str(e.to_string()))],
+            );
             return (
-                Puller::new(blogflow_gitops::AuthConfig::default(), Arc::clone(&quiet), blogflow_gitops::PullerOptions { sparse_dirs: Vec::new(), depth: 1 })
-                    .expect("default puller"),
+                Puller::new(
+                    blogflow_gitops::AuthConfig::default(),
+                    Arc::clone(&quiet),
+                    blogflow_gitops::PullerOptions {
+                        sparse_dirs: Vec::new(),
+                        depth: 1,
+                    },
+                )
+                .expect("default puller"),
                 branch,
                 dest,
             );
@@ -372,10 +406,20 @@ fn bootstrap_content(cfg: &Config, content_path: &str, logger: &Logger) -> (Pull
     let puller = match Puller::new(auth_cfg, Arc::clone(&quiet), opts) {
         Ok(p) => p,
         Err(e) => {
-            logger.error("content bootstrap: failed to create git puller", &[("error", Field::Str(e.to_string()))]);
+            logger.error(
+                "content bootstrap: failed to create git puller",
+                &[("error", Field::Str(e.to_string()))],
+            );
             return (
-                Puller::new(blogflow_gitops::AuthConfig::default(), Arc::clone(&quiet), blogflow_gitops::PullerOptions { sparse_dirs: Vec::new(), depth: 1 })
-                    .expect("default puller"),
+                Puller::new(
+                    blogflow_gitops::AuthConfig::default(),
+                    Arc::clone(&quiet),
+                    blogflow_gitops::PullerOptions {
+                        sparse_dirs: Vec::new(),
+                        depth: 1,
+                    },
+                )
+                .expect("default puller"),
                 branch,
                 dest,
             );
@@ -387,19 +431,28 @@ fn bootstrap_content(cfg: &Config, content_path: &str, logger: &Logger) -> (Pull
             if changed {
                 logger.info(
                     "content bootstrap: repository cloned successfully",
-                    &[("repo", Field::Str(sanitize_url(&repo_url))), ("branch", Field::Str(branch.clone()))],
+                    &[
+                        ("repo", Field::Str(sanitize_url(&repo_url))),
+                        ("branch", Field::Str(branch.clone())),
+                    ],
                 );
             } else {
                 logger.info(
                     "content bootstrap: repository already up to date",
-                    &[("repo", Field::Str(sanitize_url(&repo_url))), ("branch", Field::Str(branch.clone()))],
+                    &[
+                        ("repo", Field::Str(sanitize_url(&repo_url))),
+                        ("branch", Field::Str(branch.clone())),
+                    ],
                 );
             }
         }
         Err(e) => {
             logger.error(
                 "content bootstrap: clone/pull failed — continuing with defaults",
-                &[("repo", Field::Str(sanitize_url(&repo_url))), ("error", Field::Str(e.to_string()))],
+                &[
+                    ("repo", Field::Str(sanitize_url(&repo_url))),
+                    ("error", Field::Str(e.to_string())),
+                ],
             );
         }
     }

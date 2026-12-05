@@ -10,5 +10,7 @@ pub mod tokenizer;
 
 pub use index::{build, Field, Posting, SearchDoc, SearchIndex, TruncationReason};
 pub use metrics::{SearchMetrics, STATUS_ERROR, STATUS_INVALID, STATUS_OK};
-pub use search::{SearchError, SearchOptions, SearchResult, SearchResponse};
-pub use tokenizer::{count_query_terms, normalize, normalize_query, rune_len, tokenize, tokenize_normalized};
+pub use search::{SearchError, SearchOptions, SearchResponse, SearchResult};
+pub use tokenizer::{
+    count_query_terms, normalize, normalize_query, rune_len, tokenize, tokenize_normalized,
+};

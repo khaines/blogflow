@@ -17,7 +17,10 @@ fn security_headers_match_the_expected_set_with_hsts_gated_on_tls_terminated() {
 
     assert_eq!(get("X-Content-Type-Options").unwrap(), "nosniff");
     assert_eq!(get("X-Frame-Options").unwrap(), "SAMEORIGIN");
-    assert_eq!(get("Referrer-Policy").unwrap(), "strict-origin-when-cross-origin");
+    assert_eq!(
+        get("Referrer-Policy").unwrap(),
+        "strict-origin-when-cross-origin"
+    );
     assert_eq!(
         get("Content-Security-Policy").unwrap(),
         "default-src 'none'; script-src 'self'; object-src 'none'; \
@@ -30,7 +33,10 @@ frame-ancestors 'self'"
         "camera=(), microphone=(), geolocation=(), payment=(), usb=(), \
 browsing-topics=(), interest-cohort=()"
     );
-    assert!(get("Strict-Transport-Security").is_none(), "HSTS must be absent without TLS");
+    assert!(
+        get("Strict-Transport-Security").is_none(),
+        "HSTS must be absent without TLS"
+    );
 
     // With TLS termination: HSTS appears with the configured max-age.
     let mut headers = Vec::new();
@@ -44,6 +50,9 @@ browsing-topics=(), interest-cohort=()"
 
     // Applying twice does not duplicate headers.
     security::apply(&mut headers, true, 63_072_000);
-    let csp_count = headers.iter().filter(|(k, _)| k == "Content-Security-Policy").count();
+    let csp_count = headers
+        .iter()
+        .filter(|(k, _)| k == "Content-Security-Policy")
+        .count();
     assert_eq!(csp_count, 1);
 }

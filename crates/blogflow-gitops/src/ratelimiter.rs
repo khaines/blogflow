@@ -81,7 +81,12 @@ impl RateLimiter {
             self.evict_oldest(&mut entries, &mut order);
         }
         order.insert(0, ip.to_string());
-        entries.insert(ip.to_string(), Entry { timestamps: vec![now] });
+        entries.insert(
+            ip.to_string(),
+            Entry {
+                timestamps: vec![now],
+            },
+        );
         true
     }
 
@@ -97,7 +102,7 @@ impl RateLimiter {
                 Some(e) => e
                     .timestamps
                     .last()
-                    .map_or(true, |ts| *ts + self.window <= now),
+                    .is_none_or(|ts| *ts + self.window <= now),
             };
             if !expired {
                 break;

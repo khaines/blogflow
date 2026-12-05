@@ -95,9 +95,7 @@ struct DocBuild {
 fn add_field(tf: &mut BTreeMap<String, u8>, terms: &mut BTreeSet<String>, tokens: Vec<String>) {
     for t in tokens {
         let e = tf.entry(t.clone()).or_insert(0);
-        if *e < 255 {
-            *e += 1;
-        }
+        *e = e.saturating_add(1);
         terms.insert(t);
     }
 }
@@ -154,7 +152,11 @@ pub fn build(idx: Option<&ContentIndex>, cfg: &SearchConfig, generation: u64) ->
 impl SearchIndex {
     fn build_posts(&mut self, posts: &[blogflow_content::Post]) {
         for post in posts {
-            let cand = build_doc(&post.front_matter.title, &post.front_matter.tags, &post.plain_text());
+            let cand = build_doc(
+                &post.front_matter.title,
+                &post.front_matter.tags,
+                &post.plain_text(),
+            );
             let posting_count = cand.title_tf.len() + cand.tag_tf.len() + cand.body_tf.len();
             let delta = self.candidate_bytes(post, &cand);
 
@@ -179,8 +181,8 @@ impl SearchIndex {
     }
 
     fn candidate_bytes(&self, post: &blogflow_content::Post, cand: &DocBuild) -> i64 {
-        let mut b = post.slug.len() as i64 + post.front_matter.title.len() as i64
-            + PER_DOC_OVERHEAD_BYTES;
+        let mut b =
+            post.slug.len() as i64 + post.front_matter.title.len() as i64 + PER_DOC_OVERHEAD_BYTES;
         for tag in &post.front_matter.tags {
             b += tag.len() as i64;
         }
@@ -215,7 +217,11 @@ impl SearchIndex {
     fn add_postings(&mut self, id: u32, tf: BTreeMap<String, u8>, field: Field) {
         // BTreeMap iteration is already sorted → deterministic construction.
         for (t, count) in tf {
-            self.postings.entry(t).or_default().push(Posting { doc_id: id, tf: count, field });
+            self.postings.entry(t).or_default().push(Posting {
+                doc_id: id,
+                tf: count,
+                field,
+            });
             self.token_count += 1;
         }
     }

@@ -1,8 +1,6 @@
 //! Behaviour test: index build admits documents under budget and never
 //! partially.
 
-use std::collections::{BTreeMap, HashMap};
-
 use blogflow_config::SearchConfig;
 use blogflow_content::{FrontMatter, Index, Post};
 use blogflow_search::{build, TruncationReason};
@@ -42,7 +40,12 @@ fn index_build_admits_documents_under_budget_and_never_partially() {
     let idx = index_of(posts);
 
     // No caps: everything is admitted.
-    let cfg = SearchConfig { max_docs: 0, max_tokens: 0, max_index_bytes: 0, ..Default::default() };
+    let cfg = SearchConfig {
+        max_docs: 0,
+        max_tokens: 0,
+        max_index_bytes: 0,
+        ..Default::default()
+    };
     let si = build(Some(&idx), &cfg, 7);
     assert_eq!(si.doc_count(), 3);
     assert!(!si.truncated());
@@ -50,7 +53,10 @@ fn index_build_admits_documents_under_budget_and_never_partially() {
     assert!(si.token_count() > 0 && si.logical_bytes() > 0);
 
     // max_docs stops admission *before* the exceeding document.
-    let cfg = SearchConfig { max_docs: 2, ..Default::default() };
+    let cfg = SearchConfig {
+        max_docs: 2,
+        ..Default::default()
+    };
     let si = build(Some(&idx), &cfg, 8);
     assert_eq!(si.doc_count(), 2, "must never exceed max_docs");
     assert!(si.truncated());
@@ -61,9 +67,17 @@ fn index_build_admits_documents_under_budget_and_never_partially() {
     // max_tokens: a document that would push past the budget is never
     // partially indexed — token_count stays strictly within budget and the
     // rejected document is absent wholesale.
-    let cfg = SearchConfig { max_docs: 0, max_tokens: 10, ..Default::default() };
+    let cfg = SearchConfig {
+        max_docs: 0,
+        max_tokens: 10,
+        ..Default::default()
+    };
     let si = build(Some(&idx), &cfg, 9);
-    assert!(si.token_count() <= 10, "token budget respected: {}", si.token_count());
+    assert!(
+        si.token_count() <= 10,
+        "token budget respected: {}",
+        si.token_count()
+    );
     assert!(si.truncated());
     assert_eq!(si.truncation_reason(), TruncationReason::MaxTokens);
     // Whichever documents fit, none is a partial fragment: every admitted
@@ -73,7 +87,10 @@ fn index_build_admits_documents_under_budget_and_never_partially() {
     }
 
     // max_index_bytes: same document-granular guarantee.
-    let cfg = SearchConfig { max_index_bytes: 100, ..Default::default() };
+    let cfg = SearchConfig {
+        max_index_bytes: 100,
+        ..Default::default()
+    };
     let si = build(Some(&idx), &cfg, 10);
     assert!(si.logical_bytes() <= 100 + 500); // estimator granularity
     assert!(si.doc_count() < 3 || si.truncated());

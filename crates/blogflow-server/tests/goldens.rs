@@ -2,15 +2,12 @@
 //! fixtures. Goldens live in `tests/goldens/` and are regenerated with
 //! `UPDATE_GOLDENS=1 cargo test -p blogflow-server`.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use blogflow_config::default_config;
 use blogflow_content::{FrontMatter, Index, Post};
 use blogflow_otel::{go_metrics, Registry};
-use blogflow_server::{feed, handlers::Deps, metrics};
-use blogflow_theme::Engine;
-use blogflow_overlayfs::{Fs, MemFs};
+use blogflow_server::{feed, metrics};
 
 fn golden_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens")
@@ -25,8 +22,9 @@ fn assert_golden(name: &str, actual: &str) {
         std::fs::write(&path, actual).expect("write golden");
         return;
     }
-    let expected = std::fs::read_to_string(&path)
-        .unwrap_or_else(|_| panic!("golden {name} missing — run UPDATE_GOLDENS=1 cargo test -p blogflow-server"));
+    let expected = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+        panic!("golden {name} missing — run UPDATE_GOLDENS=1 cargo test -p blogflow-server")
+    });
     assert_eq!(actual, expected, "golden {name} mismatch");
 }
 
@@ -104,7 +102,12 @@ fn metrics_exposition_keeps_metric_names_buckets_and_labels_and_includes_synthes
 
     // Drop volatile lines (runtime-dependent values and timing sums) so
     // the golden covers names, bucket edges and label sets only.
-    let volatile = ["go_goroutines", "go_threads", "go_memstats_alloc_bytes", "process_open_fds"];
+    let volatile = [
+        "go_goroutines",
+        "go_threads",
+        "go_memstats_alloc_bytes",
+        "process_open_fds",
+    ];
     let stable: String = out
         .lines()
         .filter(|line| {
@@ -123,8 +126,12 @@ fn metrics_exposition_keeps_metric_names_buckets_and_labels_and_includes_synthes
 
     // The synthesized go series and the untouched HTTP families are all
     // present with their documented shapes.
-    assert!(stable.contains("go_gc_duration_seconds{quantile=\"0.95\"}"), "{stable}");
-    assert!(stable.contains("blogflow_http_requests_total{method=\"GET\",path=\"/{$}\",status=\"200\"} 1"));
+    assert!(
+        stable.contains("go_gc_duration_seconds{quantile=\"0.95\"}"),
+        "{stable}"
+    );
+    assert!(stable
+        .contains("blogflow_http_requests_total{method=\"GET\",path=\"/{$}\",status=\"200\"} 1"));
     assert!(stable.contains("blogflow_http_request_duration_seconds_bucket{le=\"0.0005\""));
     assert!(stable.contains("blogflow_http_requests_in_flight"));
 

@@ -28,10 +28,17 @@ pub enum Node {
     Action(Vec<Command>),
     /// `{{template "name" [dot]}}` — the referenced body's output is
     /// spliced in raw.
-    Template { name: Term, dot: Option<Term> },
+    Template {
+        name: Term,
+        dot: Option<Term>,
+    },
     /// `{{block "name" [dot]}}body{{end}}` — executes the named body when
     /// defined, else the inline body (html/template semantics).
-    Block { name: String, dot: Option<Term>, body: Vec<Node> },
+    Block {
+        name: String,
+        dot: Option<Term>,
+        body: Vec<Node>,
+    },
     If {
         branches: Vec<(Vec<Command>, Vec<Node>)>,
         els: Option<Vec<Node>>,
@@ -63,7 +70,10 @@ pub enum Term {
     Dot,
     /// `.Field.Sub` on the dot value, or `$var.Field.Sub` on a variable.
     /// A single-element path may also be a function name (call head).
-    Field { var: Option<String>, path: Vec<String> },
+    Field {
+        var: Option<String>,
+        path: Vec<String>,
+    },
     Str(String),
     Int(i64),
     Float(f64),
@@ -92,9 +102,16 @@ struct Parser {
 /// Parses a template file, hoisting `{{define}}` exports (Go
 /// `template.Template.Parse` semantics).
 pub fn parse_file(src: &str) -> Result<ParsedFile, String> {
-    let mut p = Parser { src: src.chars().collect(), pos: 0, defines: BTreeMap::new() };
+    let mut p = Parser {
+        src: src.chars().collect(),
+        pos: 0,
+        defines: BTreeMap::new(),
+    };
     let body = p.parse_nodes(false)?;
-    Ok(ParsedFile { body, defines: p.defines })
+    Ok(ParsedFile {
+        body,
+        defines: p.defines,
+    })
 }
 
 impl Parser {
@@ -213,7 +230,7 @@ impl Parser {
         &mut self,
         first_cond: Vec<Command>,
         first_body: Vec<Node>,
-    ) -> Result<(Vec<(Vec<Command>, Vec<Node>)>, Option<Vec<Node>>), String> {
+    ) -> Result<IfChain, String> {
         let mut branches = vec![(first_cond, first_body)];
         let mut els = None;
         loop {
@@ -244,7 +261,7 @@ impl Parser {
                 self.pos += action_len;
                 break;
             } else {
-                return Err(format!("unexpected {} in {{{{if}}}}", kw_action(&word)));
+                return Err(format!("unexpected {} in {{{{if}}}}", kw_action(word)));
             }
         }
         Ok((branches, els))
@@ -253,13 +270,21 @@ impl Parser {
     fn parse_range(&mut self, pipe_src: &str) -> Result<Node, String> {
         let (key_var, val_var, seq_src) = match find_top_level(pipe_src, ":=") {
             Some(idx) => {
-                let vars: Vec<String> =
-                    pipe_src[..idx].split(',').map(|s| s.trim().to_string()).collect();
+                let vars: Vec<String> = pipe_src[..idx]
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .collect();
                 match vars.as_slice() {
-                    [k, v] => {
-                        (Some(k.clone()), Some(v.clone()), pipe_src[idx + 2..].trim().to_string())
-                    }
-                    [v] => (None, Some(v.clone()), pipe_src[idx + 2..].trim().to_string()),
+                    [k, v] => (
+                        Some(k.clone()),
+                        Some(v.clone()),
+                        pipe_src[idx + 2..].trim().to_string(),
+                    ),
+                    [v] => (
+                        None,
+                        Some(v.clone()),
+                        pipe_src[idx + 2..].trim().to_string(),
+                    ),
                     _ => return Err("invalid {{range}} variables".to_string()),
                 }
             }
@@ -283,11 +308,15 @@ impl Parser {
                 let close = next.find("}}").unwrap_or(next.len());
                 self.pos += open + 2 + close + 2;
             }
-            Some(_) => {
-                return Err("expected {{else}} or {{end}} after {{range}}".to_string())
-            }
+            Some(_) => return Err("expected {{else}} or {{end}} after {{range}}".to_string()),
         }
-        Ok(Node::Range { key_var, val_var, seq, body, els })
+        Ok(Node::Range {
+            key_var,
+            val_var,
+            seq,
+            body,
+            els,
+        })
     }
 
     fn parse_with(&mut self, pipe_src: &str) -> Result<Node, String> {
@@ -313,9 +342,7 @@ impl Parser {
                 let close = next.find("}}").unwrap_or(next.len());
                 self.pos += open + 2 + close + 2;
             }
-            Some(_) => {
-                return Err("expected {{else}} or {{end}} after {{with}}".to_string())
-            }
+            Some(_) => return Err("expected {{else}} or {{end}} after {{with}}".to_string()),
         }
         Ok(Node::With { pipe, body, els })
     }
@@ -328,9 +355,11 @@ impl Parser {
                 self.pos += open + 2 + close + 2;
                 Ok(())
             }
-            Some((_, body)) => {
-                Err(format!("expected {}, found {}", kw_action(kw), kw_action(body.trim())))
-            }
+            Some((_, body)) => Err(format!(
+                "expected {}, found {}",
+                kw_action(kw),
+                kw_action(body.trim())
+            )),
         }
     }
 }
@@ -354,7 +383,9 @@ fn after_word(s: &str) -> String {
 }
 
 fn string_literal_arg(s: &str) -> Option<String> {
-    let rest = s.split_once(char::is_whitespace).map(|(_, r)| r.trim_start())?;
+    let rest = s
+        .split_once(char::is_whitespace)
+        .map(|(_, r)| r.trim_start())?;
     if !rest.starts_with('"') {
         return None;
     }
@@ -364,16 +395,15 @@ fn string_literal_arg(s: &str) -> Option<String> {
 
 /// Extracts the second argument of `{{block "name" .}}` as a term source.
 fn second_term_arg(s: &str) -> Option<Term> {
-    let rest = s.split_once(char::is_whitespace).map(|(_, r)| r.trim_start())?;
+    let rest = s
+        .split_once(char::is_whitespace)
+        .map(|(_, r)| r.trim_start())?;
     let after_name = rest.split_once('"')?.1;
     let after_quote = after_name.split_once('"')?.1.trim();
     if after_quote.is_empty() {
         return None;
     }
-    match parse_term(&tokenize(after_quote).ok()?.first()?.clone()).ok()? {
-        Some(t) => Some(t),
-        None => None,
-    }
+    parse_term(tokenize(after_quote).ok()?.first()?).ok()?
 }
 
 fn find_top_level(s: &str, needle: &str) -> Option<usize> {
@@ -384,10 +414,8 @@ fn find_top_level(s: &str, needle: &str) -> Option<usize> {
     while i < chars.len() {
         match chars[i] {
             '"' => in_str = !in_str,
-            c if !in_str && c == nchars[0] => {
-                if chars[i..i + nchars.len()] == nchars[..] {
-                    return Some(i);
-                }
+            c if !in_str && c == nchars[0] && chars[i..i + nchars.len()] == nchars[..] => {
+                return Some(i);
             }
             _ => {}
         }
@@ -503,9 +531,12 @@ fn parse_term(tok: &Tok) -> Result<Option<Term>, String> {
         let mut parts = w.split('.');
         let var = parts.next().unwrap_or("$").to_string();
         let path: Vec<String> = parts.map(str::to_string).collect();
-        Ok(Some(Term::Field { var: Some(var), path }))
-    } else if w.starts_with('.') {
-        let path: Vec<String> = w[1..].split('.').map(str::to_string).collect();
+        Ok(Some(Term::Field {
+            var: Some(var),
+            path,
+        }))
+    } else if let Some(stripped) = w.strip_prefix('.') {
+        let path: Vec<String> = stripped.split('.').map(str::to_string).collect();
         Ok(Some(Term::Field { var: None, path }))
     } else if let Ok(f) = w.parse::<f64>() {
         if w.contains('.') {
@@ -534,7 +565,7 @@ fn parse_pipeline(src: &str) -> Result<Vec<Command>, String> {
         let head = parse_term(&head_tok)?
             .ok_or_else(|| format!("unexpected {:?} in head position", head_tok.0))?;
         let mut args = Vec::new();
-        while let Some(t) = toks.next() {
+        for t in toks {
             if let Some(term) = parse_term(&t)? {
                 args.push(term);
             }
@@ -570,7 +601,10 @@ pub fn execute(
                 let v = exec_pipeline(set, pipe, dot, vars, funcs)?;
                 out.push_str(&render_value(&v));
             }
-            Node::Template { name, dot: dot_term } => {
+            Node::Template {
+                name,
+                dot: dot_term,
+            } => {
                 let name_val = eval_term(set, name, dot, vars, funcs)?;
                 let name = match name_val {
                     Value::Str(s) | Value::Html(s) => s,
@@ -591,7 +625,11 @@ pub fn execute(
                 })?;
                 execute(set, body, &dot_arg, &mut vars.clone(), funcs, out)?;
             }
-            Node::Block { name, dot: dot_term, body } => {
+            Node::Block {
+                name,
+                dot: dot_term,
+                body,
+            } => {
                 let dot_arg = match dot_term {
                     Some(t) => eval_term(set, t, dot, vars, funcs)?,
                     None => dot.clone(),
@@ -617,13 +655,20 @@ pub fn execute(
                     }
                 }
             }
-            Node::Range { key_var, val_var, seq, body, els } => {
+            Node::Range {
+                key_var,
+                val_var,
+                seq,
+                body,
+                els,
+            } => {
                 let v = exec_pipeline(set, seq, dot, vars, funcs)?;
                 let items: Vec<(Value, Value)> = match &v {
                     Value::Seq(s) => s.iter().map(|x| (Value::Int(0), x.clone())).collect(),
-                    Value::Map(m) => {
-                        m.iter().map(|(k, x)| (Value::Str(k.clone()), x.clone())).collect()
-                    }
+                    Value::Map(m) => m
+                        .iter()
+                        .map(|(k, x)| (Value::Str(k.clone()), x.clone()))
+                        .collect(),
                     other => {
                         return Err(format!("range can't iterate over {}", other.to_go_string()))
                     }
@@ -730,9 +775,11 @@ fn exec_command(
                     type_name_of(start)
                 ));
             }
-            if fed.is_some() && path.len() == 1 {
-                // Piped value replaces a bare field lookup.
-                return Ok(fed.unwrap().clone());
+            if let Some(fed) = fed {
+                if path.len() == 1 {
+                    // Piped value replaces a bare field lookup.
+                    return Ok(fed.clone());
+                }
             }
             exec_field_path(start, path)
         }
@@ -777,7 +824,10 @@ fn exec_field_path(base: &Value, path: &[String]) -> Result<Value, String> {
                 format!("can't evaluate field {seg} in type map[string]interface {{}}")
             })?,
             other => {
-                return Err(format!("can't evaluate field {seg} in type {}", type_name_of(other)))
+                return Err(format!(
+                    "can't evaluate field {seg} in type {}",
+                    type_name_of(other)
+                ))
             }
         };
     }
@@ -804,12 +854,19 @@ fn exec_method(base: &Value, method: &str, args: Vec<Value>) -> Result<Value, St
             Value::Str(layout) => Ok(Value::Str(crate::gofmt::format_time(base, layout))),
             _ => Err("Format expects a string layout".to_string()),
         },
-        _ => Err(format!("can't evaluate method {method} on {}", type_name_of(base))),
+        _ => Err(format!(
+            "can't evaluate method {method} on {}",
+            type_name_of(base)
+        )),
     }
 }
 
+/// The result of parsing an `{{if}}` chain: branches plus an optional
+/// `{{else}}` body.
+type IfChain = (Vec<(Vec<Command>, Vec<Node>)>, Option<Vec<Node>>);
+
 fn eval_term(
-    set: &TemplateSet,
+    _set: &TemplateSet,
     term: &Term,
     dot: &Value,
     vars: &BTreeMap<String, Value>,
@@ -844,9 +901,14 @@ mod dbg_tests {
     use super::*;
     #[test]
     fn dbg_footer() {
-        let src = r##"{{define "partials/footer.html"}}<footer>&copy; {{ .Year }}</footer>{{end}}"##;
+        let src =
+            r##"{{define "partials/footer.html"}}<footer>&copy; {{ .Year }}</footer>{{end}}"##;
         let r = parse_file(src);
-        println!("{:?}", r.as_ref().map(|p| p.defines.keys().cloned().collect::<Vec<_>>()));
+        println!(
+            "{:?}",
+            r.as_ref()
+                .map(|p| p.defines.keys().cloned().collect::<Vec<_>>())
+        );
         r.unwrap();
     }
 }
@@ -882,6 +944,12 @@ mod dbg2 {
         let d = Value::map([("Title", Value::str("Café"))]);
         let mut out = String::new();
         let r = execute(&set, &set["t"], &d, &mut BTreeMap::new(), &funcs, &mut out);
-        println!("ERR={r:?} OUT={out:?} PARSED={:#?} DEF={:#?}", parse_file(r##"{{define "c"}}{{ urlize .Title }}{{end}}x{{template "p" .}}"##), parse_file(r##"{{define "c"}}{{ urlize .Title }}{{end}}x{{template "p" .}}"##).unwrap().defines);
+        println!(
+            "ERR={r:?} OUT={out:?} PARSED={:#?} DEF={:#?}",
+            parse_file(r##"{{define "c"}}{{ urlize .Title }}{{end}}x{{template "p" .}}"##),
+            parse_file(r##"{{define "c"}}{{ urlize .Title }}{{end}}x{{template "p" .}}"##)
+                .unwrap()
+                .defines
+        );
     }
 }

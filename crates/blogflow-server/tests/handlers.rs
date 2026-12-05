@@ -55,7 +55,9 @@ async fn static_homepage_bypasses_templates_and_drops_the_csp_header() {
         .headers()
         .get("x-content-type-options")
         .map(|v| v.to_str().unwrap().to_string());
-    let body = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+    let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+        .await
+        .unwrap();
 
     // The raw file is served, not a template render.
     assert_eq!(body.as_ref(), b"<h1>Static Home</h1>");
@@ -75,6 +77,8 @@ async fn static_homepage_bypasses_templates_and_drops_the_csp_header() {
         )
         .await
         .unwrap();
-    let body = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+    let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+        .await
+        .unwrap();
     assert_eq!(body.as_ref(), b"<h1>Static Home</h1>");
 }

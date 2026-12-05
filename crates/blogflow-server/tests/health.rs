@@ -8,7 +8,7 @@ use blogflow_config::{default_config, Config};
 use blogflow_content::Index;
 use blogflow_overlayfs::{Fs, MemFs};
 use blogflow_server::health;
-use blogflow_server::{build_router, build_ops_router, ServerState};
+use blogflow_server::{build_ops_router, build_router, ServerState};
 use blogflow_theme::Engine;
 use tower::ServiceExt;
 
@@ -64,11 +64,17 @@ fn strict_readiness_returns_503_with_no_content_while_plain_readiness_returns_20
     // /readyz/content probe.
     assert_eq!(
         health::content_ready(Some(1)),
-        health::HealthResponse { status: 200, body: "content available".into() }
+        health::HealthResponse {
+            status: 200,
+            body: "content available".into()
+        }
     );
     assert_eq!(
         health::content_ready(Some(0)),
-        health::HealthResponse { status: 503, body: "no content".into() }
+        health::HealthResponse {
+            status: 503,
+            body: "no content".into()
+        }
     );
     assert_eq!(health::health().body, "ok");
 }

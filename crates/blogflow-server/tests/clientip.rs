@@ -46,14 +46,20 @@ fn client_ip_is_resolved_from_forwarded_headers_right_to_left() {
         "2001:db8::1"
     );
     // X-Real-IP is consulted only when XFF is absent/empty.
-    assert_eq!(r.client_ip("10.0.0.1:1234", &[], "198.51.100.3"), "198.51.100.3");
+    assert_eq!(
+        r.client_ip("10.0.0.1:1234", &[], "198.51.100.3"),
+        "198.51.100.3"
+    );
     assert_eq!(
         r.client_ip("10.0.0.1:1234", &["".to_string()], "198.51.100.3"),
         "198.51.100.3"
     );
     // Bare-IP trusted entries work as /32.
     let r = ClientIpResolver::new(&["10.0.0.1".to_string()]).unwrap();
-    assert_eq!(r.client_ip("10.0.0.1:9", &["198.51.100.9".to_string()], ""), "198.51.100.9");
+    assert_eq!(
+        r.client_ip("10.0.0.1:9", &["198.51.100.9".to_string()], ""),
+        "198.51.100.9"
+    );
     // Invalid CIDRs are rejected at construction.
     assert!(ClientIpResolver::new(&["not-an-ip".to_string()]).is_err());
 }

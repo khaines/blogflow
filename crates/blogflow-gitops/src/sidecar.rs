@@ -62,7 +62,7 @@ impl SidecarStrategy {
         reloader: ContentReloader,
         logger: Arc<Logger>,
         debounce: Duration,
-        mut events: std::sync::mpsc::Receiver<notify::Result<notify::Event>>,
+        events: std::sync::mpsc::Receiver<notify::Result<notify::Event>>,
         stop: std::sync::mpsc::Receiver<()>,
     ) {
         let mut deadline: Option<Instant> = None;
@@ -87,7 +87,10 @@ impl SidecarStrategy {
                     // Only symlink-swap-like events count.
                     let is_swap = event.kind.is_create()
                         || event.kind.is_remove()
-                        || matches!(event.kind, notify::EventKind::Modify(notify::event::ModifyKind::Name(_)));
+                        || matches!(
+                            event.kind,
+                            notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+                        );
                     if !is_swap {
                         continue;
                     }
@@ -98,7 +101,7 @@ impl SidecarStrategy {
                     logger.error("sidecar watcher error", &[]);
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if deadline.map_or(false, |d| Instant::now() >= d) {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
                         logger.info("symlink swap detected, reloading content", &[]);
                         if let Err(e) = (reloader)() {
                             logger.error(
@@ -141,8 +144,10 @@ impl Strategy for SidecarStrategy {
         *self.watcher.lock().unwrap() = Some(watcher);
         *started = true;
         drop(started);
-        self.logger
-            .info("sidecar strategy started", &[("dir", blogflow_otel::Field::Str(dir.display().to_string()))]);
+        self.logger.info(
+            "sidecar strategy started",
+            &[("dir", blogflow_otel::Field::Str(dir.display().to_string()))],
+        );
 
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let _ = self.stop_tx.set(stop_tx);

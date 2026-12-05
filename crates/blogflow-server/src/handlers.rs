@@ -55,7 +55,11 @@ impl Deps {
     ) -> Deps {
         Deps {
             config: RwLock::new(Arc::new(cfg)),
-            snap: RwLock::new(Arc::new(SiteSnapshot { generation: 0, content: idx, search: None })),
+            snap: RwLock::new(Arc::new(SiteSnapshot {
+                generation: 0,
+                content: idx,
+                search: None,
+            })),
             gen: std::sync::atomic::AtomicU64::new(0),
             theme: theme_engine,
             overlay: None,
@@ -84,12 +88,14 @@ impl Deps {
 
     /// Records the router-build value of search.enabled.
     pub fn set_search_enabled(&self, v: bool) {
-        self.search_enabled.store(v, std::sync::atomic::Ordering::SeqCst);
+        self.search_enabled
+            .store(v, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Reports whether the /search route is registered.
     pub fn search_enabled(&self) -> bool {
-        self.search_enabled.load(std::sync::atomic::Ordering::SeqCst)
+        self.search_enabled
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Returns the current content+search snapshot.
@@ -110,8 +116,11 @@ impl Deps {
     /// Atomically publishes a new content+search generation and clears
     /// the cached static homepage.
     pub fn set_snapshot(&self, gen: u64, idx: Arc<Index>, si: Option<Arc<SearchIndex>>) {
-        *self.snap.write().expect("deps poisoned") =
-            Arc::new(SiteSnapshot { generation: gen, content: idx, search: si });
+        *self.snap.write().expect("deps poisoned") = Arc::new(SiteSnapshot {
+            generation: gen,
+            content: idx,
+            search: si,
+        });
         *self.static_html.write().expect("deps poisoned") = None;
     }
 
@@ -130,7 +139,8 @@ impl Deps {
     /// Increments the content views counter (Go `RecordContentView`).
     fn record_content_view(&self, content_type: &str, slug: &str) {
         if let Some(vec) = &self.content_views {
-            vec.with_label_values(&[("type", content_type), ("slug", slug)]).add(1.0);
+            vec.with_label_values(&[("type", content_type), ("slug", slug)])
+                .add(1.0);
         }
     }
 
@@ -186,21 +196,27 @@ impl Deps {
                 // server-set CSP so it does not block inline content. The
                 // middleware drops it via this marker header.
                 headers.push(("X-Blogflow-No-Csp".into(), "true".into()));
-                return Ok(Rendered { status: 200, headers, body: cached });
+                return Ok(Rendered {
+                    status: 200,
+                    headers,
+                    body: cached,
+                });
             }
             let Some(overlay) = &self.overlay else {
                 return self.list(None);
             };
-            let data = overlay
-                .open(path)
-                .and_then(|mut f| f.read_all());
+            let data = overlay.open(path).and_then(|f| f.read_all());
             let Ok(data) = data else {
                 return self.list(None);
             };
             *self.static_html.write().expect("deps poisoned") = Some(data.clone());
             let mut headers = vec![("Content-Type".into(), "text/html; charset=utf-8".into())];
             headers.push(("X-Blogflow-No-Csp".into(), "true".into()));
-            return Ok(Rendered { status: 200, headers, body: data });
+            return Ok(Rendered {
+                status: 200,
+                headers,
+                body: data,
+            });
         }
         // page:<slug>
         let slug = hp.strip_prefix("page:").unwrap_or(hp);
@@ -275,8 +291,7 @@ impl Deps {
             return self.not_found();
         };
         self.record_content_view("post", slug);
-        let data =
-            self.page_data(Some(post), None, &[], "", &post.front_matter.title, None);
+        let data = self.page_data(Some(post), None, &[], "", &post.front_matter.title, None);
         self.render("templates/post.html", data, 200)
     }
 
@@ -287,8 +302,7 @@ impl Deps {
             return self.not_found();
         };
         self.record_content_view("page", slug);
-        let data =
-            self.page_data(None, Some(page), &[], "", &page.front_matter.title, None);
+        let data = self.page_data(None, Some(page), &[], "", &page.front_matter.title, None);
         self.render("templates/page.html", data, 200)
     }
 
@@ -353,7 +367,10 @@ fn post_value(post: &blogflow_content::Post) -> Value {
         ("ReadingTime", Value::Int(post.reading_time)),
         ("Tags", tags),
         ("Image", Value::str(post.front_matter.image.clone())),
-        ("Description", Value::str(post.front_matter.description.clone())),
+        (
+            "Description",
+            Value::str(post.front_matter.description.clone()),
+        ),
         ("Path", Value::str(post.path.clone())),
     ])
 }
@@ -450,12 +467,25 @@ fn with_page_urls(mut p: Pagination, url: impl Fn(i64) -> String) -> Value {
 }
 
 /// Returns a page slice and pagination metadata (Go `paginate`).
-pub fn paginate(posts: &[blogflow_content::Post], page: i64, per_page: i64) -> (Vec<blogflow_content::Post>, Pagination) {
+pub fn paginate(
+    posts: &[blogflow_content::Post],
+    page: i64,
+    per_page: i64,
+) -> (Vec<blogflow_content::Post>, Pagination) {
     // per_page == 0 disables pagination.
     if per_page == 0 {
         return (
             posts.to_vec(),
-            Pagination { current_page: 1, total_pages: 1, has_prev: false, has_next: false, prev_page: 0, next_page: 2, prev_url: String::new(), next_url: String::new() },
+            Pagination {
+                current_page: 1,
+                total_pages: 1,
+                has_prev: false,
+                has_next: false,
+                prev_page: 0,
+                next_page: 2,
+                prev_url: String::new(),
+                next_url: String::new(),
+            },
         );
     }
     let per_page = if per_page < 0 { 10 } else { per_page };

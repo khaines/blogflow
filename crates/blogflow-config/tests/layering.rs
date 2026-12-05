@@ -53,8 +53,7 @@ fn env_overrides_win_over_site_yaml_which_wins_over_embedded_defaults() {
         "site:\n  title: \"From Site Yaml\"\nserver:\n  port: 9090\n",
     )]);
     // config → defaults overlay: the config layer's site.yaml wins.
-    let overlay =
-        OverlayFs::new(vec![config, defaults]).with_layer_names(&["config", "defaults"]);
+    let overlay = OverlayFs::new(vec![config, defaults]).with_layer_names(&["config", "defaults"]);
     let loader = Loader::new(Arc::new(overlay));
 
     // No env: site.yaml layer wins over embedded defaults; keys absent
@@ -87,7 +86,10 @@ fn unknown_yaml_keys_are_rejected() {
     let err = loader.load().unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("parsing site.yaml"), "{msg}");
-    assert!(msg.contains("titel") || msg.contains("unknown field"), "{msg}");
+    assert!(
+        msg.contains("titel") || msg.contains("unknown field"),
+        "{msg}"
+    );
 }
 
 /// A config file containing an inline secret pattern or a
@@ -107,7 +109,10 @@ fn inline_secret_patterns_in_config_are_rejected() {
     );
 
     // ${BLOGFLOW_*} placeholder reference.
-    let fs = memfs(&[("site.yaml", "site:\n  base_url: ${BLOGFLOW_SITE_BASE_URL}\n")]);
+    let fs = memfs(&[(
+        "site.yaml",
+        "site:\n  base_url: ${BLOGFLOW_SITE_BASE_URL}\n",
+    )]);
     let err = Loader::new(fs).load().unwrap_err();
     assert!(err.to_string().contains("secret pattern detected"), "{err}");
 

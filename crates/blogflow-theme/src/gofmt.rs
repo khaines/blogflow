@@ -39,8 +39,8 @@ fn format_with_layout(t: &DateTime<Utc>, layout: &str) -> String {
 
 /// Recognised Go reference tokens, matched longest-first.
 const TOKENS: &[&str] = &[
-    "MST", "-07:00", "-0700", "Z07:00", "Z0700", "January", "Monday", "Jan", "Mon", "2006",
-    "01", "02", "15", "03", "04", "05", "06", "PM", "pm", "AM", "am", "2", "1", "3", "4", "5",
+    "MST", "-07:00", "-0700", "Z07:00", "Z0700", "January", "Monday", "Jan", "Mon", "2006", "01",
+    "02", "15", "03", "04", "05", "06", "PM", "pm", "AM", "am", "2", "1", "3", "4", "5",
 ];
 
 fn match_token(rest: &str) -> Option<&'static str> {
@@ -94,17 +94,33 @@ fn render_token(t: &DateTime<Utc>, tok: &str) -> String {
 }
 
 fn full_month(m: u32) -> &'static str {
-    ["", "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
-        .get(m as usize)
-        .copied()
-        .unwrap_or("")
+    [
+        "",
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ]
+    .get(m as usize)
+    .copied()
+    .unwrap_or("")
 }
 
 fn short_month(m: u32) -> &'static str {
-    ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-        .get(m as usize)
-        .copied()
-        .unwrap_or("")
+    [
+        "", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .get(m as usize)
+    .copied()
+    .unwrap_or("")
 }
 
 fn full_weekday(d: chrono::Weekday) -> &'static str {

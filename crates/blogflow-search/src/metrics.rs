@@ -14,7 +14,9 @@ pub const SEARCH_BUCKETS: [f64; 11] = [
 ];
 
 /// Result-count buckets.
-pub const RESULT_COUNT_BUCKETS: [f64; 11] = [0.0, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 250.0, 500.0, 1000.0];
+pub const RESULT_COUNT_BUCKETS: [f64; 11] = [
+    0.0, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 250.0, 500.0, 1000.0,
+];
 
 /// Rebuild-duration buckets.
 pub const REBUILD_BUCKETS: [f64; 11] = [

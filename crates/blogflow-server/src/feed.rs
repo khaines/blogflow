@@ -50,7 +50,10 @@ pub fn write_xml_cached(
 
     let mut headers = vec![
         ("Content-Type".to_string(), content_type.to_string()),
-        ("Cache-Control".to_string(), "public, max-age=3600".to_string()),
+        (
+            "Cache-Control".to_string(),
+            "public, max-age=3600".to_string(),
+        ),
         ("ETag".to_string(), etag.clone()),
     ];
     if let Some(lm) = last_mod {
@@ -63,20 +66,36 @@ pub fn write_xml_cached(
     // If-None-Match takes precedence (RFC 7232 §3.2).
     if let Some(inm) = if_none_match {
         if etag_matches(inm, &etag) {
-            return Rendered { status: 304, headers, body: Vec::new() };
+            return Rendered {
+                status: 304,
+                headers,
+                body: Vec::new(),
+            };
         }
         // ETag did not match — serve fresh; skip If-Modified-Since.
-        return Rendered { status: 200, headers, body: body.to_vec() };
+        return Rendered {
+            status: 200,
+            headers,
+            body: body.to_vec(),
+        };
     }
     if let (Some(lm), Some(ims)) = (last_mod, if_modified_since) {
         if let Ok(t) = http_date_parse(ims) {
             if lm.with_timezone(&chrono::Utc) >= t {
-                return Rendered { status: 304, headers, body: Vec::new() };
+                return Rendered {
+                    status: 304,
+                    headers,
+                    body: Vec::new(),
+                };
             }
         }
     }
 
-    Rendered { status: 200, headers, body: body.to_vec() }
+    Rendered {
+        status: 200,
+        headers,
+        body: body.to_vec(),
+    }
 }
 
 /// Reports whether the If-None-Match value matches the ETag (wildcard and
@@ -114,20 +133,19 @@ fn http_date_parse(s: &str) -> Result<chrono::DateTime<chrono::Utc>, String> {
 }
 
 /// Builds the Atom or RSS 2.0 feed body (Go `FeedHandler`).
-pub fn build_feed(
-    cfg: &blogflow_config::Config,
-    posts: &[Post],
-) -> (String, Vec<u8>) {
-    let limit = if cfg.feed.items <= 0 { 20 } else { cfg.feed.items as usize };
+pub fn build_feed(cfg: &blogflow_config::Config, posts: &[Post]) -> (String, Vec<u8>) {
+    let limit = if cfg.feed.items <= 0 {
+        20
+    } else {
+        cfg.feed.items as usize
+    };
     let posts: Vec<&Post> = posts.iter().take(limit).collect();
 
     if cfg.feed.type_ == "rss" {
-        let mut last_mod: Option<chrono::DateTime<chrono::Utc>> = None;
         let mut pub_date = String::new();
         if let Some(first) = posts.first() {
             if let Some(d) = first.front_matter.date {
-                last_mod = Some(d.with_timezone(&chrono::Utc));
-                pub_date = fmt_rfc1123z(&last_mod.unwrap());
+                pub_date = fmt_rfc1123z(&d.with_timezone(&chrono::Utc));
             }
         }
         let mut items = String::new();
@@ -152,7 +170,10 @@ pub fn build_feed(
         let lang = if cfg.site.language.is_empty() {
             String::new()
         } else {
-            format!("      <language>{}</language>\n", xml_escape(&cfg.site.language))
+            format!(
+                "      <language>{}</language>\n",
+                xml_escape(&cfg.site.language)
+            )
         };
         let body = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\">\n  <channel>\n    \
@@ -164,14 +185,15 @@ pub fn build_feed(
             xml_escape(&pub_date),
             items,
         );
-        ("application/rss+xml; charset=utf-8".into(), body.into_bytes())
+        (
+            "application/rss+xml; charset=utf-8".into(),
+            body.into_bytes(),
+        )
     } else {
-        let mut last_mod: Option<chrono::DateTime<chrono::Utc>> = None;
         let mut updated = chrono::Utc::now().to_rfc3339();
         if let Some(first) = posts.first() {
             if let Some(d) = first.front_matter.date {
-                last_mod = Some(d.with_timezone(&chrono::Utc));
-                updated = fmt_rfc3339(&last_mod.unwrap());
+                updated = fmt_rfc3339(&d.with_timezone(&chrono::Utc));
             }
         }
         let mut entries = String::new();
@@ -214,12 +236,18 @@ pub fn build_feed(
             xml_escape(&cfg.site.base_url),
             entries,
         );
-        ("application/atom+xml; charset=utf-8".into(), body.into_bytes())
+        (
+            "application/atom+xml; charset=utf-8".into(),
+            body.into_bytes(),
+        )
     }
 }
 
 /// Builds the sitemap.xml body (Go `SitemapHandler`).
-pub fn build_sitemap(cfg: &blogflow_config::Config, idx: &blogflow_content::Index) -> (String, Vec<u8>, Option<chrono::DateTime<chrono::Utc>>) {
+pub fn build_sitemap(
+    cfg: &blogflow_config::Config,
+    idx: &blogflow_content::Index,
+) -> (String, Vec<u8>, Option<chrono::DateTime<chrono::Utc>>) {
     let base = cfg.site.base_url.as_str();
     let mut urls = String::new();
     let mut last_mod: Option<chrono::DateTime<chrono::Utc>> = None;
@@ -229,7 +257,7 @@ pub fn build_sitemap(cfg: &blogflow_config::Config, idx: &blogflow_content::Inde
     if let Some(first) = idx.posts.first() {
         if let Some(d) = first.front_matter.date {
             home_lastmod = format!("<lastmod>{}</lastmod>\n    ", d.format("%Y-%m-%d"));
-            if last_mod.map_or(true, |m| d > m) {
+            if last_mod.is_none_or(|m| d > m) {
                 last_mod = Some(d);
             }
         }
@@ -241,17 +269,29 @@ pub fn build_sitemap(cfg: &blogflow_config::Config, idx: &blogflow_content::Inde
     ));
 
     for p in &idx.posts {
-        push_url(&mut urls, &format!("{}/posts/{}", base, p.slug), "weekly", "0.8", p);
+        push_url(
+            &mut urls,
+            &format!("{}/posts/{}", base, p.slug),
+            "weekly",
+            "0.8",
+            p,
+        );
         if let Some(d) = p.front_matter.date {
-            if last_mod.map_or(true, |m| d > m) {
+            if last_mod.is_none_or(|m| d > m) {
                 last_mod = Some(d);
             }
         }
     }
     for p in &idx.pages {
-        push_url(&mut urls, &format!("{}/{}", base, p.slug), "monthly", "0.6", p);
+        push_url(
+            &mut urls,
+            &format!("{}/{}", base, p.slug),
+            "monthly",
+            "0.6",
+            p,
+        );
         if let Some(d) = p.front_matter.date {
-            if last_mod.map_or(true, |m| d > m) {
+            if last_mod.is_none_or(|m| d > m) {
                 last_mod = Some(d);
             }
         }
@@ -261,7 +301,11 @@ pub fn build_sitemap(cfg: &blogflow_config::Config, idx: &blogflow_content::Inde
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n{}</urlset>\n",
         urls
     );
-    ("application/xml; charset=utf-8".into(), body.into_bytes(), last_mod)
+    (
+        "application/xml; charset=utf-8".into(),
+        body.into_bytes(),
+        last_mod,
+    )
 }
 
 fn push_url(urls: &mut String, loc: &str, freq: &str, priority: &str, p: &Post) {

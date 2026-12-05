@@ -1,7 +1,5 @@
 //! Behaviour test: queries exceeding complexity limits are rejected.
 
-use std::collections::{BTreeMap, HashMap};
-
 use blogflow_config::SearchConfig;
 use blogflow_content::{FrontMatter, Index, Post};
 use blogflow_search::{build, SearchError, SearchOptions};
@@ -34,7 +32,11 @@ fn index_of(posts: Vec<Post>) -> Index {
 #[test]
 fn queries_exceeding_complexity_limits_are_rejected() {
     let idx = index_of(vec![
-        post("rust-guide", "Rust guide", "ownership and borrowing in rust"),
+        post(
+            "rust-guide",
+            "Rust guide",
+            "ownership and borrowing in rust",
+        ),
         post("go-guide", "Go guide", "concurrency in go with channels"),
     ]);
     let cfg = SearchConfig {
@@ -56,18 +58,28 @@ fn queries_exceeding_complexity_limits_are_rejected() {
     assert!(!resp.results[0].excerpt.contains('<'));
 
     // Duplicate terms collapse: "go go" scores like "go".
-    let one = si.search(Some(&idx), "go", SearchOptions::default()).unwrap();
-    let dup = si.search(Some(&idx), "go go go", SearchOptions::default()).unwrap();
+    let one = si
+        .search(Some(&idx), "go", SearchOptions::default())
+        .unwrap();
+    let dup = si
+        .search(Some(&idx), "go go go", SearchOptions::default())
+        .unwrap();
     assert_eq!(one.total, dup.total);
 
     // More unique terms than max_query_terms → 400-class error.
     let err = si
-        .search(Some(&idx), "rust go concurrency channels borrowing", SearchOptions::default())
+        .search(
+            Some(&idx),
+            "rust go concurrency channels borrowing",
+            SearchOptions::default(),
+        )
         .expect_err("too many terms must be rejected");
     assert_eq!(err, SearchError::QueryTooComplex);
 
     // Unknown terms still return a valid empty response (not an error).
-    let resp = si.search(Some(&idx), "nonexistentterm", SearchOptions::default()).unwrap();
+    let resp = si
+        .search(Some(&idx), "nonexistentterm", SearchOptions::default())
+        .unwrap();
     assert_eq!(resp.total, 0);
     assert!(resp.results.is_empty());
 }

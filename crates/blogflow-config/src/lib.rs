@@ -15,8 +15,8 @@ mod secrets;
 
 pub use config::{
     default_config, validate, CacheConfig, Config, ConfigError, ContentConfig, FeedConfig,
-    FieldError, SearchConfig, SecretInYamlError, ServerConfig, SiteConfig, SyncConfig,
-    ThemeConfig, WebhookConfig, MAX_CONFIG_FILE_SIZE,
+    FieldError, SearchConfig, SecretInYamlError, ServerConfig, SiteConfig, SyncConfig, ThemeConfig,
+    WebhookConfig, MAX_CONFIG_FILE_SIZE,
 };
 pub use env::{apply_env_overrides, parse_go_bool, EnvError};
 pub use goduration::parse_go_duration;

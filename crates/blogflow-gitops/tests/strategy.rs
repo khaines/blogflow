@@ -41,17 +41,15 @@ fn webhook_strategy_requires_an_ip_resolver() {
     assert!(err.message.contains("requires an IP resolver"), "{err}");
 
     // With a resolver it constructs and reports its name.
-    let s = new_strategy(
-        &cfg,
-        reloader(),
-        logger(),
-        Some(Arc::new(FixedIp)),
-    )
-    .expect("webhook strategy with resolver");
+    let s = new_strategy(&cfg, reloader(), logger(), Some(Arc::new(FixedIp)))
+        .expect("webhook strategy with resolver");
     assert_eq!(s.name(), "webhook");
 
     // Unknown strategies are refused.
-    let cfg = SyncConfig { strategy: "carrier-pigeon".into(), ..Default::default() };
+    let cfg = SyncConfig {
+        strategy: "carrier-pigeon".into(),
+        ..Default::default()
+    };
     let err = match new_strategy(&cfg, reloader(), logger(), None) {
         Ok(_) => panic!("unknown strategy must be refused"),
         Err(e) => e,
@@ -60,7 +58,10 @@ fn webhook_strategy_requires_an_ip_resolver() {
 
     // The other strategies do not need a resolver.
     for name in ["watch", "sidecar"] {
-        let cfg = SyncConfig { strategy: name.into(), ..Default::default() };
+        let cfg = SyncConfig {
+            strategy: name.into(),
+            ..Default::default()
+        };
         let s = new_strategy(&cfg, reloader(), logger(), None).expect("strategy without resolver");
         assert_eq!(s.name(), name);
     }
@@ -84,5 +85,8 @@ fn webhook_strategy_requires_an_ip_resolver() {
         Ok(_) => panic!("short poll interval must be refused"),
         Err(e) => e,
     };
-    assert!(err.message.contains("poll interval must be >= 30s"), "{err}");
+    assert!(
+        err.message.contains("poll interval must be >= 30s"),
+        "{err}"
+    );
 }

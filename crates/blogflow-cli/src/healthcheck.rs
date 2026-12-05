@@ -6,7 +6,7 @@
 //! a Kubernetes liveness probe.
 
 use std::io::{Read, Write};
-use std::net::{TcpStream, TcpStream as _};
+use std::net::TcpStream;
 use std::time::Duration;
 
 /// The healthcheck probe timeout.
@@ -43,7 +43,10 @@ pub fn default_port() -> i64 {
 }
 
 fn env_port(key: &str) -> Option<i64> {
-    std::env::var(key).ok().and_then(|v| v.trim().parse::<i64>().ok()).filter(|n| *n > 0)
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|n| *n > 0)
 }
 
 /// Runs the healthcheck. `args` are the arguments after the subcommand
@@ -83,7 +86,7 @@ pub fn run(args: &[String]) -> i32 {
 
     let url_port = port;
     match probe(url_port) {
-        Ok(status) if status == 200 => 0,
+        Ok(200) => 0,
         Ok(status) => {
             eprintln!("healthcheck: unhealthy (status {status})");
             1

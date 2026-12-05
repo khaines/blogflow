@@ -10,7 +10,9 @@ pub struct GitopsError {
 impl GitopsError {
     /// Builds an error from a message.
     pub fn msg(message: impl Into<String>) -> GitopsError {
-        GitopsError { message: message.into() }
+        GitopsError {
+            message: message.into(),
+        }
     }
 }
 

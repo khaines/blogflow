@@ -6,8 +6,8 @@
 
 use std::sync::Arc;
 
-use blogflow_config::{Config, Loader};
-use blogflow_content::{Cache, Index, Scanner, ScanOptions};
+use blogflow_config::Loader;
+use blogflow_content::{Cache, Index, ScanOptions, Scanner};
 use blogflow_gitops::ContentReloader;
 use blogflow_otel::{Field, Logger};
 use blogflow_server::handlers::Deps;
@@ -105,7 +105,10 @@ pub fn publish_content_snapshot(
         return;
     }
 
-    let old_bytes = deps.load_search().map(|prev| prev.logical_bytes()).unwrap_or(0);
+    let old_bytes = deps
+        .load_search()
+        .map(|prev| prev.logical_bytes())
+        .unwrap_or(0);
 
     let start = std::time::Instant::now();
     let si = blogflow_search::build(Some(idx), search_cfg, gen);
@@ -133,6 +136,7 @@ pub fn publish_content_snapshot(
             ("generation", Field::I64(gen as i64)),
             ("posts", Field::I64(docs as i64)),
             ("tokens", Field::I64(tokens as i64)),
+            ("duration", Field::Dur(dur)),
             ("truncated", Field::Bool(truncated)),
         ],
     );

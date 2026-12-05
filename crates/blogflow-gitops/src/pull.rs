@@ -25,31 +25,44 @@ pub struct PullerOptions {
 /// Git clone/puller for content and theme repos.
 pub struct Puller {
     auth: Arc<AuthConfig>,
+    #[allow(dead_code)]
     logger: Arc<Logger>,
     opts: PullerOptions,
 }
 
 impl Puller {
     /// Creates a git puller with the given auth configuration.
-    pub fn new(auth: AuthConfig, logger: Arc<Logger>, opts: PullerOptions) -> Result<Puller, GitopsError> {
+    pub fn new(
+        auth: AuthConfig,
+        logger: Arc<Logger>,
+        opts: PullerOptions,
+    ) -> Result<Puller, GitopsError> {
         auth.validate()?;
         let mut opts = opts;
         if opts.depth < 1 {
             opts.depth = 1;
         }
-        Ok(Puller { auth: Arc::new(auth), logger, opts })
+        Ok(Puller {
+            auth: Arc::new(auth),
+            logger,
+            opts,
+        })
     }
 
     /// Clones the repo to `dest_path` if it doesn't exist, or pulls if it
     /// does. Returns whether content changed.
-    pub fn clone_or_pull(&self, repo_url: &str, branch: &str, dest_path: &str) -> Result<bool, GitopsError> {
+    pub fn clone_or_pull(
+        &self,
+        repo_url: &str,
+        branch: &str,
+        dest_path: &str,
+    ) -> Result<bool, GitopsError> {
         check_repo_url(repo_url)?;
         let dest = PathBuf::from(dest_path);
         if dest.join(".git").exists() {
-            self.pull(repo_url, branch, &dest)
-                .map_err(|e| redact_error(e))
+            self.pull(repo_url, branch, &dest).map_err(redact_error)
         } else {
-            self.clone(repo_url, branch, &dest).map_err(|e| redact_error(e))
+            self.clone(repo_url, branch, &dest).map_err(redact_error)
         }
     }
 
@@ -66,28 +79,28 @@ impl Puller {
         }
         builder
             .clone(repo_url, dest)
-            .map_err(|e| GitopsError::msg(redact_credentials(&e.message().to_string())))?;
+            .map_err(|e| GitopsError::msg(redact_credentials(e.message())))?;
         Ok(true)
     }
 
     fn pull(&self, _repo_url: &str, branch: &str, dest: &Path) -> Result<bool, GitopsError> {
         let repo = git2::Repository::open(dest)
-            .map_err(|e| GitopsError::msg(redact_credentials(&e.message().to_string())))?;
-        let head_before = repo.head().ok().map(|h| h.target()).flatten();
+            .map_err(|e| GitopsError::msg(redact_credentials(e.message())))?;
+        let head_before = repo.head().ok().and_then(|h| h.target());
 
         let mut fetch = git2::FetchOptions::new();
         fetch.remote_callbacks(self.callbacks(branch));
         let mut remote = repo
             .find_remote("origin")
-            .map_err(|e| GitopsError::msg(redact_credentials(&e.message().to_string())))?;
+            .map_err(|e| GitopsError::msg(redact_credentials(e.message())))?;
         let refspec = if branch.is_empty() {
-            format!("+HEAD:refs/remotes/origin/HEAD")
+            "+HEAD:refs/remotes/origin/HEAD".to_string()
         } else {
             format!("+refs/heads/{branch}:refs/remotes/origin/{branch}")
         };
         remote
             .fetch(&[refspec.as_str()], Some(&mut fetch), None)
-            .map_err(|e| GitopsError::msg(redact_credentials(&e.message().to_string())))?;
+            .map_err(|e| GitopsError::msg(redact_credentials(e.message())))?;
 
         let target = if branch.is_empty() {
             "refs/remotes/origin/HEAD".to_string()
@@ -96,7 +109,7 @@ impl Puller {
         };
         let remote_oid = repo
             .revparse_single(&target)
-            .map_err(|e| GitopsError::msg(redact_credentials(&e.message().to_string())))?
+            .map_err(|e| GitopsError::msg(redact_credentials(e.message())))?
             .id();
 
         if head_before == Some(remote_oid) {
@@ -108,11 +121,11 @@ impl Puller {
         checkout.force();
         let commit = repo
             .find_commit(remote_oid)
-            .map_err(|e| GitopsError::msg(redact_credentials(&e.message().to_string())))?;
+            .map_err(|e| GitopsError::msg(redact_credentials(e.message())))?;
         repo.checkout_tree(commit.as_object(), Some(&mut checkout))
-            .map_err(|e| GitopsError::msg(redact_credentials(&e.message().to_string())))?;
+            .map_err(|e| GitopsError::msg(redact_credentials(e.message())))?;
         repo.set_head_detached(remote_oid)
-            .map_err(|e| GitopsError::msg(redact_credentials(&e.message().to_string())))?;
+            .map_err(|e| GitopsError::msg(redact_credentials(e.message())))?;
         Ok(true)
     }
 
@@ -124,9 +137,7 @@ impl Puller {
             match auth.method {
                 AuthMethod::Ssh => {
                     git2::Cred::ssh_key(&username, None, Path::new(&auth.ssh_key_path), None)
-                        .map_err(|e| {
-                            git2::Error::from_str(&redact_credentials(&e.message().to_string()))
-                        })
+                        .map_err(|e| git2::Error::from_str(&redact_credentials(e.message())))
                 }
                 AuthMethod::Token => git2::Cred::userpass_plaintext("x-access-token", &auth.token),
                 AuthMethod::None => git2::Cred::default(),
@@ -166,7 +177,8 @@ fn valid_scheme(s: &str) -> bool {
         return false;
     }
     s.chars().enumerate().all(|(i, c)| {
-        c.is_ascii_alphabetic() || (i > 0 && (c.is_ascii_digit() || c == '+' || c == '-' || c == '.'))
+        c.is_ascii_alphabetic()
+            || (i > 0 && (c.is_ascii_digit() || c == '+' || c == '-' || c == '.'))
     })
 }
 
@@ -196,7 +208,12 @@ impl GitPullExecutor {
 }
 
 impl PullExecutor for GitPullExecutor {
-    fn clone_or_pull(&self, _repo_url: &str, _branch: &str, _dest_path: &str) -> Result<bool, GitopsError> {
+    fn clone_or_pull(
+        &self,
+        _repo_url: &str,
+        _branch: &str,
+        _dest_path: &str,
+    ) -> Result<bool, GitopsError> {
         self.puller
             .clone_or_pull(&self.repo_url, &self.branch, &self.dest_path)
     }

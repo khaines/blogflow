@@ -45,7 +45,10 @@ fn theme_layer_wins_over_content_config_and_embedded_defaults() {
     // Content layer wins over config and defaults where theme has no copy.
     let res = overlay.resolve("config/site.yaml").unwrap();
     assert_eq!(res.layer_name(), "config");
-    assert_eq!(overlay.read_file("config/site.yaml").unwrap(), b"site_title: X");
+    assert_eq!(
+        overlay.read_file("config/site.yaml").unwrap(),
+        b"site_title: X"
+    );
 
     // Defaults serve only what no higher layer has.
     let res = overlay.resolve("static/css/main.css").unwrap();

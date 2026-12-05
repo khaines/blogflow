@@ -47,7 +47,8 @@ pub(crate) fn classify_invalid_path(name: &str) -> &'static str {
 /// Reports whether any element of the slash-separated path is `.git`
 /// (case-insensitive, mirroring `strings.EqualFold` on ASCII).
 pub(crate) fn has_git_component(name: &str) -> bool {
-    name.split('/').any(|elem| elem.eq_ignore_ascii_case(".git"))
+    name.split('/')
+        .any(|elem| elem.eq_ignore_ascii_case(".git"))
 }
 
 #[cfg(test)]

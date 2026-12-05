@@ -18,7 +18,7 @@ pub fn parse_go_duration(s: &str) -> Result<Duration, String> {
         return Ok(Duration::ZERO);
     }
     let mut total_nanos: f64 = 0.0;
-    let mut chars: Vec<char> = rest.chars().collect();
+    let chars: Vec<char> = rest.chars().collect();
     let mut i = 0;
     let mut saw_number = false;
     while i < chars.len() {
@@ -38,7 +38,9 @@ pub fn parse_go_duration(s: &str) -> Result<Duration, String> {
             return Err("time: invalid duration".to_string());
         }
         let num: String = chars[start..i].iter().collect();
-        let value: f64 = num.parse().map_err(|_| "time: invalid duration".to_string())?;
+        let value: f64 = num
+            .parse()
+            .map_err(|_| "time: invalid duration".to_string())?;
         // Unit.
         let unit_start = i;
         while i < chars.len() && chars[i].is_alphabetic() {
@@ -74,8 +76,14 @@ mod tests {
     #[test]
     fn test_parse_go_duration() {
         assert_eq!(parse_go_duration("5s").unwrap(), Duration::from_secs(5));
-        assert_eq!(parse_go_duration("1h30m").unwrap(), Duration::from_secs(5400));
-        assert_eq!(parse_go_duration("500ms").unwrap(), Duration::from_millis(500));
+        assert_eq!(
+            parse_go_duration("1h30m").unwrap(),
+            Duration::from_secs(5400)
+        );
+        assert_eq!(
+            parse_go_duration("500ms").unwrap(),
+            Duration::from_millis(500)
+        );
         assert_eq!(parse_go_duration("0").unwrap(), Duration::ZERO);
         assert!(parse_go_duration("5").is_err());
         assert!(parse_go_duration("abc").is_err());

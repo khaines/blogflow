@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use blogflow_config::Loader;
 use blogflow_config::CacheConfig;
+use blogflow_config::Loader;
 use blogflow_content::{Cache, Renderer, RendererOptions, Scanner};
 use blogflow_otel::{Level, Logger};
 use blogflow_overlayfs::{Fs, MemFs};
@@ -21,12 +21,18 @@ fn theme_templates() -> [(&'static str, &'static str); 2] {
             "templates/base.html",
             "<html><body>{{block \"content\" .}}default{{end}}</body></html>",
         ),
-        ("templates/post.html", "{{define \"content\"}}<h1>{{.Post.Title}}</h1>{{end}}"),
+        (
+            "templates/post.html",
+            "{{define \"content\"}}<h1>{{.Post.Title}}</h1>{{end}}",
+        ),
     ]
 }
 
 fn content_files() -> [(&'static str, &'static str); 1] {
-    [("posts/hello.md", "---\ntitle: Hello\ndate: 2024-01-01\n---\nHello world\n")]
+    [(
+        "posts/hello.md",
+        "---\ntitle: Hello\ndate: 2024-01-01\n---\nHello world\n",
+    )]
 }
 
 fn build_fs() -> MemFs {
@@ -98,14 +104,8 @@ fn reload_continues_after_config_and_theme_failures() {
     assert_eq!(deps.load_index().posts.len(), 1);
 
     // 3. Theme failure (unparseable template) is logged, not fatal.
-    fsys_mem.insert(
-        "site.yaml",
-        b"site:\n  title: Test Blog\n".to_vec(),
-    );
-    fsys_mem.insert(
-        "templates/base.html",
-        b"<html>{{if .X}}unclosed".to_vec(),
-    );
+    fsys_mem.insert("site.yaml", b"site:\n  title: Test Blog\n".to_vec());
+    fsys_mem.insert("templates/base.html", b"<html>{{if .X}}unclosed".to_vec());
     reloader().expect("reload survives theme failure");
     assert_eq!(deps.load_index().posts.len(), 1);
 

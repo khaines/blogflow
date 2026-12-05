@@ -16,7 +16,12 @@ pub const MIN_POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// Abstracts the git pull operation for testing (Go `PullExecutor`).
 pub trait PullExecutor: Send + Sync {
     /// Clones or pulls; returns whether content changed.
-    fn clone_or_pull(&self, repo_url: &str, branch: &str, dest_path: &str) -> Result<bool, GitopsError>;
+    fn clone_or_pull(
+        &self,
+        repo_url: &str,
+        branch: &str,
+        dest_path: &str,
+    ) -> Result<bool, GitopsError>;
 }
 
 struct PollInner {
@@ -55,7 +60,9 @@ fn tick(inner: &PollInner) {
         inner.logger.debug("poll tick: no changes", &[]);
         return;
     }
-    inner.logger.info("poll tick: content changed, reloading", &[]);
+    inner
+        .logger
+        .info("poll tick: content changed, reloading", &[]);
     if let Err(e) = (inner.reloader)() {
         inner.logger.error(
             "poll content reload failed",

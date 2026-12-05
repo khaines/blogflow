@@ -55,13 +55,12 @@ pub fn new_strategy(
         }
         "sidecar" => Ok(Arc::new(SidecarStrategy::new(reloader, logger))),
         "poll" => {
-            let interval = blogflow_config::parse_go_duration(&cfg.poll_interval)
-                .map_err(|e| {
-                    GitopsError::msg(format!(
-                        "gitops: invalid poll_interval {:?}: {e}",
-                        cfg.poll_interval
-                    ))
-                })?;
+            let interval = blogflow_config::parse_go_duration(&cfg.poll_interval).map_err(|e| {
+                GitopsError::msg(format!(
+                    "gitops: invalid poll_interval {:?}: {e}",
+                    cfg.poll_interval
+                ))
+            })?;
             Ok(Arc::new(PollStrategy::new(interval, reloader, logger)?))
         }
         other => Err(GitopsError::msg(format!(

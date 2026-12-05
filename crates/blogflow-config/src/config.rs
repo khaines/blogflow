@@ -130,7 +130,10 @@ pub struct ThemeConfig {
 
 impl Default for ThemeConfig {
     fn default() -> Self {
-        ThemeConfig { name: d_theme_name(), path: String::new() }
+        ThemeConfig {
+            name: d_theme_name(),
+            path: String::new(),
+        }
     }
 }
 
@@ -301,7 +304,11 @@ pub struct FeedConfig {
 
 impl Default for FeedConfig {
     fn default() -> Self {
-        FeedConfig { enabled: d_feed_enabled(), type_: d_feed_type(), items: d_feed_items() }
+        FeedConfig {
+            enabled: d_feed_enabled(),
+            type_: d_feed_type(),
+            items: d_feed_items(),
+        }
     }
 }
 
@@ -542,7 +549,11 @@ impl std::fmt::Display for SecretInYamlError {
 impl std::error::Error for SecretInYamlError {}
 
 fn field(field: &str, value: impl std::fmt::Display, message: &str) -> FieldError {
-    FieldError { field: field.to_string(), value: value.to_string(), message: message.to_string() }
+    FieldError {
+        field: field.to_string(),
+        value: value.to_string(),
+        message: message.to_string(),
+    }
 }
 
 /// Validates a redacted IP/CIDR entry.
@@ -554,7 +565,11 @@ fn validate_cidr_or_ip(s: &str) -> Result<(), FieldError> {
     if crate::netutil::parse_cidr(s).is_ok() || crate::netutil::parse_ip(s).is_some() {
         return Ok(());
     }
-    Err(field("<internal>", format!("{s:?}"), &format!("invalid IP or CIDR: {s:?}")))
+    Err(field(
+        "<internal>",
+        format!("{s:?}"),
+        &format!("invalid IP or CIDR: {s:?}"),
+    ))
 }
 
 /// Checks a Config for structural and semantic correctness (Go
@@ -564,7 +579,11 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
     let mut errs: Vec<FieldError> = Vec::new();
 
     if cfg.server.port < 1 || cfg.server.port > 65535 {
-        errs.push(field("server.port", cfg.server.port, "must be between 1 and 65535"));
+        errs.push(field(
+            "server.port",
+            cfg.server.port,
+            "must be between 1 and 65535",
+        ));
     }
 
     let ops_port = cfg.server.effective_ops_port();
@@ -573,11 +592,15 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
         ops_field = "server.metrics_port";
     }
     if ops_port != 0 {
-        if ops_port < 1 || ops_port > 65535 {
+        if !(1..=65535).contains(&ops_port) {
             errs.push(field(ops_field, ops_port, "must be between 1 and 65535"));
         }
         if ops_port == cfg.server.port {
-            errs.push(field(ops_field, ops_port, "must be different from server.port"));
+            errs.push(field(
+                ops_field,
+                ops_port,
+                "must be different from server.port",
+            ));
         }
     }
     if cfg.server.ops_port != 0
@@ -683,10 +706,18 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
 
     if !cfg.theme.path.is_empty() {
         if cfg.theme.path.starts_with('/') {
-            errs.push(field("theme.path", &cfg.theme.path, "must be a relative path (no leading /)"));
+            errs.push(field(
+                "theme.path",
+                &cfg.theme.path,
+                "must be a relative path (no leading /)",
+            ));
         }
         if cfg.theme.path.contains("..") {
-            errs.push(field("theme.path", &cfg.theme.path, "must not contain '..' (path traversal)"));
+            errs.push(field(
+                "theme.path",
+                &cfg.theme.path,
+                "must not contain '..' (path traversal)",
+            ));
         }
     }
 
@@ -707,7 +738,10 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
         ));
     }
 
-    if !matches!(cfg.sync.strategy.as_str(), "watch" | "webhook" | "sidecar" | "poll") {
+    if !matches!(
+        cfg.sync.strategy.as_str(),
+        "watch" | "webhook" | "sidecar" | "poll"
+    ) {
         errs.push(field(
             "sync.strategy",
             &cfg.sync.strategy,
@@ -738,7 +772,11 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
         ));
     }
     if cfg.sync.clone_depth < 1 {
-        errs.push(field("sync.clone_depth", cfg.sync.clone_depth, "must be >= 1"));
+        errs.push(field(
+            "sync.clone_depth",
+            cfg.sync.clone_depth,
+            "must be >= 1",
+        ));
     }
 
     if cfg.sync.strategy == "webhook" {
@@ -817,10 +855,18 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
 
     if cfg.feed.enabled {
         if !matches!(cfg.feed.type_.as_str(), "atom" | "rss") {
-            errs.push(field("feed.type", &cfg.feed.type_, "must be one of: atom, rss"));
+            errs.push(field(
+                "feed.type",
+                &cfg.feed.type_,
+                "must be one of: atom, rss",
+            ));
         }
         if cfg.feed.items < 1 || cfg.feed.items > 100 {
-            errs.push(field("feed.items", cfg.feed.items, "must be between 1 and 100"));
+            errs.push(field(
+                "feed.items",
+                cfg.feed.items,
+                "must be between 1 and 100",
+            ));
         }
     }
 
@@ -875,7 +921,11 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
         ));
     }
     if cfg.search.max_tokens < 1 {
-        errs.push(field("search.max_tokens", cfg.search.max_tokens, "must be >= 1"));
+        errs.push(field(
+            "search.max_tokens",
+            cfg.search.max_tokens,
+            "must be >= 1",
+        ));
     }
     if cfg.search.max_index_bytes < 1 << 20 {
         errs.push(field(

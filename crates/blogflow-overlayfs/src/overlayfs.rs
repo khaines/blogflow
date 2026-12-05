@@ -147,9 +147,9 @@ impl OverlayFs {
                     format!("overlayfs: {name} path {:?} is not a directory", resolved),
                 ));
             }
-            state.layers.push(Arc::new(crate::diskfs::DiskFs::new(
-                resolved.clone(),
-            )));
+            state
+                .layers
+                .push(Arc::new(crate::diskfs::DiskFs::new(resolved.clone())));
             state.names.push(name.to_string());
             state.meta.push(LayerMeta {
                 root_path: resolved.to_string_lossy().into_owned(),
@@ -201,15 +201,12 @@ impl OverlayFs {
     /// the registry (duplicate registration).
     pub fn with_metrics(&self, registry: Arc<Registry>) -> Result<(), FsError> {
         let metrics = new_overlay_metrics(&registry, &self.inner.negcache)?;
-        self.inner
-            .metrics
-            .set(Arc::new(metrics))
-            .map_err(|_| {
-                FsError::message(
-                    ErrorKind::Other,
-                    "overlayfs: apply option: metrics already enabled",
-                )
-            })?;
+        self.inner.metrics.set(Arc::new(metrics)).map_err(|_| {
+            FsError::message(
+                ErrorKind::Other,
+                "overlayfs: apply option: metrics already enabled",
+            )
+        })?;
         Ok(())
     }
 
@@ -253,7 +250,12 @@ impl OverlayFs {
 
     /// Number of active layers.
     pub fn layer_count(&self) -> usize {
-        self.inner.state.read().expect("overlay poisoned").layers.len()
+        self.inner
+            .state
+            .read()
+            .expect("overlay poisoned")
+            .layers
+            .len()
     }
 
     /// Produces a sub-FS view rooted at `prefix` (Go `fs.Sub`), e.g. for
@@ -301,7 +303,9 @@ impl OverlayFs {
             .read()
             .expect("overlay poisoned")
             .clone();
-        self.inner.negcache.invalidate_layer(layer_index, hook.as_ref());
+        self.inner
+            .negcache
+            .invalidate_layer(layer_index, hook.as_ref());
         Ok(())
     }
 
@@ -341,6 +345,7 @@ impl OverlayFs {
             .expect("overlay poisoned") = Some(hook);
     }
 
+    #[allow(dead_code)]
     fn set_invalidation_locked_hook(&self, hook: Hook) {
         *self
             .inner
@@ -403,7 +408,12 @@ impl Inner {
                 self.negcache.generation(),
             )
         };
-        if let Some(hook) = self.after_snapshot_hook.read().expect("overlay poisoned").as_ref() {
+        if let Some(hook) = self
+            .after_snapshot_hook
+            .read()
+            .expect("overlay poisoned")
+            .as_ref()
+        {
             hook();
         }
 
@@ -426,9 +436,7 @@ impl Inner {
                 Ok(f) => {
                     // Check symlink escape for disk layers.
                     if meta.get(i).map(|m| m.is_disk).unwrap_or(false) {
-                        if let Some(err) =
-                            check_symlink_safe(&meta[i].root_path, name)
-                        {
+                        if let Some(err) = check_symlink_safe(&meta[i].root_path, name) {
                             return Err(err);
                         }
                     }
@@ -486,7 +494,12 @@ impl Inner {
                 self.negcache.generation(),
             )
         };
-        if let Some(hook) = self.after_snapshot_hook.read().expect("overlay poisoned").as_ref() {
+        if let Some(hook) = self
+            .after_snapshot_hook
+            .read()
+            .expect("overlay poisoned")
+            .as_ref()
+        {
             hook();
         }
 
@@ -508,9 +521,7 @@ impl Inner {
             match layers[i].open(name) {
                 Ok(f) => {
                     if meta.get(i).map(|m| m.is_disk).unwrap_or(false) {
-                        if let Some(err) =
-                            check_symlink_safe(&meta[i].root_path, name)
-                        {
+                        if let Some(err) = check_symlink_safe(&meta[i].root_path, name) {
                             return Err(err);
                         }
                     }
@@ -518,10 +529,7 @@ impl Inner {
                     // mutable or synthetic filesystems, and the read must
                     // not trust the reported size.
                     let data = f.read_all();
-                    let data = match data {
-                        Ok(d) => d,
-                        Err(e) => return Err(e),
-                    };
+                    let data = data?;
                     if data.len() > MAX_READ_SIZE {
                         return Err(FsError::message(
                             ErrorKind::ReadSizeExceeded,
@@ -572,7 +580,9 @@ impl Inner {
         }
         if let Some(m) = self.metrics() {
             let name = self.layer_name(layer);
-            m.layer_hit_total.with_label_values(&[("layer", &name)]).inc();
+            m.layer_hit_total
+                .with_label_values(&[("layer", &name)])
+                .inc();
         }
     }
 
@@ -595,7 +605,12 @@ impl Inner {
                 self.negcache.generation(),
             )
         };
-        if let Some(hook) = self.after_snapshot_hook.read().expect("overlay poisoned").as_ref() {
+        if let Some(hook) = self
+            .after_snapshot_hook
+            .read()
+            .expect("overlay poisoned")
+            .as_ref()
+        {
             hook();
         }
 
@@ -620,9 +635,7 @@ impl Inner {
                         // Stat runs before the symlink guard would have
                         // opened anything; Go checks after Stat too via the
                         // StatFS branch, so run the guard here.
-                        if let Some(err) =
-                            check_symlink_safe(&meta[i].root_path, name)
-                        {
+                        if let Some(err) = check_symlink_safe(&meta[i].root_path, name) {
                             return Err(err);
                         }
                     }

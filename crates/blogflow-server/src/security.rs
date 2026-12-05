@@ -20,7 +20,11 @@ pub fn apply(headers: &mut Vec<(String, String)>, tls_terminated: bool, hsts_max
     };
     set(headers, "X-Content-Type-Options", "nosniff");
     set(headers, "X-Frame-Options", "SAMEORIGIN");
-    set(headers, "Referrer-Policy", "strict-origin-when-cross-origin");
+    set(
+        headers,
+        "Referrer-Policy",
+        "strict-origin-when-cross-origin",
+    );
     set(headers, "Content-Security-Policy", CSP);
     set(headers, "Permissions-Policy", PERMISSIONS_POLICY);
     if tls_terminated {

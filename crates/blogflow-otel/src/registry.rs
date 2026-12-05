@@ -111,7 +111,7 @@ impl Registry {
                     .map(|(labels, c)| Sample {
                         name: None,
                         labels: labels.clone(),
-                        value: c.load() as f64,
+                        value: c.load(),
                     })
                     .collect()
             }),
@@ -186,7 +186,7 @@ impl Registry {
                 vec![Sample {
                     name: None,
                     labels: Labels::new(),
-                    value: collect_cell.load() as f64,
+                    value: collect_cell.load(),
                 }]
             }),
         );
@@ -372,7 +372,7 @@ impl Registry {
                     }
                     line.push('}');
                 }
-                let _ = write!(line, " {}\n", format_f64_go(sample.value));
+                let _ = writeln!(line, " {}", format_f64_go(sample.value));
                 out.push_str(&line);
             }
         }
@@ -438,7 +438,7 @@ pub(crate) fn format_f64_go(v: f64) -> String {
         .nth(1)
         .and_then(|e| e.parse().ok())
         .unwrap_or(0);
-    if exp < -4 || exp >= 21 {
+    if !(-4..21).contains(&exp) {
         // Exponential form with at least two exponent digits and explicit sign.
         let (mantissa, _) = sci.split_once('e').unwrap_or((sci.as_str(), "0"));
         let mantissa = mantissa.trim_end_matches('.');

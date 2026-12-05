@@ -4,7 +4,7 @@
 //! rejections vs verified deliveries.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use blogflow_config::WebhookConfig;
 use blogflow_otel::{CounterVec, Logger, Registry};
@@ -122,12 +122,12 @@ impl WebhookStrategy {
             }
             None => {
                 let scratch = Registry::new();
-                let vec = scratch.counter(
+
+                scratch.counter(
                     "blogflow_webhook_requests_total",
                     "Webhook requests by outcome.",
                     &["outcome"],
-                );
-                vec
+                )
             }
         };
 
@@ -192,7 +192,11 @@ impl WebhookStrategy {
                 .with_label_values(&[("outcome", outcome)])
                 .add(1.0);
             logger.warn(msg, &[("ip", blogflow_otel::Field::Str(ip.to_string()))]);
-            WebhookResponse { status, body: format!("{msg}\n"), headers: Vec::new() }
+            WebhookResponse {
+                status,
+                body: format!("{msg}\n"),
+                headers: Vec::new(),
+            }
         };
 
         // IP allowlist before anything else.
@@ -285,8 +289,10 @@ impl WebhookStrategy {
                 self.webhook_requests_total
                     .with_label_values(&[("outcome", "event_rejected")])
                     .add(1.0);
-                self.logger
-                    .warn("event type not allowed", &[("event", blogflow_otel::Field::Str(event))]);
+                self.logger.warn(
+                    "event type not allowed",
+                    &[("event", blogflow_otel::Field::Str(event))],
+                );
                 return WebhookResponse {
                     status: 403,
                     body: "event type not allowed\n".into(),
@@ -335,8 +341,10 @@ impl WebhookStrategy {
                 self.webhook_requests_total
                     .with_label_values(&[("outcome", "verified_budget_exceeded")])
                     .add(1.0);
-                self.logger
-                    .warn("rate limited verified delivery", &[("ip", blogflow_otel::Field::Str(ip))]);
+                self.logger.warn(
+                    "rate limited verified delivery",
+                    &[("ip", blogflow_otel::Field::Str(ip))],
+                );
                 return WebhookResponse {
                     status: 429,
                     body: "rate limit exceeded\n".into(),
@@ -350,7 +358,10 @@ impl WebhookStrategy {
             self.webhook_requests_total
                 .with_label_values(&[("outcome", "reload_failed")])
                 .add(1.0);
-            self.logger.error("content reload failed", &[("error", blogflow_otel::Field::Str(e))]);
+            self.logger.error(
+                "content reload failed",
+                &[("error", blogflow_otel::Field::Str(e))],
+            );
             return WebhookResponse {
                 status: 500,
                 body: "reload failed\n".into(),
@@ -358,9 +369,15 @@ impl WebhookStrategy {
             };
         }
 
-        self.webhook_requests_total.with_label_values(&[("outcome", "ok")]).add(1.0);
+        self.webhook_requests_total
+            .with_label_values(&[("outcome", "ok")])
+            .add(1.0);
         self.logger.info("content reloaded via webhook", &[]);
-        WebhookResponse { status: 200, body: "ok".into(), headers: Vec::new() }
+        WebhookResponse {
+            status: 200,
+            body: "ok".into(),
+            headers: Vec::new(),
+        }
     }
 }
 
@@ -370,8 +387,10 @@ impl Strategy for WebhookStrategy {
     }
 
     fn start(&self) -> Result<(), GitopsError> {
-        self.logger
-            .info("webhook strategy active", &[("path", blogflow_otel::Field::Str(self.config.path.clone()))]);
+        self.logger.info(
+            "webhook strategy active",
+            &[("path", blogflow_otel::Field::Str(self.config.path.clone()))],
+        );
         Ok(())
     }
     fn stop(&self) -> Result<(), GitopsError> {
@@ -398,7 +417,9 @@ pub fn ip_in_cidrs(ip: &str, allowed: &[String]) -> bool {
     for entry in allowed {
         let entry = entry.trim();
         if let Some((net, prefix)) = entry.split_once('/') {
-            let Ok(prefix_len): Result<u32, _> = prefix.parse() else { continue };
+            let Ok(prefix_len): Result<u32, _> = prefix.parse() else {
+                continue;
+            };
             if cidr_contains(net, prefix_len, target) {
                 return true;
             }
@@ -420,7 +441,11 @@ fn cidr_contains(net_str: &str, prefix_len: u32, target: std::net::IpAddr) -> bo
             if prefix_len > 32 {
                 return false;
             }
-            let mask = if prefix_len == 0 { 0 } else { u32::MAX << (32 - prefix_len) };
+            let mask = if prefix_len == 0 {
+                0
+            } else {
+                u32::MAX << (32 - prefix_len)
+            };
             u32::from(net) & mask == u32::from(addr) & mask
         }
         (Ok(net), std::net::IpAddr::V6(_)) => {
@@ -428,8 +453,12 @@ fn cidr_contains(net_str: &str, prefix_len: u32, target: std::net::IpAddr) -> bo
             false
         }
         _ => {
-            let Ok(net) = net_str.parse::<std::net::Ipv6Addr>() else { return false };
-            let std::net::IpAddr::V6(addr) = target else { return false };
+            let Ok(net) = net_str.parse::<std::net::Ipv6Addr>() else {
+                return false;
+            };
+            let std::net::IpAddr::V6(addr) = target else {
+                return false;
+            };
             if prefix_len > 128 {
                 return false;
             }

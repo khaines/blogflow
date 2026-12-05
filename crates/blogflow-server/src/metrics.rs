@@ -35,7 +35,11 @@ pub fn register(reg: &Registry) -> HttpMetrics {
         "blogflow_http_requests_in_flight",
         "Number of HTTP requests currently being served.",
     );
-    HttpMetrics { requests_total, request_duration, in_flight }
+    HttpMetrics {
+        requests_total,
+        request_duration,
+        in_flight,
+    }
 }
 
 impl HttpMetrics {
@@ -57,7 +61,7 @@ impl HttpMetrics {
             .with_label_values(&[("method", method), ("path", path), ("status", &status)])
             .add(1.0);
         self.request_duration
-            .with_label_values(&[("method", method), ("path", path), ("status", &bucket)])
+            .with_label_values(&[("method", method), ("path", path), ("status", bucket)])
             .observe(duration_secs);
     }
 }

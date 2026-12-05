@@ -114,7 +114,11 @@ impl Loader {
     pub fn reload(&self) -> Result<Config, LoadError> {
         let _guard = self.reload_lock.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = self.load()?;
-        let callbacks = self.callbacks.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let callbacks = self
+            .callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         for cb in callbacks {
             cb(&cfg);
         }
@@ -123,7 +127,10 @@ impl Loader {
 
     /// Registers a callback invoked after every successful `reload`.
     pub fn on_change(&self, f: impl Fn(&Config) + Send + Sync + 'static) {
-        self.callbacks.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::new(f));
+        self.callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::new(f));
     }
 }
 

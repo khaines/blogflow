@@ -15,9 +15,7 @@ use crate::value::Value;
 /// comparison/boolean builtins.
 pub fn default_func_map() -> FuncMap {
     let mut m: FuncMap = BTreeMap::new();
-    let f = |g: fn(Vec<Value>) -> Result<Value, String>| -> Func {
-        std::sync::Arc::new(g)
-    };
+    let f = |g: fn(Vec<Value>) -> Result<Value, String>| -> Func { std::sync::Arc::new(g) };
 
     m.insert("formatDate".into(), f(format_date));
     m.insert("now".into(), f(now));
@@ -77,7 +75,9 @@ fn upper(args: Vec<Value>) -> Result<Value, String> {
 fn truncate(args: Vec<Value>) -> Result<Value, String> {
     let (s, n) = two_args(&args, "truncate")?;
     let s = str_of(&s)?;
-    let n = n.as_int().ok_or_else(|| "truncate expects an int count".to_string())?;
+    let n = n
+        .as_int()
+        .ok_or_else(|| "truncate expects an int count".to_string())?;
     if n <= 0 {
         return Ok(Value::Str(String::new()));
     }
@@ -118,7 +118,9 @@ fn sub(args: Vec<Value>) -> Result<Value, String> {
 
 fn seq(args: Vec<Value>) -> Result<Value, String> {
     let (start, end) = two_args(&args, "seq")?;
-    let start = start.as_int().ok_or_else(|| "seq expects ints".to_string())?;
+    let start = start
+        .as_int()
+        .ok_or_else(|| "seq expects ints".to_string())?;
     let end = end.as_int().ok_or_else(|| "seq expects ints".to_string())?;
     if end - start > 10000 || end - start < 0 {
         return Err(format!("seq: range {} exceeds maximum 10000", end - start));
@@ -205,15 +207,15 @@ fn ordered(args: Vec<Value>, want: Ordering) -> Result<Value, String> {
         (Value::Str(a), Value::Str(b)) => a.cmp(b),
         _ => return Err("invalid type for comparison".to_string()),
     };
-    let holds = match (want, ord) {
+    let holds = matches!(
+        (want, ord),
         (Ordering::Less, std::cmp::Ordering::Less)
-        | (Ordering::LessOrEqual, std::cmp::Ordering::Less)
-        | (Ordering::LessOrEqual, std::cmp::Ordering::Equal)
-        | (Ordering::Greater, std::cmp::Ordering::Greater)
-        | (Ordering::GreaterOrEqual, std::cmp::Ordering::Greater)
-        | (Ordering::GreaterOrEqual, std::cmp::Ordering::Equal) => true,
-        _ => false,
-    };
+            | (Ordering::LessOrEqual, std::cmp::Ordering::Less)
+            | (Ordering::LessOrEqual, std::cmp::Ordering::Equal)
+            | (Ordering::Greater, std::cmp::Ordering::Greater)
+            | (Ordering::GreaterOrEqual, std::cmp::Ordering::Greater)
+            | (Ordering::GreaterOrEqual, std::cmp::Ordering::Equal)
+    );
     Ok(Value::Bool(holds))
 }
 
@@ -246,14 +248,20 @@ fn logic_not(args: Vec<Value>) -> Result<Value, String> {
 
 fn one_arg(args: &[Value], name: &str) -> Result<(Value,), String> {
     if args.len() != 1 {
-        return Err(format!("{name} takes exactly one argument, got {}", args.len()));
+        return Err(format!(
+            "{name} takes exactly one argument, got {}",
+            args.len()
+        ));
     }
     Ok((args[0].clone(),))
 }
 
 fn two_args(args: &[Value], name: &str) -> Result<(Value, Value), String> {
     if args.len() != 2 {
-        return Err(format!("{name} takes exactly two arguments, got {}", args.len()));
+        return Err(format!(
+            "{name} takes exactly two arguments, got {}",
+            args.len()
+        ));
     }
     Ok((args[0].clone(), args[1].clone()))
 }
@@ -304,7 +312,9 @@ pub fn urlize(s: &str) -> String {
     for r in s.chars() {
         if r.is_ascii_lowercase() || r.is_ascii_digit() || r == '-' {
             b.push(r);
-        } else if get_general_category(r) == unicode_general_category::GeneralCategory::NonspacingMark {
+        } else if get_general_category(r)
+            == unicode_general_category::GeneralCategory::NonspacingMark
+        {
             // Drop combining marks (diacritics) left over from NFKD.
         } else if r.is_alphabetic() || r.is_numeric() {
             // Keep non-Latin scripts (CJK, Cyrillic, Arabic, …) as-is.

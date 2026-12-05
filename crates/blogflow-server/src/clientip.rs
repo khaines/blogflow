@@ -44,12 +44,7 @@ impl ClientIpResolver {
     /// `remote_addr` is like `"1.2.3.4:5678"`; `xff_lines` are all
     /// X-Forwarded-For header values in order; `x_real_ip` is the
     /// X-Real-IP header value.
-    pub fn client_ip(
-        &self,
-        remote_addr: &str,
-        xff_lines: &[String],
-        x_real_ip: &str,
-    ) -> String {
+    pub fn client_ip(&self, remote_addr: &str, xff_lines: &[String], x_real_ip: &str) -> String {
         let remote_ip = extract_ip(remote_addr);
         if !self.is_trusted(&remote_ip) {
             return remote_ip;
@@ -107,7 +102,11 @@ fn cidr_contains(net_str: &str, prefix_len: u32, is_v6: bool, target: std::net::
         if prefix_len > 128 {
             return false;
         }
-        let mask: u128 = if prefix_len == 0 { 0 } else { u128::MAX << (128 - prefix_len) };
+        let mask: u128 = if prefix_len == 0 {
+            0
+        } else {
+            u128::MAX << (128 - prefix_len)
+        };
         u128::from(net) & mask == u128::from(addr) & mask
     } else {
         let (Ok(net), std::net::IpAddr::V4(addr)) = (net_str.parse::<std::net::Ipv4Addr>(), target)
@@ -117,7 +116,11 @@ fn cidr_contains(net_str: &str, prefix_len: u32, is_v6: bool, target: std::net::
         if prefix_len > 32 {
             return false;
         }
-        let mask = if prefix_len == 0 { 0 } else { u32::MAX << (32 - prefix_len) };
+        let mask = if prefix_len == 0 {
+            0
+        } else {
+            u32::MAX << (32 - prefix_len)
+        };
         u32::from(net) & mask == u32::from(addr) & mask
     }
 }
@@ -180,8 +183,15 @@ pub fn normalize_hop(hop: &str) -> Option<String> {
 /// The gitops IP-resolver seam: the webhook strategy calls this to resolve
 /// the client IP behind trusted proxies.
 impl blogflow_gitops::IPResolver for ClientIpResolver {
-    fn client_ip(&self, remote_addr: &str, headers: &std::collections::BTreeMap<String, String>) -> String {
-        let xff = headers.get("x-forwarded-for").map(|v| v.as_str()).unwrap_or("");
+    fn client_ip(
+        &self,
+        remote_addr: &str,
+        headers: &std::collections::BTreeMap<String, String>,
+    ) -> String {
+        let xff = headers
+            .get("x-forwarded-for")
+            .map(|v| v.as_str())
+            .unwrap_or("");
         let x_real_ip = headers.get("x-real-ip").map(|v| v.as_str()).unwrap_or("");
         let xff_lines: Vec<String> = if xff.is_empty() {
             Vec::new()

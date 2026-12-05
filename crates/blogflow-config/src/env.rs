@@ -90,7 +90,9 @@ pub fn apply_env_overrides(cfg: &mut Config) -> Result<Vec<String>, EnvError> {
                 }
             }
             Err(e) => {
-                return Err(EnvError { message: format!("applying environment overrides: {e}") });
+                return Err(EnvError {
+                    message: format!("applying environment overrides: {e}"),
+                });
             }
         }
     }
@@ -116,12 +118,9 @@ pub fn apply_env_overrides(cfg: &mut Config) -> Result<Vec<String>, EnvError> {
                 _ => unreachable!(),
             },
             EnvKind::Int => {
-                let n: i64 = v
-                    .trim()
-                    .parse()
-                    .map_err(|_| EnvError {
-                        message: format!("cannot parse env var {name} as int"),
-                    })?;
+                let n: i64 = v.trim().parse().map_err(|_| EnvError {
+                    message: format!("cannot parse env var {name} as int"),
+                })?;
                 match *name {
                     "BLOGFLOW_SERVER_PORT" => cfg.server.port = n,
                     "BLOGFLOW_SERVER_HSTS_MAX_AGE" => cfg.server.hsts_max_age = n,
@@ -166,9 +165,7 @@ pub fn apply_env_overrides(cfg: &mut Config) -> Result<Vec<String>, EnvError> {
                 };
                 match *name {
                     "BLOGFLOW_SYNC_SPARSE_DIRS" => cfg.sync.sparse_dirs = items,
-                    "BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS" => {
-                        cfg.sync.webhook.allowed_ips = items
-                    }
+                    "BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS" => cfg.sync.webhook.allowed_ips = items,
                     _ => unreachable!(),
                 }
             }

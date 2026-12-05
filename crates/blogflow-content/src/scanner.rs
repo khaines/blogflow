@@ -107,17 +107,24 @@ impl Scanner {
     /// Creates a content scanner. Empty dirs fall back to the Go
     /// defaults (`posts`/`pages`); a non-positive summary length falls
     /// back to 200.
-    pub fn new(
-        renderer: Renderer,
-        posts_dir: &str,
-        pages_dir: &str,
-        summary_len: i64,
-    ) -> Scanner {
+    pub fn new(renderer: Renderer, posts_dir: &str, pages_dir: &str, summary_len: i64) -> Scanner {
         Scanner {
             renderer,
-            posts_dir: if posts_dir.is_empty() { "posts".into() } else { posts_dir.into() },
-            pages_dir: if pages_dir.is_empty() { "pages".into() } else { pages_dir.into() },
-            summary_len: if summary_len <= 0 { 200 } else { summary_len as usize },
+            posts_dir: if posts_dir.is_empty() {
+                "posts".into()
+            } else {
+                posts_dir.into()
+            },
+            pages_dir: if pages_dir.is_empty() {
+                "pages".into()
+            } else {
+                pages_dir.into()
+            },
+            summary_len: if summary_len <= 0 {
+                200
+            } else {
+                summary_len as usize
+            },
         }
     }
 
@@ -131,10 +138,20 @@ impl Scanner {
         );
         let mut idx = Index::default();
 
-        let (skipped_posts, post_err) =
-            self.scan_dir(content_fs, &self.posts_dir, &mut idx, false, opts.best_effort);
-        let (skipped_pages, page_err) =
-            self.scan_dir(content_fs, &self.pages_dir, &mut idx, true, opts.best_effort);
+        let (skipped_posts, post_err) = self.scan_dir(
+            content_fs,
+            &self.posts_dir,
+            &mut idx,
+            false,
+            opts.best_effort,
+        );
+        let (skipped_pages, page_err) = self.scan_dir(
+            content_fs,
+            &self.pages_dir,
+            &mut idx,
+            true,
+            opts.best_effort,
+        );
         let _ = skipped_posts + skipped_pages;
 
         for e in [post_err, page_err] {
@@ -165,17 +182,15 @@ impl Scanner {
         }
 
         // Posts by date descending (stable).
-        idx.posts.sort_by(|a, b| b.date().cmp(&a.date()));
+        idx.posts.sort_by_key(|a| std::cmp::Reverse(a.date()));
         // Pages by weight ascending, then lowercased title.
         idx.pages.sort_by(|a, b| {
-            a.weight()
-                .cmp(&b.weight())
-                .then_with(|| {
-                    a.front_matter
-                        .title
-                        .to_lowercase()
-                        .cmp(&b.front_matter.title.to_lowercase())
-                })
+            a.weight().cmp(&b.weight()).then_with(|| {
+                a.front_matter
+                    .title
+                    .to_lowercase()
+                    .cmp(&b.front_matter.title.to_lowercase())
+            })
         });
 
         // Rebuild secondary indexes from the sorted posts.
@@ -189,7 +204,10 @@ impl Scanner {
                 }
             }
             if let Some(d) = post.date() {
-                idx.by_year.entry(d.format("%Y").to_string().parse().unwrap_or(0)).or_default().push(post.clone());
+                idx.by_year
+                    .entry(d.format("%Y").to_string().parse().unwrap_or(0))
+                    .or_default()
+                    .push(post.clone());
             }
         }
         Ok(idx)
@@ -222,7 +240,7 @@ impl Scanner {
             };
             let parsed = match parse_front_matter(&data) {
                 Ok(p) => p,
-                Err(e) => {
+                Err(_e) => {
                     skipped += 1;
                     continue;
                 }
