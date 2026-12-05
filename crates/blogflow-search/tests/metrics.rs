@@ -27,6 +27,7 @@ fn index_of() -> Index {
     Index::from_posts(vec![post])
 }
 
+/// search metric families are registered with the documented edges and labels
 #[test]
 fn search_metric_families_are_registered_with_the_documented_edges_and_labels() {
     let reg = Registry::new();

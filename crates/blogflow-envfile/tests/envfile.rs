@@ -46,6 +46,7 @@ fn temp_dir(name: &str) -> PathBuf {
 
 const MAX_SECRET_SIZE: u64 = 1 << 20;
 
+/// file env var wins over inline value and invalid files are refused
 #[test]
 fn file_env_var_wins_over_inline_value_and_invalid_files_are_refused() {
     // --- 1. FOO_FILE wins over FOO with a warning emitted.

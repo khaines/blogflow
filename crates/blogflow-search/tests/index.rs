@@ -30,6 +30,7 @@ fn index_of(posts: Vec<Post>) -> Index {
     Index::from_posts(posts)
 }
 
+/// index build admits documents under budget and never partially
 #[test]
 fn index_build_admits_documents_under_budget_and_never_partially() {
     let posts = vec![

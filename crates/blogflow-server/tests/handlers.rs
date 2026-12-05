@@ -11,6 +11,7 @@ use blogflow_server::{build_router, handlers::Deps, ServerState};
 use blogflow_theme::Engine;
 use tower::ServiceExt;
 
+/// static homepage bypasses templates and drops the csp header
 #[test]
 fn static_homepage_bypasses_templates_and_drops_the_csp_header() {
     let rt = tokio::runtime::Builder::new_current_thread()

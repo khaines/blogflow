@@ -61,6 +61,7 @@ fn sig_headers(sig: &str) -> BTreeMap<String, String> {
     h
 }
 
+/// signature verification accepts valid hmac and rejects malformed headers
 #[test]
 fn signature_verification_accepts_valid_hmac_and_rejects_malformed_headers() {
     let counter = Arc::new(Counter::default());
@@ -94,6 +95,7 @@ fn signature_verification_accepts_valid_hmac_and_rejects_malformed_headers() {
     assert_eq!(counter.count(), 1);
 }
 
+/// webhook pipeline rejects in the documented order
 #[test]
 fn webhook_pipeline_rejects_in_the_documented_order() {
     // 1. POST only.

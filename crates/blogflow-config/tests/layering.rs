@@ -40,6 +40,7 @@ fn memfs(files: &[(&str, &str)]) -> Arc<dyn Fs> {
     Arc::new(MemFs::new(map))
 }
 
+/// env overrides win over site yaml which wins over embedded defaults
 /// The three-layer config merge yields embedded defaults under
 /// `site.yaml` under `BLOGFLOW_*` env values.
 #[test]
@@ -78,6 +79,7 @@ fn env_overrides_win_over_site_yaml_which_wins_over_embedded_defaults() {
     assert_eq!(cfg.site.title, "From Site Yaml");
 }
 
+/// unknown yaml keys are rejected
 /// An unknown YAML key is rejected rather than ignored.
 #[test]
 fn unknown_yaml_keys_are_rejected() {
@@ -92,6 +94,7 @@ fn unknown_yaml_keys_are_rejected() {
     );
 }
 
+/// inline secret patterns in config are rejected
 /// A config file containing an inline secret pattern or a
 /// `${BLOGFLOW_*}` reference fails to load.
 #[test]

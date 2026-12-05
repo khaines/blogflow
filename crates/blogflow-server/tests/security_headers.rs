@@ -3,6 +3,7 @@
 
 use blogflow_server::security;
 
+/// security headers match the expected set with hsts gated on tls_terminated
 #[test]
 fn security_headers_match_the_expected_set_with_hsts_gated_on_tls_terminated() {
     // Without TLS termination: the restrictive set, no HSTS.

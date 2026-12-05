@@ -74,6 +74,7 @@ fn data() -> Value {
     ])
 }
 
+/// renders define, template, if and range blocks
 /// The hand-rolled renderer expands `{{define}}`/`{{template}}`/`{{if}}`
 /// and `{{range}}` blocks in an unmodified Go-template file.
 #[test]
@@ -114,6 +115,7 @@ fn renders_define_template_if_and_range_blocks() {
     assert!(out.contains("<p>no tags</p>"), "{out}");
 }
 
+/// urlize transliterates and slugifies special characters
 /// `urlize` reproduces the transliteration pipeline for accented and
 /// special characters.
 #[test]
@@ -156,6 +158,7 @@ fn urlize_transliterates_and_slugifies_special_characters() {
     }
 }
 
+/// per request template parsing keeps page defines isolated from the shared set
 /// Page-level `{{define}}` blocks cannot collide with the shared
 /// base/partials template set across requests.
 #[test]

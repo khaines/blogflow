@@ -50,6 +50,7 @@ fn build_fs() -> MemFs {
     MemFs::new(files)
 }
 
+/// reload continues after config and theme failures
 #[test]
 fn reload_continues_after_config_and_theme_failures() {
     let fsys_mem = Arc::new(build_fs());

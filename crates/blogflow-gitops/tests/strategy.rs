@@ -22,6 +22,7 @@ fn logger() -> Arc<Logger> {
     Arc::new(Logger::new(blogflow_otel::Level::Error))
 }
 
+/// webhook strategy requires an ip resolver
 #[test]
 fn webhook_strategy_requires_an_ip_resolver() {
     // Webhook without a resolver is refused — blind X-Forwarded-For trust

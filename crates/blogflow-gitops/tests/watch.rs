@@ -19,6 +19,7 @@ fn reloader(counter: &Arc<Counter>) -> Arc<dyn Fn() -> Result<(), String> + Send
     })
 }
 
+/// watch strategy debounces and filters tracked extensions
 #[test]
 fn watch_strategy_debounces_and_filters_tracked_extensions() {
     // Extension filter.

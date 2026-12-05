@@ -1,6 +1,7 @@
 //! Behaviour test: `blogflow version` prints the injected version,
 //! commit and date.
 
+/// version subcommand prints injected version commit and date
 #[test]
 fn version_subcommand_prints_injected_version_commit_and_date() {
     let out = blogflow_cli::version::version_string();

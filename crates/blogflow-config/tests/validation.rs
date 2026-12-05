@@ -3,6 +3,7 @@
 
 use blogflow_config::{default_config, validate};
 
+/// out of range webhook secret and poll interval are rejected
 /// Validation rejects a webhook secret shorter than 32 bytes and a poll
 /// interval under 30 seconds (and the other documented ranges).
 #[test]

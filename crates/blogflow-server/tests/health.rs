@@ -39,6 +39,7 @@ fn state(cfg: Config) -> Arc<ServerState> {
     })
 }
 
+/// strict readiness returns 503 with no content while plain readiness returns 200
 #[test]
 fn strict_readiness_returns_503_with_no_content_while_plain_readiness_returns_200() {
     // Not ready at all.
@@ -79,6 +80,7 @@ fn strict_readiness_returns_503_with_no_content_while_plain_readiness_returns_20
     assert_eq!(health::health().body, "ok");
 }
 
+/// health endpoints are not served on the public port when private health is enabled
 #[test]
 fn health_endpoints_are_not_served_on_the_public_port_when_private_health_is_enabled() {
     let rt = tokio::runtime::Builder::new_current_thread()

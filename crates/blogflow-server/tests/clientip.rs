@@ -3,6 +3,7 @@
 
 use blogflow_server::clientip::ClientIpResolver;
 
+/// client ip is resolved from forwarded headers right to left
 #[test]
 fn client_ip_is_resolved_from_forwarded_headers_right_to_left() {
     // Untrusted proxy: forwarded headers are ignored entirely.

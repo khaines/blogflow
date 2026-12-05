@@ -4,6 +4,7 @@
 use blogflow_otel::Registry;
 use blogflow_server::metrics;
 
+/// request metrics record raw status and status class bucket
 #[test]
 fn request_metrics_record_raw_status_and_status_class_bucket() {
     let reg = Registry::new();

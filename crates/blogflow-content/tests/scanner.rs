@@ -18,6 +18,7 @@ fn memfs(files: Vec<(&str, &str)>) -> Arc<dyn Fs> {
     Arc::new(MemFs::new(map))
 }
 
+/// scan collects parse errors and slug conflicts without failing
 #[test]
 fn scan_collects_parse_errors_and_slug_conflicts_without_failing() {
     let fs = memfs(vec![
@@ -74,6 +75,7 @@ fn scan_collects_parse_errors_and_slug_conflicts_without_failing() {
     assert!(strict.is_err(), "strict mode must surface the conflict");
 }
 
+/// posts sort by date descending and pages by weight then title
 #[test]
 fn posts_sort_by_date_descending_and_pages_by_weight_then_title() {
     let fs = memfs(vec![

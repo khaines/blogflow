@@ -15,6 +15,7 @@ fn layer(files: &[(&str, &[u8])]) -> Arc<dyn Fs> {
     Arc::new(MemFs::new(map))
 }
 
+/// theme layer wins over content, config and embedded defaults
 /// The overlay chain resolves a path from the highest-precedence layer that
 /// has it, and reports the winning layer.
 #[test]
@@ -63,6 +64,7 @@ fn theme_layer_wins_over_content_config_and_embedded_defaults() {
     assert_eq!(err.kind(), ErrorKind::NotExist);
 }
 
+/// traversal and absolute paths are rejected and counted
 /// A path rejected by the overlay (traversal or absolute) is refused and
 /// counted, never served.
 #[test]

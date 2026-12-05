@@ -57,6 +57,7 @@ fn test_index() -> Index {
     ])
 }
 
+/// feed xml matches the golden fixture
 #[test]
 fn feed_xml_matches_the_golden_fixture() {
     let mut cfg = default_config();
@@ -76,6 +77,7 @@ fn feed_xml_matches_the_golden_fixture() {
     assert_golden("feed.xml", &String::from_utf8_lossy(&rendered.body));
 }
 
+/// sitemap xml matches the golden fixture
 #[test]
 fn sitemap_xml_matches_the_golden_fixture() {
     let mut cfg = default_config();
@@ -89,6 +91,7 @@ fn sitemap_xml_matches_the_golden_fixture() {
     assert_golden("sitemap.xml", &String::from_utf8_lossy(&rendered.body));
 }
 
+/// metrics exposition keeps metric names buckets and labels and includes synthesized go series
 #[test]
 fn metrics_exposition_keeps_metric_names_buckets_and_labels_and_includes_synthesized_go_series() {
     let reg = Registry::new();

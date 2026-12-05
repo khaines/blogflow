@@ -29,6 +29,7 @@ fn spawn_health_server(status: u16) -> u16 {
     port
 }
 
+/// healthcheck exits zero only on http 200 using documented port precedence
 #[test]
 fn healthcheck_exits_zero_only_on_http_200_using_documented_port_precedence() {
     // Healthy: exit 0.
