@@ -1,0 +1,11 @@
+[package]
+name = "blogflow-config"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "BlogFlow configuration: BLOGFLOW_* env → site.yaml → embedded defaults layering (port of internal/config)."
+
+[dependencies]
+blogflow-envfile = { path = "../blogflow-envfile" }
+blogflow-otel = { path = "../blogflow-otel" }

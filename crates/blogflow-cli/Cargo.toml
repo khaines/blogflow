@@ -1,0 +1,21 @@
+[package]
+name = "blogflow-cli"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "BlogFlow CLI: bootstrap, reload, healthcheck and version subcommands (port of cmd/blogflow)."
+
+[[bin]]
+name = "blogflow"
+path = "src/main.rs"
+
+[dependencies]
+blogflow-config = { path = "../blogflow-config" }
+blogflow-content = { path = "../blogflow-content" }
+blogflow-theme = { path = "../blogflow-theme" }
+blogflow-overlayfs = { path = "../blogflow-overlayfs" }
+blogflow-gitops = { path = "../blogflow-gitops" }
+blogflow-server = { path = "../blogflow-server" }
+blogflow-search = { path = "../blogflow-search" }
+blogflow-otel = { path = "../blogflow-otel" }

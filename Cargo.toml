@@ -1,0 +1,25 @@
+[workspace]
+members = [
+    "crates/blogflow-otel",
+    "crates/blogflow-envfile",
+    "crates/blogflow-overlayfs",
+    "crates/blogflow-config",
+    "crates/blogflow-content",
+    "crates/blogflow-theme",
+    "crates/blogflow-search",
+    "crates/blogflow-gitops",
+    "crates/blogflow-server",
+    "crates/blogflow-cli",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/khaines/blogflow"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"
