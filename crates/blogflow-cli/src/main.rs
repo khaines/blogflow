@@ -2,6 +2,7 @@
 //! before flag parsing; the default mode serves the site.
 
 use std::future::IntoFuture;
+use std::sync::Arc;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -109,15 +110,19 @@ fn main() {
             &[("addr", blogflow_otel::Field::Str(public_addr.clone()))],
         );
 
-        let mut tasks = vec![tokio::spawn(
-            axum::serve(public_listener, public).into_future(),
-        )];
+        let go_tasks = Arc::clone(&app.go_tasks);
+        let mut tasks = vec![tokio::spawn(async move {
+            let _guard = go_tasks.track();
+            axum::serve(public_listener, public).into_future().await
+        })];
         if ops_port > 0 {
             match tokio::net::TcpListener::bind(&ops_addr).await {
                 Ok(l) => {
-                    tasks.push(tokio::spawn(
-                        axum::serve(l, ops.expect("ops router")).into_future(),
-                    ));
+                    let go_tasks = Arc::clone(&app.go_tasks);
+                    tasks.push(tokio::spawn(async move {
+                        let _guard = go_tasks.track();
+                        axum::serve(l, ops.expect("ops router")).into_future().await
+                    }));
                     app.logger.info(
                         "ops server ready",
                         &[("addr", blogflow_otel::Field::Str(ops_addr.clone()))],

@@ -109,6 +109,8 @@ pub struct App {
     pub deps: Arc<Deps>,
     /// The metrics registry.
     pub registry: Arc<Registry>,
+    /// Tracks long-lived tasks so `go_goroutines` reflects them.
+    pub go_tasks: Arc<blogflow_otel::go_metrics::TaskCounter>,
     /// The HTTP metrics families.
     pub http_metrics: blogflow_server::metrics::HttpMetrics,
     /// The sync strategy.
@@ -327,9 +329,11 @@ pub fn build_app(flags: &CliFlags) -> Result<App, String> {
         }
     }
 
-    // 10. Metrics registry + HTTP families.
+    // 10. Metrics registry + HTTP families + synthesized go_* series.
     let registry = Arc::new(Registry::new());
     let http_metrics = blogflow_server::metrics::register(&registry);
+    let go_tasks = Arc::new(blogflow_otel::go_metrics::TaskCounter::new());
+    blogflow_otel::go_metrics::register(&registry, Arc::clone(&go_tasks));
 
     Ok(App {
         cfg,
@@ -340,6 +344,7 @@ pub fn build_app(flags: &CliFlags) -> Result<App, String> {
         cache,
         deps,
         registry,
+        go_tasks,
         http_metrics,
         strategy,
         reloader,
