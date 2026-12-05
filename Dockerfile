@@ -8,9 +8,10 @@ ENV BLOGFLOW_VERSION=${VERSION} \
     BLOGFLOW_COMMIT=${COMMIT} \
     BLOGFLOW_DATE=${DATE}
 WORKDIR /src
-# Vendored libgit2 (git2 crate) needs a C toolchain for the musl target.
+# Vendored libgit2 (git2 crate) with vendored OpenSSL needs a C toolchain,
+# plus perl/make for the OpenSSL source build, for the musl target.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends musl-tools cmake \
+    && apt-get install -y --no-install-recommends musl-tools cmake perl make \
     && rm -rf /var/lib/apt/lists/* \
     && rustup target add x86_64-unknown-linux-musl
 COPY Cargo.toml Cargo.lock .rust-toolchain.toml ./
