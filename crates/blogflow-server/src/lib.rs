@@ -92,7 +92,7 @@ pub fn build_router(state: Arc<ServerState>, cfg: &Config) -> Router {
         router = router.route("/metrics", axum::routing::get(metrics_route));
     }
     if state.static_fs.is_some() {
-        router = router.route("/static/{rest:.*}", axum::routing::get(static_asset));
+        router = router.route("/static/{*rest}", axum::routing::get(static_asset));
     }
     if cfg.sync.strategy == "webhook" {
         let path = cfg.sync.webhook.path.trim_start_matches('/');
