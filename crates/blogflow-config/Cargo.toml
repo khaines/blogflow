@@ -8,4 +8,7 @@ description = "BlogFlow configuration: BLOGFLOW_* env → site.yaml → embedded
 
 [dependencies]
 blogflow-envfile = { path = "../blogflow-envfile" }
-blogflow-otel = { path = "../blogflow-otel" }
+blogflow-overlayfs = { version = "0.1.0", path = "../blogflow-overlayfs" }
+regex = "1.13.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_yaml = "0.9.34"

@@ -14,3 +14,10 @@ blogflow-search = { path = "../blogflow-search" }
 blogflow-gitops = { path = "../blogflow-gitops" }
 blogflow-overlayfs = { path = "../blogflow-overlayfs" }
 blogflow-otel = { path = "../blogflow-otel" }
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+tower = "0.5"
+http = "1"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+hex = "0.4"
+sha2 = "0.10"

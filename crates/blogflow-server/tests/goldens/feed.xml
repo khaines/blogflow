@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>BlogFlow</title>
+  <link href="https://example.com/feed.xml" rel="self" type="application/atom+xml"/>
+  <link href="https://example.com/" rel="alternate" type="text/html"/>
+  <updated>2026-03-22T00:00:00+00:00</updated>
+  <author>
+    <name>BlogFlow Author</name>
+  </author>
+  <id>https://example.com/</id>
+  <entry>
+    <title>Second Post</title>
+    <link href="https://example.com/posts/second-post" rel="alternate"/>
+    <id>https://example.com/posts/second-post</id>
+    <updated>2026-03-22T00:00:00+00:00</updated>
+    <summary>The second post.</summary>
+  </entry>
+  <entry>
+    <title>First Post</title>
+    <link href="https://example.com/posts/first-post" rel="alternate"/>
+    <id>https://example.com/posts/first-post</id>
+    <updated>2026-03-21T00:00:00+00:00</updated>
+    <summary>The first post.</summary>
+  </entry>
+</feed>

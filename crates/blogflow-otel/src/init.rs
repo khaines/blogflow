@@ -107,6 +107,8 @@ mod tests {
         assert_eq!(validate_protocol("http/protobuf").unwrap(), "http/protobuf");
         assert_eq!(validate_protocol("  GRPC ").unwrap(), "grpc");
         assert!(validate_protocol("thrift").is_err());
-        assert!(validate_protocol("json").unwrap_err().contains("unsupported OTLP protocol"));
+        assert!(validate_protocol("json")
+            .unwrap_err()
+            .contains("unsupported OTLP protocol"));
     }
 }

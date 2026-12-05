@@ -64,12 +64,15 @@ impl Level {
     }
 }
 
-static TRACE_PROVIDER: OnceLock<Box<dyn Fn() -> Option<(String, String)> + Send + Sync>> = OnceLock::new();
+static TRACE_PROVIDER: OnceLock<Box<dyn Fn() -> Option<(String, String)> + Send + Sync>> =
+    OnceLock::new();
 
 /// Installs the provider consulted for `trace_id`/`span_id` injection. The
 /// OTel init module installs one that returns the active span context when
 /// tracing is enabled; without it, no trace fields are ever emitted.
-pub fn set_trace_context_provider(f: impl Fn() -> Option<(String, String)> + Send + Sync + 'static) {
+pub fn set_trace_context_provider(
+    f: impl Fn() -> Option<(String, String)> + Send + Sync + 'static,
+) {
     let _ = TRACE_PROVIDER.set(Box::new(f));
 }
 
@@ -108,7 +111,8 @@ impl Logger {
 
     /// Raises or lowers the minimum level (e.g. `--dev` → Debug).
     pub fn set_level(&self, level: Level) {
-        self.level.store(level as u8, std::sync::atomic::Ordering::Relaxed);
+        self.level
+            .store(level as u8, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Logs at Debug, if enabled.
@@ -133,7 +137,13 @@ impl Logger {
             return;
         }
         let mut line = String::new();
-        let _ = write!(line, "time={} level={} msg={}", rfc3339_millis(), level.as_str(), quote_if_needed(msg));
+        let _ = write!(
+            line,
+            "time={} level={} msg={}",
+            rfc3339_millis(),
+            level.as_str(),
+            quote_if_needed(msg)
+        );
         for (k, v) in fields {
             if let Some(rendered) = v.render() {
                 let _ = write!(line, " {}={}", k, rendered);
@@ -208,7 +218,10 @@ fn rfc3339_millis() -> String {
     let rem = secs.rem_euclid(86_400);
     let (h, m, s) = ((rem / 3600) % 24, (rem / 60) % 60, rem % 60);
     let (y, mth, d) = civil_from_days(days);
-    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", y, mth, d, h, m, s, millis)
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        y, mth, d, h, m, s, millis
+    )
 }
 
 /// Converts days since 1970-01-01 to a proleptic Gregorian (y, m, d).
@@ -229,8 +242,9 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// characters outside the safe set or is empty.
 fn quote_if_needed(s: &str) -> String {
     let needs_quote = s.is_empty()
-        || !s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/' ));
+        || !s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/'));
     if !needs_quote {
         return s.to_string();
     }
@@ -259,7 +273,10 @@ mod tests {
         assert_eq!(format_go_duration(Duration::ZERO), "0s");
         assert_eq!(format_go_duration(Duration::from_micros(1017)), "1.017ms");
         assert_eq!(format_go_duration(Duration::from_secs(5)), "5s");
-        assert_eq!(format_go_duration(Duration::from_secs(3661) + Duration::from_millis(100)), "1h1m1.1s");
+        assert_eq!(
+            format_go_duration(Duration::from_secs(3661) + Duration::from_millis(100)),
+            "1h1m1.1s"
+        );
     }
 
     #[test]

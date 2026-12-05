@@ -1,0 +1,49 @@
+# HELP blogflow_http_request_duration_seconds Duration of HTTP requests in seconds.
+# TYPE blogflow_http_request_duration_seconds histogram
+blogflow_http_request_duration_seconds_bucket{le="+Inf",method="GET",path="/{$}",status="2xx"} 1
+blogflow_http_request_duration_seconds_bucket{le="0.0005",method="GET",path="/{$}",status="2xx"} 0
+blogflow_http_request_duration_seconds_bucket{le="0.001",method="GET",path="/{$}",status="2xx"} 1
+blogflow_http_request_duration_seconds_bucket{le="0.0025",method="GET",path="/{$}",status="2xx"} 1
+blogflow_http_request_duration_seconds_bucket{le="0.005",method="GET",path="/{$}",status="2xx"} 1
+blogflow_http_request_duration_seconds_bucket{le="0.01",method="GET",path="/{$}",status="2xx"} 1
+blogflow_http_request_duration_seconds_bucket{le="0.025",method="GET",path="/{$}",status="2xx"} 1
+blogflow_http_request_duration_seconds_bucket{le="0.05",method="GET",path="/{$}",status="2xx"} 1
+blogflow_http_request_duration_seconds_bucket{le="0.1",method="GET",path="/{$}",status="2xx"} 1
+blogflow_http_request_duration_seconds_bucket{le="0.25",method="GET",path="/{$}",status="2xx"} 1
+blogflow_http_request_duration_seconds_bucket{le="0.5",method="GET",path="/{$}",status="2xx"} 1
+blogflow_http_request_duration_seconds_bucket{le="1",method="GET",path="/{$}",status="2xx"} 1
+blogflow_http_request_duration_seconds_count{method="GET",path="/{$}",status="2xx"} 1
+# HELP blogflow_http_requests_in_flight Number of HTTP requests currently being served.
+# TYPE blogflow_http_requests_in_flight gauge
+blogflow_http_requests_in_flight 0
+# HELP blogflow_http_requests_total Total number of HTTP requests.
+# TYPE blogflow_http_requests_total counter
+blogflow_http_requests_total{method="GET",path="/{$}",status="200"} 1
+# HELP go_gc_duration_seconds A summary of the pause duration of garbage collection cycles.
+# TYPE go_gc_duration_seconds summary
+go_gc_duration_seconds{quantile="0.95"} 0
+go_gc_duration_seconds_bucket{le="0.0005"} 0
+go_gc_duration_seconds_bucket{le="0.001"} 0
+go_gc_duration_seconds_bucket{le="0.0025"} 0
+go_gc_duration_seconds_bucket{le="0.005"} 0
+go_gc_duration_seconds_bucket{le="0.01"} 0
+go_gc_duration_seconds_bucket{le="0.025"} 0
+go_gc_duration_seconds_bucket{le="0.05"} 0
+go_gc_duration_seconds_bucket{le="0.1"} 0
+go_gc_duration_seconds_bucket{le="0.25"} 0
+go_gc_duration_seconds_bucket{le="0.5"} 0
+go_gc_duration_seconds_bucket{le="1"} 0
+# HELP go_gc_duration_seconds_count Count of garbage collections completed.
+# TYPE go_gc_duration_seconds_count gauge
+go_gc_duration_seconds_count 0
+# HELP go_gc_duration_seconds_sum Sum of garbage collection pause durations.
+# TYPE go_gc_duration_seconds_sum gauge
+go_gc_duration_seconds_sum 0
+# HELP go_goroutines Number of goroutines that currently exist.
+# TYPE go_goroutines gauge
+# HELP go_memstats_alloc_bytes Number of bytes allocated and still in use.
+# TYPE go_memstats_alloc_bytes gauge
+# HELP go_threads Number of OS threads created.
+# TYPE go_threads gauge
+# HELP process_open_fds Number of open file descriptors.
+# TYPE process_open_fds gauge

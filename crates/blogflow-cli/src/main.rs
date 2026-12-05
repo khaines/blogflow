@@ -1,1 +1,3 @@
-fn main() { println!("blogflow version dev (commit: unknown, built: unknown)"); }
+fn main() {
+    println!("blogflow version dev (commit: unknown, built: unknown)");
+}

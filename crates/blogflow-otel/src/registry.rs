@@ -35,7 +35,10 @@ impl AtomicF64 {
         let mut cur = self.0.load(Ordering::Relaxed);
         loop {
             let next = (f64::from_bits(cur) + delta).to_bits();
-            match self.0.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            match self
+                .0
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
                 Ok(_) => return,
                 Err(observed) => cur = observed,
             }
@@ -99,7 +102,10 @@ impl Registry {
             help,
             FamilyKind::Counter,
             Box::new(move || {
-                let shards = collect_shards.shards.lock().expect("counter registry poisoned");
+                let shards = collect_shards
+                    .shards
+                    .lock()
+                    .expect("counter registry poisoned");
                 shards
                     .iter()
                     .map(|(labels, c)| Sample {
@@ -126,7 +132,10 @@ impl Registry {
             help,
             FamilyKind::Gauge,
             Box::new(move || {
-                let shards = collect_shards.shards.lock().expect("gauge registry poisoned");
+                let shards = collect_shards
+                    .shards
+                    .lock()
+                    .expect("gauge registry poisoned");
                 shards
                     .iter()
                     .map(|(labels, g)| Sample {
@@ -184,6 +193,28 @@ impl Registry {
         Counter(cell)
     }
 
+    /// Registers an unnamed (no label dimensions) gauge (the equivalent of
+    /// `prometheus.NewGauge`).
+    pub fn gauge_simple(&self, name: &str, help: &str) -> Gauge {
+        let cell = Arc::new(AtomicF64::new(0.0));
+        let collect_cell = Arc::clone(&cell);
+        let name = name.to_string();
+        let help = help.to_string();
+        self.register(
+            name,
+            help,
+            FamilyKind::Gauge,
+            Box::new(move || {
+                vec![Sample {
+                    name: None,
+                    labels: Labels::new(),
+                    value: collect_cell.load(),
+                }]
+            }),
+        );
+        Gauge(cell)
+    }
+
     /// Registers a histogram family with the given bucket upper bounds
     /// (sorted internally; `+Inf` is implicit).
     pub fn histogram(
@@ -191,7 +222,7 @@ impl Registry {
         name: &str,
         help: &str,
         buckets: &[f64],
-        labels: &[&str],
+        _labels: &[&str],
     ) -> HistogramVec {
         let mut bounds: Vec<f64> = buckets.to_vec();
         bounds.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -208,7 +239,10 @@ impl Registry {
             help,
             FamilyKind::Histogram,
             Box::new(move || {
-                let shards = collect_shards.shards.lock().expect("histogram registry poisoned");
+                let shards = collect_shards
+                    .shards
+                    .lock()
+                    .expect("histogram registry poisoned");
                 let mut out = Vec::new();
                 for (labels, h) in shards.iter() {
                     for (i, bound) in collect_shards.bounds.iter().enumerate() {
@@ -260,8 +294,7 @@ impl Registry {
             help,
             FamilyKind::Custom(type_name),
             Box::new(move || {
-                f()
-                    .into_iter()
+                f().into_iter()
                     .map(|s| Sample {
                         name: s.name,
                         labels: s.labels,
@@ -389,7 +422,11 @@ pub(crate) fn format_f64_go(v: f64) -> String {
         return "NaN".to_string();
     }
     if v.is_infinite() {
-        return if v > 0.0 { "+Inf".to_string() } else { "-Inf".to_string() };
+        return if v > 0.0 {
+            "+Inf".to_string()
+        } else {
+            "-Inf".to_string()
+        };
     }
     if v == 0.0 {
         return "0".to_string();
@@ -451,7 +488,9 @@ impl CounterVec {
             labels.insert((*name).to_string(), (*value).to_string());
         }
         let mut shards = self.inner.shards.lock().expect("counter vec poisoned");
-        let entry = shards.entry(labels).or_insert_with(|| Arc::new(AtomicF64::new(0.0)));
+        let entry = shards
+            .entry(labels)
+            .or_insert_with(|| Arc::new(AtomicF64::new(0.0)));
         Counter(Arc::clone(entry))
     }
 }
@@ -471,7 +510,9 @@ impl GaugeVec {
             labels.insert((*name).to_string(), (*value).to_string());
         }
         let mut shards = self.inner.shards.lock().expect("gauge vec poisoned");
-        let entry = shards.entry(labels).or_insert_with(|| Arc::new(AtomicF64::new(0.0)));
+        let entry = shards
+            .entry(labels)
+            .or_insert_with(|| Arc::new(AtomicF64::new(0.0)));
         Gauge(Arc::clone(entry))
     }
 }
@@ -526,17 +567,15 @@ impl HistogramVec {
             labels.insert((*name).to_string(), (*value).to_string());
         }
         let mut shards = self.inner.shards.lock().expect("histogram vec poisoned");
-        let entry = shards
-            .entry(labels)
-            .or_insert_with(|| {
-                Arc::new(HistogramState {
-                    counts: (0..self.inner.bounds.len())
-                        .map(|_| AtomicU64::new(0))
-                        .collect(),
-                    count: AtomicU64::new(0),
-                    sum: AtomicF64::new(0.0),
-                })
-            });
+        let entry = shards.entry(labels).or_insert_with(|| {
+            Arc::new(HistogramState {
+                counts: (0..self.inner.bounds.len())
+                    .map(|_| AtomicU64::new(0))
+                    .collect(),
+                count: AtomicU64::new(0),
+                sum: AtomicF64::new(0.0),
+            })
+        });
         Histogram {
             bounds: Arc::clone(&self.inner.bounds),
             state: Arc::clone(entry),
@@ -597,9 +636,9 @@ mod tests {
             c.with_label_values(&[("outcome", outcome)]).inc();
         }
         let out = reg.render();
-        assert!(out.contains(
-            "# HELP blogflow_webhook_requests_total Webhook requests by outcome.\n"
-        ));
+        assert!(
+            out.contains("# HELP blogflow_webhook_requests_total Webhook requests by outcome.\n")
+        );
         assert!(out.contains("# TYPE blogflow_webhook_requests_total counter\n"));
         assert!(out.contains("blogflow_webhook_requests_total{outcome=\"forbidden_ip\"} 1\n"));
         assert!(out.contains("blogflow_webhook_requests_total{outcome=\"ok\"} 1\n"));
@@ -611,15 +650,15 @@ mod tests {
         let h = reg.histogram(
             "blogflow_http_request_duration_seconds",
             "Duration of HTTP requests in seconds.",
-            &[0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0],
+            &[
+                0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0,
+            ],
             &["method", "path", "status"],
         );
         h.with_label_values(&[("method", "GET"), ("path", "/{$}"), ("status", "2xx")])
             .observe(0.0008);
         let out = reg.render();
-        assert!(out.contains(
-            "# TYPE blogflow_http_request_duration_seconds histogram\n"
-        ));
+        assert!(out.contains("# TYPE blogflow_http_request_duration_seconds histogram\n"));
         assert!(out.contains(
             "blogflow_http_request_duration_seconds_bucket{le=\"0.001\",method=\"GET\",path=\"/{$}\",status=\"2xx\"} 1\n"
         ));

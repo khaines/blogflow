@@ -20,5 +20,7 @@ pub mod log;
 pub mod registry;
 pub mod spans;
 
-pub use log::{Field, Logger};
-pub use registry::{Counter, CounterVec, Gauge, GaugeFn, Histogram, HistogramVec, Labels, Registry};
+pub use log::{Field, Level, Logger};
+pub use registry::{
+    Counter, CounterVec, Gauge, GaugeFn, Histogram, HistogramVec, Labels, Registry,
+};

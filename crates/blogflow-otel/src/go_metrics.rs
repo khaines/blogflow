@@ -27,7 +27,7 @@ impl TaskCounter {
         Self::default()
     }
     /// Records the start of a tracked long-lived task.
-    pub fn track(&self) -> Guard {
+    pub fn track(&self) -> Guard<'_> {
         self.live.fetch_add(1, Ordering::Relaxed);
         Guard(&self.live)
     }
@@ -96,9 +96,11 @@ pub fn format_value(v: f64) -> String {
 /// - `go_gc_duration_seconds_count` / `go_gc_duration_seconds_sum`: zeros.
 /// - `process_open_fds`: open file descriptors from procfs.
 pub fn register(reg: &Registry, tasks: Arc<TaskCounter>) {
-    reg.gauge_fn("go_goroutines", "Number of goroutines that currently exist.", move || {
-        tasks.get() as f64
-    });
+    reg.gauge_fn(
+        "go_goroutines",
+        "Number of goroutines that currently exist.",
+        move || tasks.get() as f64,
+    );
 
     reg.gauge_fn("go_threads", "Number of OS threads created.", || {
         os_thread_count().unwrap_or(0) as f64
@@ -148,9 +150,11 @@ pub fn register(reg: &Registry, tasks: Arc<TaskCounter>) {
         || 0.0,
     );
 
-    reg.gauge_fn("process_open_fds", "Number of open file descriptors.", || {
-        open_fd_count().unwrap_or(0) as f64
-    });
+    reg.gauge_fn(
+        "process_open_fds",
+        "Number of open file descriptors.",
+        || open_fd_count().unwrap_or(0) as f64,
+    );
 }
 
 #[cfg(test)]
@@ -179,8 +183,14 @@ mod tests {
         }
         let g = tasks.track();
         let out = reg.render();
-        assert!(out.contains("go_goroutines 1\n"), "goroutine count tracked:\n{out}");
-        assert!(out.contains("go_gc_duration_seconds{quantile=\"0.95\"} 0\n"), "{out}");
+        assert!(
+            out.contains("go_goroutines 1\n"),
+            "goroutine count tracked:\n{out}"
+        );
+        assert!(
+            out.contains("go_gc_duration_seconds{quantile=\"0.95\"} 0\n"),
+            "{out}"
+        );
         assert!(
             out.contains("go_gc_duration_seconds_bucket{le=\"1\"} 0\n"),
             "{out}"

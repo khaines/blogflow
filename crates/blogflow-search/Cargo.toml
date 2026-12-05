@@ -10,3 +10,6 @@ description = "BlogFlow full-text search: tokenizer, index, query execution, sea
 blogflow-config = { path = "../blogflow-config" }
 blogflow-content = { path = "../blogflow-content" }
 blogflow-otel = { path = "../blogflow-otel" }
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+unicode-normalization = "0.1"
+unicode-general-category = "1"

@@ -9,3 +9,6 @@ description = "BlogFlow theme engine: hand-rolled Go-template-syntax renderer ov
 [dependencies]
 blogflow-overlayfs = { path = "../blogflow-overlayfs" }
 blogflow-otel = { path = "../blogflow-otel" }
+chrono = "0.4.45"
+unicode-normalization = "0.1.26"
+unicode-general-category = "1.1.0"
