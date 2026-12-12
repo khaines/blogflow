@@ -166,15 +166,25 @@ jobs:
 
           IMAGE="blogflow:ci-${{ github.sha }}"
           CONTAINER="blogflow-smoke-$$"
+          PUBLIC_CONTAINER="blogflow-smoke-public-$$"
           PASS=0
           FAIL=0
 
-          cleanup() { docker rm -f "$CONTAINER" >/dev/null 2>&1 || true; }
+          cleanup() {
+            docker rm -f "$CONTAINER" "$PUBLIC_CONTAINER" >/dev/null 2>&1 || true
+          }
           trap cleanup EXIT
 
-          docker run -d --name "$CONTAINER" -p 0:8080 "$IMAGE"
+          # Metrics are no longer on the public port by default (issue #310):
+          # run with a dedicated ops port and scrape them there.
+          docker run -d --name "$CONTAINER" \
+            -p 0:8080 -p 0:9090 \
+            -e BLOGFLOW_SERVER_OPS_PORT=9090 \
+            "$IMAGE"
           PORT=$(docker port "$CONTAINER" 8080 | head -1 | cut -d: -f2)
           BASE="http://localhost:${PORT}"
+          METRICS_PORT=$(docker port "$CONTAINER" 9090 | head -1 | cut -d: -f2)
+          METRICS_BASE="http://localhost:${METRICS_PORT}"
 
           # Wait for healthy (poll /healthz, max 10s)
           echo "⏳ Waiting for container to be healthy..."
@@ -220,8 +230,28 @@ jobs:
           check "$BASE/readyz"      200 "ready"    "GET /readyz → 200"
           check "$BASE/"            200 "BlogFlow" "GET / → 200 (home page)"
           check "$BASE/feed.xml"    200 "xml"      "GET /feed.xml → 200 (feed)"
-          check "$BASE/metrics"     200 "go_"      "GET /metrics → 200 (prometheus)"
+          check "$BASE/metrics"     404 ""        "GET /metrics on public port → 404 (opt-in required)"
+          check "$METRICS_BASE/metrics" 200 "go_"  "GET /metrics on ops port → 200 (prometheus)"
           check "$BASE/nonexistent" 404 ""         "GET /nonexistent → 404"
+
+          # Opt-in path: server.metrics_public exposes /metrics publicly again.
+          docker run -d --name "$PUBLIC_CONTAINER" -p 0:8080 \
+            -e BLOGFLOW_SERVER_METRICS_PUBLIC=true \
+            "$IMAGE"
+          PUBLIC_PORT=$(docker port "$PUBLIC_CONTAINER" 8080 | head -1 | cut -d: -f2)
+          PUBLIC_BASE="http://localhost:${PUBLIC_PORT}"
+          for i in $(seq 1 20); do
+            if curl -sf --max-time 2 "$PUBLIC_BASE/healthz" >/dev/null 2>&1; then
+              break
+            fi
+            if [ "$i" -eq 20 ]; then
+              echo "::error::Opt-in container failed to become healthy within 10s"
+              docker logs "$PUBLIC_CONTAINER"
+              exit 1
+            fi
+            sleep 0.5
+          done
+          check "$PUBLIC_BASE/metrics" 200 "go_"   "GET /metrics with metrics_public=true → 200"
 
           echo ""
           echo "Results: $PASS passed, $FAIL failed"

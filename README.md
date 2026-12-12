@@ -102,6 +102,8 @@ See [`examples/config/site.yaml`](examples/config/site.yaml) for a fully annotat
 | `BLOGFLOW_SITE_TITLE` | Site title |
 | `BLOGFLOW_SITE_BASE_URL` | Canonical base URL (set to HTTPS in production) |
 | `BLOGFLOW_SERVER_PORT` | HTTP listen port (default `8080`) |
+| `BLOGFLOW_SERVER_OPS_PORT` | Internal ops/observability port for `/metrics` (and health when `private_health` is set) |
+| `BLOGFLOW_SERVER_METRICS_PUBLIC` | Serve `/metrics` on the public port (default `false` — set an ops port instead) |
 | `BLOGFLOW_CACHE_ENABLED` | Enable render cache (`true` / `false`) |
 | `BLOGFLOW_SYNC_STRATEGY` | Sync strategy: `watch`, `webhook`, `sidecar`, `poll` |
 | `BLOGFLOW_WEBHOOK_SECRET` | Webhook HMAC secret (≥ 32 bytes — **never in YAML**) |

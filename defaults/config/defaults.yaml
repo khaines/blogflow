@@ -24,6 +24,12 @@ theme:
 
 server:
   port: 8080
+  # Dedicated ops/observability listener (0 = disabled). Recommended: set to
+  # 9090 so /metrics is scraped on an internal port instead of the public one.
+  ops_port: 0
+  # Serve /metrics on the public content port. Off by default so metrics are
+  # neither readable nor scrapeable from the internet.
+  metrics_public: false
   read_timeout: "5s"
   write_timeout: "10s"
   idle_timeout: "120s"

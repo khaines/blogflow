@@ -26,6 +26,9 @@ func newCSPTestServer(t *testing.T) *Server {
 	cfg.Site.Author.Name = "CSP Tester"
 	cfg.Feed.Type = "atom"
 	cfg.Feed.Items = 20
+	// Opt in to public metrics: these tests assert headers on main-mux
+	// endpoints, including /metrics (off by default since issue #310).
+	cfg.Server.MetricsPublic = true
 
 	s := New(cfg, nil)
 	opts := testRouteOptions()

@@ -163,3 +163,70 @@ func TestEnvOverrideInvalidBool(t *testing.T) {
 		t.Logf("got expected error: %v", err)
 	}
 }
+
+// --- server.metrics_public (issue #310) ---
+
+func TestMetricsPublicDefaultsToFalse(t *testing.T) {
+	// Metrics must not be served on the public listener unless an operator
+	// explicitly opts in.
+	cfg := Default()
+	if cfg.Server.MetricsPublic {
+		t.Error("server.metrics_public should default to false")
+	}
+}
+
+func TestEnvOverrideMetricsPublic(t *testing.T) {
+	t.Setenv("BLOGFLOW_SERVER_METRICS_PUBLIC", "true")
+	fsys := fstest.MapFS{}
+	loader := NewLoader(fsys)
+	cfg, err := loader.Load()
+	if err != nil {
+		t.Fatalf("unexpected error for valid metrics_public: %v", err)
+	}
+	if !cfg.Server.MetricsPublic {
+		t.Error("server.metrics_public = false, want true")
+	}
+}
+
+func TestEnvOverrideInvalidMetricsPublic(t *testing.T) {
+	t.Setenv("BLOGFLOW_SERVER_METRICS_PUBLIC", "sometimes")
+	fsys := fstest.MapFS{}
+	loader := NewLoader(fsys)
+	if _, err := loader.Load(); err == nil {
+		t.Error("expected error for non-boolean metrics_public, got nil")
+	}
+}
+
+func TestMetricsPublicFromYAML(t *testing.T) {
+	fsys := fstest.MapFS{
+		"site.yaml": &fstest.MapFile{Data: []byte("server:\n  metrics_public: true\n")},
+	}
+	loader := NewLoader(fsys)
+	cfg, err := loader.Load()
+	if err != nil {
+		t.Fatalf("unexpected error for site.yaml metrics_public: %v", err)
+	}
+	if !cfg.Server.MetricsPublic {
+		t.Error("server.metrics_public = false, want true")
+	}
+	// Enabling public metrics is independent of the ops port.
+	if got := cfg.Server.EffectiveOpsPort(); got != 0 {
+		t.Errorf("EffectiveOpsPort() = %d, want 0", got)
+	}
+}
+
+func TestMetricsPublicCompatibleWithPrivateHealth(t *testing.T) {
+	// An operator may keep health internal while deliberately publishing
+	// metrics: both controls are independent, so validation must accept it.
+	fsys := fstest.MapFS{
+		"site.yaml": &fstest.MapFile{Data: []byte("server:\n  ops_port: 9090\n  private_health: true\n  metrics_public: true\n")},
+	}
+	loader := NewLoader(fsys)
+	cfg, err := loader.Load()
+	if err != nil {
+		t.Fatalf("unexpected validation error: %v", err)
+	}
+	if !cfg.Server.MetricsPublic || !cfg.Server.PrivateHealth {
+		t.Errorf("expected both flags set, got metrics_public=%t private_health=%t", cfg.Server.MetricsPublic, cfg.Server.PrivateHealth)
+	}
+}

@@ -5,6 +5,7 @@
 ### Security
 
 * [BUGFIX] Go: require Go 1.27.5 (`go 1.27.5` in go.mod) and `golang.org/x/net` v0.64.0. Clears the reachable standard-library and x/net vulnerabilities flagged by `govulncheck` (GO-2026-7037, GO-2026-7038 and friends, GO-2026-7051, GO-2026-7052). The builder image is re-pinned to `golang:1.27.5-bookworm` by digest. #358
+* [CHANGE] Server: `/metrics` is no longer served on the public content port by default. It is registered on the public listener only when `server.metrics_public: true` (env `BLOGFLOW_SERVER_METRICS_PUBLIC`) is set; otherwise the path returns a minimal `404` written before the middleware chain. Set `server.ops_port` (recommended) to scrape metrics on an internal port — `metrics_public` is additive and keeps the ops listener when both are set. Helm users who scraped `/metrics` on the main port must set `service.opsPort` (recommended) or `siteConfig.server.metrics_public: true`. #310
 
 ## 0.5.1 / 2026-10-31
 

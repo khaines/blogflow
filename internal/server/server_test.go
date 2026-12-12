@@ -722,20 +722,90 @@ func TestReadyChannel_NotClosedBeforeStart(t *testing.T) {
 
 // --- Metrics port tests ---
 
-func TestMetricsOnMainPort_Default(t *testing.T) {
-	// When MetricsPort is 0 (default), /metrics should be registered on the main mux.
+func TestMetricsNotOnMainPort_Default(t *testing.T) {
+	// With the default config (no metrics_public, no ops port) /metrics must not
+	// be reachable on the public listener: issue #310.
 	s := newTestServer(t)
 
 	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
 	rec := httptest.NewRecorder()
 	s.httpServer.Handler.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusOK {
-		t.Errorf("status = %d, want %d", rec.Code, http.StatusOK)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want %d", rec.Code, http.StatusNotFound)
 	}
-	body := rec.Body.String()
-	if !strings.Contains(body, "go_goroutines") {
+	if body := rec.Body.String(); strings.Contains(body, "go_goroutines") {
+		t.Error("public /metrics must not expose prometheus metrics by default")
+	}
+}
+
+func TestMetricsNotOnMainPort_DefaultIsCheap404(t *testing.T) {
+	// The public /metrics 404 is written before the middleware chain so scrapes
+	// from the internet do not produce spans or access-log lines.
+	s := newTestServer(t)
+
+	for _, p := range []string{"/metrics", "/metrics/", "//metrics"} {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		rec := httptest.NewRecorder()
+		s.httpServer.Handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("%s: status = %d, want %d", p, rec.Code, http.StatusNotFound)
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "text/plain; charset=utf-8" {
+			t.Errorf("%s: Content-Type = %q, want %q", p, ct, "text/plain; charset=utf-8")
+		}
+		if xcto := rec.Header().Get("X-Content-Type-Options"); xcto != "nosniff" {
+			t.Errorf("%s: X-Content-Type-Options = %q, want %q", p, xcto, "nosniff")
+		}
+	}
+}
+
+func TestMetricsOnMainPort_WhenMetricsPublic(t *testing.T) {
+	// Explicit opt-in: server.metrics_public serves /metrics on the public port.
+	cfg := defaultTestConfig()
+	cfg.Server.MetricsPublic = true
+
+	s := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	s.RegisterRoutes(testRouteOptions())
+
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	rec := httptest.NewRecorder()
+	s.httpServer.Handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	if body := rec.Body.String(); !strings.Contains(body, "go_goroutines") {
 		t.Error("expected prometheus metrics in response body")
+	}
+}
+
+func TestMetricsOnMainPort_WhenMetricsPublicAndOpsPort(t *testing.T) {
+	// metrics_public is additive: metrics stay on the ops listener and are also
+	// served on the public port when explicitly requested.
+	cfg := defaultTestConfig()
+	cfg.Server.OpsPort = 19110
+	cfg.Server.MetricsPublic = true
+
+	s := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	s.RegisterRoutes(testRouteOptions())
+
+	if s.OpsServer() == nil {
+		t.Fatal("OpsServer() should not be nil when OpsPort > 0")
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	rec := httptest.NewRecorder()
+	s.httpServer.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("public /metrics: status = %d, want %d", rec.Code, http.StatusOK)
+	}
+
+	rec = httptest.NewRecorder()
+	s.opsServer.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Errorf("ops /metrics: status = %d, want %d", rec.Code, http.StatusOK)
 	}
 }
 
@@ -751,10 +821,8 @@ func TestMetricsNotOnMainPort_WhenSeparatePort(t *testing.T) {
 	rec := httptest.NewRecorder()
 	s.httpServer.Handler.ServeHTTP(rec, req)
 
-	// Go 1.22 ServeMux returns 405 for unmatched method or 404 for unmatched path.
-	// /metrics is not registered, so we expect 404 or 405 — definitely not 200.
-	if rec.Code == http.StatusOK {
-		t.Error("expected /metrics NOT to be on main mux when MetricsPort is set")
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want %d (metrics must only be on the ops port)", rec.Code, http.StatusNotFound)
 	}
 }
 

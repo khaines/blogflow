@@ -245,6 +245,7 @@ type ServerConfig struct {
     OpsPort           int           `yaml:"ops_port"           validate:"omitempty,min=0,max=65535"`   // 0 = disabled (ops endpoints on main port); 1-65535 = separate ops listener
     MetricsPort       int           `yaml:"metrics_port"       validate:"omitempty,min=0,max=65535"`   // DEPRECATED alias for ops_port (backward compatibility)
     PrivateHealth     bool          `yaml:"private_health"     validate:"omitempty"`                   // serve health/readiness only on the ops port
+    MetricsPublic     bool          `yaml:"metrics_public"     validate:"omitempty"`                   // serve /metrics on the public port (default false; use ops_port instead)
     ReadTimeout       time.Duration `yaml:"read_timeout"       validate:"required,min=1s,max=60s"`
     WriteTimeout      time.Duration `yaml:"write_timeout"      validate:"required,min=1s,max=300s"`
     IdleTimeout       time.Duration `yaml:"idle_timeout"       validate:"required,min=1s,max=600s"`
@@ -503,6 +504,7 @@ Environment variables use a `BLOGFLOW_` prefix with underscore-separated paths f
 | `server.tls_terminated` | `BLOGFLOW_SERVER_TLS_TERMINATED` | `BLOGFLOW_SERVER_TLS_TERMINATED=true` |
 | `server.hsts_max_age` | `BLOGFLOW_SERVER_HSTS_MAX_AGE` | `BLOGFLOW_SERVER_HSTS_MAX_AGE=31536000` |
 | `server.ops_port` | `BLOGFLOW_SERVER_OPS_PORT` | `BLOGFLOW_SERVER_OPS_PORT=9091` |
+| `server.metrics_public` | `BLOGFLOW_SERVER_METRICS_PUBLIC` | `BLOGFLOW_SERVER_METRICS_PUBLIC=true` |
 | `server.metrics_port` (deprecated alias) | `BLOGFLOW_SERVER_METRICS_PORT` | `BLOGFLOW_SERVER_METRICS_PORT=9091` |
 | `cache.enabled` | `BLOGFLOW_CACHE_ENABLED` | `BLOGFLOW_CACHE_ENABLED=false` |
 | `sync.strategy` | `BLOGFLOW_SYNC_STRATEGY` | `BLOGFLOW_SYNC_STRATEGY=webhook` |

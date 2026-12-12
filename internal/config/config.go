@@ -81,7 +81,16 @@ type ServerConfig struct {
 	// deprecated MetricsPort alias) to be set. Use this so orchestrator probes
 	// (which reach the container port directly) keep working while the public
 	// internet cannot reach or flood these endpoints.
-	PrivateHealth     bool          `yaml:"private_health"`
+	PrivateHealth bool `yaml:"private_health"`
+	// MetricsPublic, when true, exposes /metrics on the public content port.
+	// It defaults to false so metrics are never scrapable from the internet
+	// unless an operator opts in. With OpsPort set, /metrics is also served on
+	// the internal ops listener; MetricsPublic adds the public listener on top
+	// of that. With OpsPort unset and MetricsPublic false, /metrics is not
+	// served at all — configure OpsPort (recommended) or opt in here.
+	// Env: BLOGFLOW_SERVER_METRICS_PUBLIC.
+	MetricsPublic bool `yaml:"metrics_public"`
+
 	ReadTimeout       time.Duration `yaml:"read_timeout"`
 	WriteTimeout      time.Duration `yaml:"write_timeout"`
 	IdleTimeout       time.Duration `yaml:"idle_timeout"`

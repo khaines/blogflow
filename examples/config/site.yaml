@@ -63,6 +63,11 @@ server:
   # metrics_port: 9090        # DEPRECATED alias for ops_port (backward compatibility only).
                               # Prefer ops_port; setting this logs a deprecation warning.
                               # Override: BLOGFLOW_SERVER_METRICS_PORT
+  # metrics_public: false     # When true, /metrics is served on the public port.
+                              # Off by default: metrics must not be scrapable from the
+                              # internet. Prefer ops_port above. With ops_port set,
+                              # metrics_public additionally publishes /metrics here.
+                              # Override: BLOGFLOW_SERVER_METRICS_PUBLIC
   # private_health: false     # When true, /healthz, /readyz and /readyz/content are
                               # removed from the public port and served ONLY on the
                               # ops_port (which must be set). Orchestrator probes
