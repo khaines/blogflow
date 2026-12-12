@@ -1,6 +1,7 @@
 // Package theme loads Go html/templates from the overlay FS and renders
-// blog pages. Base template and partials are shared; page templates are
-// cloned per request so their {{define}} blocks don't collide.
+// blog pages. Base template and partials are shared; each page template is
+// cloned onto the base set once at load time so its {{define}} blocks don't
+// collide, and the parsed result is executed directly per request.
 package theme
 
 import (
@@ -23,9 +24,14 @@ import (
 
 // Engine loads and caches templates from the overlay FS.
 type Engine struct {
-	fs    fs.FS
-	base  atomic.Pointer[template.Template] // base.html + partials
-	pages atomic.Pointer[map[string]string] // page template sources keyed by path
+	fs   fs.FS
+	base atomic.Pointer[template.Template] // base.html + partials
+	// pages holds one fully parsed template set per page template path: the
+	// shared base set cloned, with that page template's sources parsed on top.
+	// Parsed once at load time and only ever executed afterwards, so renders
+	// do not clone or re-parse (html/template execution is safe for concurrent
+	// use as long as the set is not modified).
+	pages atomic.Pointer[map[string]*template.Template]
 	funcs template.FuncMap
 }
 
@@ -43,7 +49,7 @@ func NewEngine(fsys fs.FS) (*Engine, error) {
 
 // Render renders a page using base.html with the named page template's
 // block overrides ({{define "content"}}, {{define "title"}}, etc.).
-// Each page template is cloned+parsed per request so defines don't collide.
+// The page template set is parsed once at load time; renders only execute it.
 // The context allows callers to cancel long-running renders.
 func (e *Engine) Render(ctx context.Context, w io.Writer, name string, data any) error {
 	tracer := otel.Tracer("github.com/khaines/blogflow/theme")
@@ -52,23 +58,9 @@ func (e *Engine) Render(ctx context.Context, w io.Writer, name string, data any)
 	span.SetAttributes(attribute.String("theme.template_name", name))
 
 	pages := *e.pages.Load()
-	src, ok := pages[name]
+	page, ok := pages[name]
 	if !ok {
 		err := fmt.Errorf("theme: template %q not found", name)
-		span.SetStatus(codes.Error, err.Error())
-		span.RecordError(err)
-		return err
-	}
-
-	clone, err := e.base.Load().Clone()
-	if err != nil {
-		err = fmt.Errorf("theme: clone: %w", err)
-		span.SetStatus(codes.Error, err.Error())
-		span.RecordError(err)
-		return err
-	}
-	if _, err := clone.Parse(src); err != nil {
-		err = fmt.Errorf("theme: parse page %s: %w", name, err)
 		span.SetStatus(codes.Error, err.Error())
 		span.RecordError(err)
 		return err
@@ -85,7 +77,7 @@ func (e *Engine) Render(ctx context.Context, w io.Writer, name string, data any)
 	}
 
 	var buf bytes.Buffer
-	if err := clone.ExecuteTemplate(&buf, "templates/base.html", data); err != nil {
+	if err := page.ExecuteTemplate(&buf, "templates/base.html", data); err != nil {
 		span.SetStatus(codes.Error, err.Error())
 		span.RecordError(err)
 		return err
@@ -114,7 +106,7 @@ func (e *Engine) Reload() error {
 
 func (e *Engine) loadTemplates() error {
 	base := template.New("").Funcs(e.funcs)
-	pages := make(map[string]string)
+	pageSources := make(map[string]string)
 
 	err := fs.WalkDir(e.fs, "templates", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -135,8 +127,9 @@ func (e *Engine) loadTemplates() error {
 		src := string(data)
 
 		// Base template and partials go into the shared base set.
-		// Page templates (list, post, page, 404) are stored separately
-		// and cloned+parsed per request so their defines don't collide.
+		// Page templates (list, post, page, 404) are collected and parsed
+		// once below, each onto its own clone of the completed base set, so
+		// their defines don't collide.
 		//
 		// Convention: partials may use {{define "name"}} blocks to export
 		// a short alias (e.g., {{define "post-meta"}}). Without a define
@@ -147,7 +140,7 @@ func (e *Engine) loadTemplates() error {
 				return fmt.Errorf("parsing template %s: %w", path, parseErr)
 			}
 		} else {
-			pages[path] = src
+			pageSources[path] = src
 		}
 
 		return nil
@@ -159,6 +152,21 @@ func (e *Engine) loadTemplates() error {
 	// Validate base.html exists — all page renders depend on it.
 	if base.Lookup("templates/base.html") == nil {
 		return fmt.Errorf("loading templates: templates/base.html not found (required)")
+	}
+
+	// Parse each page template once, onto its own clone of the completed base
+	// set. Built fully before publishing so a reload either swaps in a
+	// complete, valid template set or leaves the previous one untouched.
+	pages := make(map[string]*template.Template, len(pageSources))
+	for path, src := range pageSources {
+		page, cloneErr := base.Clone()
+		if cloneErr != nil {
+			return fmt.Errorf("cloning base for template %s: %w", path, cloneErr)
+		}
+		if _, parseErr := page.Parse(src); parseErr != nil {
+			return fmt.Errorf("parsing template %s: %w", path, parseErr)
+		}
+		pages[path] = page
 	}
 
 	e.base.Store(base)
