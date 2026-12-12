@@ -258,6 +258,10 @@ func main() {
 		routeOpts.SearchHandler = handlers.SearchHandler(deps)
 	}
 	if ws, ok := syncStrategy.(*gitops.WebhookStrategy); ok {
+		ws.SetTrustedProxyCIDRs(cfg.Server.TrustedProxyCIDRs)
+		ws.SetConfigSource(newWebhookConfigSource(cfgLoader))
+		ws.SetSecretSource(newWebhookSecretSource(logger))
+		logWebhookSecretSource(logger)
 		routeOpts.WebhookHandler = ws.Handler()
 	}
 	srv.RegisterRoutes(routeOpts)
@@ -358,4 +362,48 @@ func main() {
 		}
 	}
 	logger.Info("server stopped")
+}
+
+// newWebhookConfigSource returns the function the webhook strategy calls on
+// every delivery to resolve its non-secret settings (allowed_ips,
+// allowed_events, branch_filter, max_body_size). They come from the config
+// loader, so a config reload takes effect without a restart.
+//
+// rate_limit and the route path stay startup-scoped: the per-IP buckets and the
+// registered route cannot change under a running handler.
+func newWebhookConfigSource(loader *config.Loader) func() config.WebhookConfig {
+	return func() config.WebhookConfig {
+		return loader.Get().Sync.Webhook
+	}
+}
+
+// newWebhookSecretSource returns the function the webhook strategy calls on
+// every delivery that presents a signature, so the HMAC secret is re-read from
+// BLOGFLOW_WEBHOOK_SECRET or the file named by BLOGFLOW_WEBHOOK_SECRET_FILE.
+// That is what lets a mounted secret file be rotated without a restart or a
+// reload trigger — with a frozen secret, the retired secret would have to sign
+// the delivery that switches to the new one.
+//
+// A read error is surfaced to the handler, which fails closed (503, logged) so a
+// secret that was rotated away is never still trusted; GitHub retries the
+// delivery, so recovery is automatic once the file is readable again.
+func newWebhookSecretSource(logger *slog.Logger) gitops.SecretSource {
+	return func() (string, bool, error) {
+		return config.ReadWebhookSecret(logger)
+	}
+}
+
+// logWebhookSecretSource records where the webhook secret comes from at startup
+// and nudges operators towards the file-based form when it is supplied as a
+// plain environment variable (readable via /proc/<pid>/environ by anything
+// sharing the PID namespace).
+func logWebhookSecretSource(logger *slog.Logger) {
+	if path, ok := os.LookupEnv(config.WebhookSecretFileEnvVar); ok && path != "" {
+		logger.Info("webhook secret read from file", "path", path)
+		return
+	}
+	if _, ok := os.LookupEnv(config.WebhookSecretEnvVar); ok {
+		logger.Warn("webhook secret comes from an environment variable, which is readable via /proc/<pid>/environ; " +
+			"mount it as a 0400 file and set " + config.WebhookSecretFileEnvVar + " instead")
+	}
 }

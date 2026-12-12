@@ -146,3 +146,58 @@ func TestSnapshot_ConcurrentReloadAndQuery(t *testing.T) {
 	close(stop)     // then stop the reloaders
 	reloaders.Wait()
 }
+
+// A publish whose generation is older than the live one must be dropped:
+// overlapping reloads (a slow reload that started first and finished last) must
+// never make the site serve stale content.
+func TestSetSnapshot_IgnoresStaleGeneration(t *testing.T) {
+	t.Parallel()
+
+	deps := handlers.NewDeps(config.Default(), searchIndex(), nil)
+
+	newIdx := searchIndex(&content.Post{Slug: "new"})
+	oldIdx := searchIndex(&content.Post{Slug: "old"})
+
+	deps.SetSnapshot(5, newIdx, nil)
+	deps.SetSnapshot(3, oldIdx, nil) // stale: must be ignored
+
+	snap := deps.LoadSnapshot()
+	if snap.Generation != 5 {
+		t.Fatalf("generation = %d, want 5 (stale publish must be ignored)", snap.Generation)
+	}
+	if snap.Content != newIdx {
+		t.Fatal("content was replaced by a stale generation")
+	}
+
+	// An equal or newer generation still publishes.
+	deps.SetSnapshot(6, oldIdx, nil)
+	if got := deps.LoadSnapshot().Generation; got != 6 {
+		t.Fatalf("generation = %d, want 6", got)
+	}
+	deps.SetSnapshot(6, newIdx, nil)
+	if got := deps.LoadSnapshot().Content; got != newIdx {
+		t.Fatal("an equal generation must still publish")
+	}
+}
+
+// Concurrent publishes of out-of-order generations must converge on the highest.
+func TestSetSnapshot_ConcurrentPublishesKeepNewest(t *testing.T) {
+	t.Parallel()
+
+	deps := handlers.NewDeps(config.Default(), searchIndex(), nil)
+
+	const n = 32
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			deps.SetSnapshot(uint64(i+1), searchIndex(), nil) //nolint:gosec // G115: i is bounded by n
+		}()
+	}
+	wg.Wait()
+
+	if got := deps.LoadSnapshot().Generation; got != n {
+		t.Fatalf("generation = %d, want %d", got, n)
+	}
+}

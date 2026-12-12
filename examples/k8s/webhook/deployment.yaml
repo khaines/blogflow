@@ -49,18 +49,14 @@ spec:
               drop:
                 - ALL
 
-          # NOTE: BlogFlow currently reads the webhook secret from the
-          # BLOGFLOW_WEBHOOK_SECRET env var only (config field has yaml:"-").
-          # Until the app supports file-based secrets, operators must set the
-          # env var separately or patch the app. The file mount below is the
-          # recommended target state because env vars are visible in
-          # /proc/<pid>/environ to any process sharing the pid namespace.
+          # NOTE: the webhook secret is projected as a 0400 file below and read
+          # through BLOGFLOW_WEBHOOK_SECRET_FILE. This is preferred over the
+          # BLOGFLOW_WEBHOOK_SECRET env var because env vars are visible in
+          # /proc/<pid>/environ to any process sharing the pid namespace. A
+          # rotated file is picked up on the next delivery, without a restart.
           env:
-            - name: BLOGFLOW_WEBHOOK_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: blogflow-webhook-secret
-                  key: webhook-secret
+            - name: BLOGFLOW_WEBHOOK_SECRET_FILE
+              value: /etc/blogflow/secrets/webhook-secret
 
           resources:
             requests:

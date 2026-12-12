@@ -21,7 +21,22 @@ import (
 	"github.com/khaines/blogflow/internal/config"
 )
 
-const defaultMaxPayloadSize int64 = 1 << 20 // 1 MB
+const (
+	defaultMaxPayloadSize int64 = 1 << 20 // 1 MB
+
+	// minSecretLen mirrors the config/strategy validation floor (256 bits).
+	minSecretLen = 32
+
+	// Replay protection defaults. GitHub retries a failed delivery for hours
+	// with the same X-GitHub-Delivery value, so a ten-minute window covers the
+	// realistic replay window while keeping the entry set bounded.
+	defaultDeliveryTTL      = 10 * time.Minute
+	defaultDeliveryCacheCap = 2048
+
+	// maxDeliveryIDLen bounds the memory a single (authenticated) caller can
+	// pin in the replay cache. GitHub sends UUIDs (36 bytes).
+	maxDeliveryIDLen = 128
+)
 
 // IPResolver extracts the client IP from an HTTP request.
 // The server.ClientIPResolver type satisfies this interface.
@@ -29,19 +44,115 @@ type IPResolver interface {
 	ClientIP(r *http.Request) string
 }
 
+// SecretSource resolves the webhook HMAC secret for a single delivery. It
+// returns ok=false when no secret is configured and an error when a configured
+// secret cannot be read.
+type SecretSource func() (string, bool, error)
+
 // WebhookStrategy listens for HTTP webhook callbacks to trigger content reload.
 // Validates HMAC-SHA256 signatures, filters by branch, and rate-limits.
+//
+// Settings are read through an optional live config source on every request
+// and the secret through an optional SecretSource (see SetConfigSource /
+// SetSecretSource), so a config reload that rotates the secret or tightens
+// allowed_ips/allowed_events/branch_filter takes effect without a restart. The
+// construction-time copy is used when neither is registered (tests, and callers
+// that never reload).
 type WebhookStrategy struct {
 	config     config.WebhookConfig
+	cfgMu      sync.RWMutex
+	cfgSource  func() config.WebhookConfig
+	secretMu   sync.RWMutex
+	secretSrc  SecretSource
+	reloadMu   sync.Mutex
+	deliveries *deliveryCache
 	reloader   ContentReloader
 	logger     *slog.Logger
 	handler    http.HandlerFunc
 	ipResolver IPResolver
+	proxyMu    sync.RWMutex
+	proxies    []string
 }
 
 // SetIPResolver updates the IP resolver after construction. Since NewWebhookStrategy
 // now requires a non-nil resolver, this method is provided for testing overrides only.
 func (w *WebhookStrategy) SetIPResolver(r IPResolver) { w.ipResolver = r }
+
+// SetConfigSource makes the strategy read its webhook settings through fn on
+// every request instead of using the construction-time copy. That way a config
+// reload which tightens allowed_ips, allowed_events or branch_filter takes
+// effect without a restart, and nothing about the runtime behaviour silently
+// differs from the loaded configuration.
+//
+// fn must be safe for concurrent use and should return a validated config
+// (config.Validate enforces the >= 32 byte secret floor). Two settings stay
+// startup-scoped because they are baked into the handler's state: the route path
+// (registered by the server) and rate_limit (the per-IP buckets). Call this
+// before serving traffic.
+func (w *WebhookStrategy) SetConfigSource(fn func() config.WebhookConfig) {
+	w.cfgMu.Lock()
+	defer w.cfgMu.Unlock()
+	w.cfgSource = fn
+}
+
+// SetSecretSource makes the strategy resolve the HMAC secret through fn on each
+// delivery that presents a well-formed signature header, instead of using the
+// secret carried by the configuration. Re-reading the secret is what makes
+// rotation possible without a restart: with a frozen secret, the retired secret
+// would have to sign the delivery that introduces the new one.
+//
+// fn is called after the IP allowlist and the signature-header shape checks, so
+// unauthenticated junk does not turn the webhook path into a file-read
+// amplifier. A returned error fails closed (503) rather than falling back to a
+// possibly rotated-away secret, and GitHub retries the delivery.
+//
+// Call this before serving traffic.
+func (w *WebhookStrategy) SetSecretSource(fn SecretSource) {
+	w.secretMu.Lock()
+	defer w.secretMu.Unlock()
+	w.secretSrc = fn
+}
+
+// secretSource returns the registered secret source, if any.
+func (w *WebhookStrategy) secretSource() SecretSource {
+	w.secretMu.RLock()
+	defer w.secretMu.RUnlock()
+	return w.secretSrc
+}
+
+// SetTrustedProxyCIDRs records the server.trusted_proxy_cidrs value so Start can
+// warn when an IP allowlist is configured without a trusted-proxy boundary.
+// Call before Start.
+func (w *WebhookStrategy) SetTrustedProxyCIDRs(cidrs []string) {
+	w.proxyMu.Lock()
+	defer w.proxyMu.Unlock()
+	w.proxies = slices.Clone(cidrs)
+}
+
+// currentConfig returns the webhook settings for this request.
+func (w *WebhookStrategy) currentConfig() config.WebhookConfig {
+	w.cfgMu.RLock()
+	src := w.cfgSource
+	w.cfgMu.RUnlock()
+	if src == nil {
+		return w.config
+	}
+	return src()
+}
+
+// trustedProxyCount reports how many trusted proxy ranges are configured.
+func (w *WebhookStrategy) trustedProxyCount() int {
+	w.proxyMu.RLock()
+	defer w.proxyMu.RUnlock()
+	return len(w.proxies)
+}
+
+// liveConfig reports whether settings are read through a config source.
+func (w *WebhookStrategy) liveConfig() bool {
+	w.cfgMu.RLock()
+	defer w.cfgMu.RUnlock()
+	return w.cfgSource != nil
+}
 
 // NewWebhookStrategy creates a new webhook-based sync strategy.
 // Path must be non-empty and start with "/". Secret must be at least 32 bytes.
@@ -56,14 +167,15 @@ func NewWebhookStrategy(cfg config.WebhookConfig, reloader ContentReloader, logg
 		return nil, fmt.Errorf("gitops: webhook secret must not be empty")
 	}
 	// F2: Enforce minimum secret length to prevent brute-forcing HMAC-SHA256.
-	if len(cfg.Secret) < 32 {
-		return nil, fmt.Errorf("gitops: webhook.secret must be at least 32 bytes (got %d bytes)", len(cfg.Secret))
+	if len(cfg.Secret) < minSecretLen {
+		return nil, fmt.Errorf("gitops: webhook.secret must be at least %d bytes (got %d bytes)", minSecretLen, len(cfg.Secret))
 	}
 
 	w := &WebhookStrategy{
-		config:   cfg,
-		reloader: reloader,
-		logger:   logger,
+		config:     cfg,
+		reloader:   reloader,
+		logger:     logger,
+		deliveries: newDeliveryCache(defaultDeliveryTTL, defaultDeliveryCacheCap),
 	}
 
 	// F3: IP resolver is mandatory — no fallback to blind X-Forwarded-For trust.
@@ -83,7 +195,27 @@ func (w *WebhookStrategy) Handler() http.HandlerFunc { return w.handler }
 // Start activates the webhook strategy. The HTTP handler is registered
 // externally with the server, so no background goroutine is needed.
 func (w *WebhookStrategy) Start(ctx context.Context) error {
-	w.logger.Info("webhook strategy active", "path", w.config.Path)
+	cfg := w.currentConfig()
+	w.logger.Info("webhook strategy active",
+		"path", w.config.Path,
+		"live_config", w.liveConfig(),
+		"allowed_ips", cfg.AllowedIPs,
+		"allowed_events", cfg.AllowedEvents,
+		"branch_filter", cfg.BranchFilter,
+		"replay_protection", w.deliveries != nil,
+	)
+
+	// Behind an ingress, load balancer or CDN every caller appears to come from
+	// the proxy address unless server.trusted_proxy_cidrs names the proxy
+	// ranges. allowed_ips then either blocks GitHub or admits everyone, and the
+	// per-IP rate-limit budgets are shared by all callers.
+	if len(cfg.AllowedIPs) > 0 && w.trustedProxyCount() == 0 {
+		w.logger.Warn("webhook allowed_ips is set but server.trusted_proxy_cidrs is empty: "+
+			"all callers appear to come from the proxy address, so the allowlist either blocks real "+
+			"deliveries or admits everyone, and per-IP rate limits are shared. "+
+			"Set server.trusted_proxy_cidrs (env BLOGFLOW_SERVER_TRUSTED_PROXY_CIDRS) to the proxy ranges.",
+			"allowed_ips", cfg.AllowedIPs)
+	}
 	return nil
 }
 
@@ -114,9 +246,6 @@ func newWebhookLimits(limit int) webhookLimits {
 	return webhookLimits{failures: newRateLimiter(limit), verified: newRateLimiter(limit)}
 }
 
-// maxEchoedRefLen bounds the payload ref echoed back for a skipped branch.
-const maxEchoedRefLen = 256
-
 func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
 	return func(rw http.ResponseWriter, r *http.Request) {
 		// The server registers this handler for POST only, so the router
@@ -126,6 +255,10 @@ func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
 			http.Error(rw, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+
+		// Settings are re-read per request so a reloaded secret or allowlist
+		// applies without a restart (see SetConfigSource).
+		cfg := w.currentConfig()
 
 		// Resolve client IP for allowlist and rate-limit lookups.
 		ip := w.resolveIP(r)
@@ -156,7 +289,7 @@ func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
 		// Validate IP against allowlist before reading anything else. The
 		// rejection goes through reject so a disallowed source cannot flood
 		// the logs.
-		if len(w.config.AllowedIPs) > 0 && !ipInCIDRs(ip, w.config.AllowedIPs) {
+		if len(cfg.AllowedIPs) > 0 && !ipInCIDRs(ip, cfg.AllowedIPs) {
 			reject(outcomeForbiddenIP, http.StatusForbidden, "source IP not in allowed_ips")
 			return
 		}
@@ -174,7 +307,7 @@ func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
 		}
 
 		// Limit request body size.
-		limit := w.config.MaxBodySize
+		limit := cfg.MaxBodySize
 		if limit <= 0 {
 			limit = defaultMaxPayloadSize
 		}
@@ -191,34 +324,73 @@ func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
 			return
 		}
 
+		// Resolve the secret late: only requests that present a well-formed
+		// signature header cause the (possibly file-backed) secret to be read, so
+		// junk traffic cannot turn this path into a file-read amplifier.
+		secret := cfg.Secret
+		if src := w.secretSource(); src != nil {
+			liveSecret, ok, srcErr := src()
+			if srcErr != nil {
+				reject(outcomeSecretUnavailable, http.StatusServiceUnavailable, "webhook secret unavailable", "error", srcErr)
+				return
+			}
+			if ok {
+				secret = liveSecret
+			}
+		}
+
+		// Defensive guard: config.Validate rejects a short secret when the
+		// strategy is webhook, but a rotating source may hand one over after
+		// validation (e.g. a truncated secret file). Fail closed rather than
+		// accept a secret that is trivially brute-forceable.
+		if len(secret) < minSecretLen {
+			reject(outcomeInvalidSignature, http.StatusUnauthorized, "webhook secret shorter than minimum length", "secret_bytes", len(secret))
+			return
+		}
+
 		// Validate HMAC-SHA256 signature BEFORE any event/branch filtering
 		// to prevent unauthenticated callers from probing allowed event types.
-		if !verifySignature([]byte(w.config.Secret), body, sigHeader) {
+		if !verifySignature([]byte(secret), body, sigHeader) {
 			reject(outcomeInvalidSignature, http.StatusUnauthorized, "invalid signature")
 			return
 		}
 
+		// Replay protection: X-GitHub-Delivery is unique per event and GitHub
+		// reuses it when retrying the same delivery. Recording it only after the
+		// signature check means unauthenticated callers cannot poison the cache
+		// and suppress a genuine delivery. A duplicate is answered 200 so GitHub
+		// does not retry it; no reload runs.
+		deliveryID := r.Header.Get("X-GitHub-Delivery")
+		if deliveryID != "" && len(deliveryID) <= maxDeliveryIDLen && w.deliveries.observe(deliveryID) {
+			webhookRequestsTotal.WithLabelValues(outcomeReplayedDelivery).Inc()
+			w.logger.Warn("replayed webhook delivery ignored",
+				"delivery", deliveryID, "ip", ip)
+			rw.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(rw, "duplicate delivery (no action)")
+			return
+		}
+
 		// AllowedEvents filtering (after signature verification).
-		if len(w.config.AllowedEvents) > 0 {
+		if len(cfg.AllowedEvents) > 0 {
 			event := r.Header.Get("X-GitHub-Event")
 			if event == "" {
 				webhookRequestsTotal.WithLabelValues(outcomeEventRejected).Inc()
 				w.logger.Warn("missing event header with active event filter",
-					"allowed", w.config.AllowedEvents)
+					"allowed", cfg.AllowedEvents)
 				http.Error(rw, "missing event header", http.StatusForbidden)
 				return
 			}
-			if !slices.Contains(w.config.AllowedEvents, event) {
+			if !slices.Contains(cfg.AllowedEvents, event) {
 				webhookRequestsTotal.WithLabelValues(outcomeEventRejected).Inc()
 				w.logger.Warn("event type not allowed",
-					"event", event, "allowed", w.config.AllowedEvents)
+					"event", event, "allowed", cfg.AllowedEvents)
 				http.Error(rw, "event type not allowed", http.StatusForbidden)
 				return
 			}
 		}
 
 		// Filter by branch (after signature verification).
-		if w.config.BranchFilter != "" {
+		if cfg.BranchFilter != "" {
 			var payload struct {
 				Ref string `json:"ref"`
 			}
@@ -230,18 +402,14 @@ func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
 				return
 			}
 
-			expectedRef := "refs/heads/" + w.config.BranchFilter
+			expectedRef := "refs/heads/" + cfg.BranchFilter
 			if payload.Ref != expectedRef {
 				webhookRequestsTotal.WithLabelValues(outcomeBranchSkipped).Inc()
+				// The payload ref is not echoed back in the response.
 				w.logger.Debug("ignoring push to non-matching branch",
-					"ref", payload.Ref, "filter", w.config.BranchFilter)
-				ref := payload.Ref
-				if len(ref) > maxEchoedRefLen {
-					ref = ref[:maxEchoedRefLen]
-				}
-				rw.Header().Set("X-Blogflow-Branch-Skipped", ref)
+					"ref", payload.Ref, "filter", cfg.BranchFilter)
 				rw.WriteHeader(http.StatusAccepted)
-				_, _ = fmt.Fprintf(rw, "%s (no action)", ref)
+				_, _ = fmt.Fprint(rw, "branch skipped (no action)")
 				return
 			}
 		}
@@ -256,8 +424,15 @@ func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
 			return
 		}
 
-		// Trigger content reload.
-		if err := w.reloader(); err != nil {
+		// Serialise reloads. The reloader rebuilds the config, re-parses the
+		// theme, rescans content and publishes a new snapshot generation, so two
+		// overlapping runs could finish out of order and publish the older
+		// generation last. Concurrent deliveries queue here instead of racing;
+		// the second reload is harmless (a rescan of unchanged content).
+		w.reloadMu.Lock()
+		err = w.reloader()
+		w.reloadMu.Unlock()
+		if err != nil {
 			webhookRequestsTotal.WithLabelValues(outcomeReloadFailed).Inc()
 			w.logger.Error("content reload failed", "error", err)
 			http.Error(rw, "reload failed", http.StatusInternalServerError)
@@ -465,4 +640,101 @@ func (rl *rateLimiter) evictOldest() {
 		rl.lru.Remove(back)
 		delete(rl.entries, entry.ip)
 	}
+}
+
+// deliveryCache remembers recently seen X-GitHub-Delivery values so a captured
+// signed request cannot be replayed. Entries expire after a TTL and the set is
+// bounded by an LRU capacity, so memory stays predictable no matter how many
+// deliveries arrive.
+//
+// A delivery ID is only recorded after the HMAC signature verifies (see
+// buildHandler), so an unauthenticated caller cannot pre-register an ID and
+// suppress the genuine delivery that carries it.
+type deliveryCache struct {
+	mu      sync.Mutex
+	ttl     time.Duration
+	maxSize int
+	now     func() time.Time
+	entries map[string]*list.Element
+	lru     *list.List // front = most-recently-seen
+}
+
+type deliveryEntry struct {
+	id     string
+	seenAt time.Time
+}
+
+// newDeliveryCache returns a cache with the given TTL and capacity, or nil when
+// either is non-positive (replay protection disabled).
+func newDeliveryCache(ttl time.Duration, maxSize int) *deliveryCache {
+	if ttl <= 0 || maxSize <= 0 {
+		return nil
+	}
+	return &deliveryCache{
+		ttl:     ttl,
+		maxSize: maxSize,
+		now:     time.Now,
+		entries: make(map[string]*list.Element, maxSize),
+		lru:     list.New(),
+	}
+}
+
+// observe records id and reports whether it was already seen within the TTL.
+// Expired entries are re-armed rather than treated as duplicates; at capacity
+// the least-recently-seen entry is evicted.
+func (c *deliveryCache) observe(id string) bool {
+	if c == nil || id == "" {
+		return false
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := c.now()
+	cutoff := now.Add(-c.ttl)
+	c.evictExpired(cutoff)
+
+	if elem, ok := c.entries[id]; ok {
+		c.lru.MoveToFront(elem)
+		return true
+	}
+
+	for len(c.entries) >= c.maxSize {
+		if !c.evictOldest() {
+			break
+		}
+	}
+
+	c.entries[id] = c.lru.PushFront(&deliveryEntry{id: id, seenAt: now})
+	return false
+}
+
+// evictExpired drops entries at the back of the LRU whose age exceeds the TTL.
+// The list is ordered oldest-last, so the walk can stop at the first live entry.
+func (c *deliveryCache) evictExpired(cutoff time.Time) {
+	for {
+		back := c.lru.Back()
+		if back == nil {
+			return
+		}
+		entry := back.Value.(*deliveryEntry)
+		if entry.seenAt.After(cutoff) {
+			return
+		}
+		c.lru.Remove(back)
+		delete(c.entries, entry.id)
+	}
+}
+
+// evictOldest removes the least-recently-seen entry, reporting whether one was
+// removed.
+func (c *deliveryCache) evictOldest() bool {
+	back := c.lru.Back()
+	if back == nil {
+		return false
+	}
+	entry := back.Value.(*deliveryEntry)
+	c.lru.Remove(back)
+	delete(c.entries, entry.id)
+	return true
 }

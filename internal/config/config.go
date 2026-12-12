@@ -126,7 +126,7 @@ type SyncConfig struct {
 // still being recommended for defense-in-depth (reverse proxy, K8s NetworkPolicy).
 type WebhookConfig struct {
 	Path          string   `yaml:"path"`
-	Secret        string   `yaml:"-"` // never from YAML — env var only
+	Secret        string   `yaml:"-"` // never from YAML — BLOGFLOW_WEBHOOK_SECRET or BLOGFLOW_WEBHOOK_SECRET_FILE only
 	AllowedEvents []string `yaml:"allowed_events"`
 	AllowedIPs    []string `yaml:"allowed_ips"`
 	BranchFilter  string   `yaml:"branch_filter"`

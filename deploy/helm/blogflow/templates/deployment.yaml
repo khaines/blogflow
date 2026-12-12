@@ -46,20 +46,17 @@ spec:
             {{- end }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
-          {{- /* NOTE: BlogFlow currently reads the webhook secret from the
-               BLOGFLOW_WEBHOOK_SECRET env var only (config field has yaml:"-").
-               Until the app supports file-based secrets, operators must set the
-               env var separately or patch the app. The file mount is the
-               recommended target state because env vars are visible in
-               /proc/<pid>/environ to any process sharing the pid namespace. */}}
+          {{- /* NOTE: the webhook secret is mounted as a 0400 file below and
+               read through BLOGFLOW_WEBHOOK_SECRET_FILE. Prefer this over the
+               BLOGFLOW_WEBHOOK_SECRET env var: env vars are visible in
+               /proc/<pid>/environ to any process sharing the pid namespace. A
+               rotated file (kubectl create secret / external-secrets) is picked
+               up on the next delivery without a restart. */}}
           {{- if or (eq .Values.sync.strategy "webhook") .Values.env }}
           env:
             {{- if eq .Values.sync.strategy "webhook" }}
-            - name: BLOGFLOW_WEBHOOK_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "blogflow.webhookSecretName" . }}
-                  key: webhook-secret
+            - name: BLOGFLOW_WEBHOOK_SECRET_FILE
+              value: /etc/blogflow/secrets/webhook-secret
             {{- end }}
             {{- with .Values.env }}
             {{- toYaml . | nindent 12 }}

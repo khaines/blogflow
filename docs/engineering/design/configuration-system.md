@@ -517,6 +517,17 @@ Environment variables use a `BLOGFLOW_` prefix with underscore-separated paths f
 | `content.posts_dir` | `BLOGFLOW_CONTENT_POSTS_DIR` | `BLOGFLOW_CONTENT_POSTS_DIR=posts` |
 | `content.pages_dir` | `BLOGFLOW_CONTENT_PAGES_DIR` | `BLOGFLOW_CONTENT_PAGES_DIR=pages` |
 | N/A (`yaml:"-"`) | `BLOGFLOW_WEBHOOK_SECRET` | `BLOGFLOW_WEBHOOK_SECRET=whsec_abc123` |
+| N/A (`yaml:"-"`) | `BLOGFLOW_WEBHOOK_SECRET_FILE` | `BLOGFLOW_WEBHOOK_SECRET_FILE=/etc/blogflow/secrets/webhook-secret` (wins over `BLOGFLOW_WEBHOOK_SECRET`) |
+
+> **Webhook reload semantics**: the webhook receiver does not keep a copy of its
+> settings from startup. `allowed_ips`, `allowed_events`, `branch_filter` and
+> `max_body_size` are read from the current configuration on every delivery, and
+> the secret is re-read from `BLOGFLOW_WEBHOOK_SECRET` / `_FILE` on every
+> delivery, so rotating the secret file or tightening the allowlist takes effect
+> without a restart. `rate_limit` and the route `path` stay startup-scoped.
+> Concurrent deliveries are serialised before the reloader runs, and
+> `handlers.Deps.SetSnapshot` drops a generation older than the live one, so
+> overlapping reloads cannot publish a stale snapshot.
 
 Git authentication environment variables used directly by `internal/gitops` are outside the configuration override `envMap` and are not listed here.
 

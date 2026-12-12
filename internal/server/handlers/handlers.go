@@ -111,9 +111,26 @@ func (d *Deps) LoadSearch() *search.SearchIndex {
 
 // SetSnapshot atomically publishes a new content+search generation and clears
 // the cached static homepage.
+//
+// Generations are monotonic: a publish whose generation is older than the one
+// already live is dropped, so two overlapping reloaders (or a slow reload that
+// started first and finishes last) cannot make the site serve stale content.
+// The check and the store run in one compare-and-swap loop, so a concurrent
+// publish landing between the read and the write cannot defeat the guard.
 func (d *Deps) SetSnapshot(gen uint64, idx *content.Index, si *search.SearchIndex) {
-	d.snap.Store(&SiteSnapshot{Generation: gen, Content: idx, Search: si})
-	d.staticHTML.Store(nil) // invalidate static homepage cache
+	next := &SiteSnapshot{Generation: gen, Content: idx, Search: si}
+	for {
+		cur := d.snap.Load()
+		if cur != nil && gen < cur.Generation {
+			slog.Warn("ignoring stale content snapshot",
+				"generation", gen, "current_generation", cur.Generation)
+			return
+		}
+		if d.snap.CompareAndSwap(cur, next) {
+			d.staticHTML.Store(nil) // invalidate static homepage cache
+			return
+		}
+	}
 }
 
 // SetIndex atomically replaces the content index with a new generation that has

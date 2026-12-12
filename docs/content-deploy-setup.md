@@ -12,7 +12,8 @@ How to configure automatic content deployment from a separate Git repository.
 ## Prerequisites
 - A running BlogFlow instance with `sync.strategy: webhook` configured
 - A separate Git repository for your blog content
-- The webhook secret set via `BLOGFLOW_WEBHOOK_SECRET` env var on the server
+- The webhook secret set on the server via `BLOGFLOW_WEBHOOK_SECRET_FILE`
+  (a mounted `0400` file, preferred) or the `BLOGFLOW_WEBHOOK_SECRET` env var
 
 ## Setup Steps
 
@@ -26,8 +27,13 @@ sync:
     branch_filter: main
 ```
 
-Set the webhook secret:
+Set the webhook secret (prefer a mounted file over an env var, which is
+readable via `/proc/<pid>/environ`):
 ```bash
+# Preferred: a 0400 file holding the secret
+export BLOGFLOW_WEBHOOK_SECRET_FILE=/etc/blogflow/secrets/webhook-secret
+
+# Or, as a plain environment variable
 export BLOGFLOW_WEBHOOK_SECRET="your-secret-here-min-32-chars!!!"
 ```
 
