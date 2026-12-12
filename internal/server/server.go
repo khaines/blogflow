@@ -320,15 +320,22 @@ func (s *Server) publicHealthGuard(next http.Handler) http.Handler {
 	})
 }
 
-// middleware chains standard middleware: request-ID, logging, security headers, recovery, metrics, otelhttp.
+// middleware chains standard middleware: request-ID, inbound trace trust, logging, security headers, recovery, metrics, otelhttp.
 func (s *Server) middleware(next http.Handler) http.Handler {
-	// Order: request-ID (outermost) → otelhttp → logging → recovery → security headers → metrics → handler
+	// Order: request-ID (outermost) → inbound trace trust → otelhttp → logging → recovery → security headers → metrics → handler
+	//
+	// The inbound trust middleware must sit between request-ID and otelhttp so
+	// caller-supplied traceparent/tracestate/baggage headers are already gone
+	// by the time otelhttp extracts them for requests from untrusted peers
+	// (see inboundtrust.go).
 	return s.requestIDMiddleware(
-		otelhttp.NewMiddleware("blogflow")(
-			s.loggingMiddleware(
-				s.recoveryMiddleware(
-					s.securityHeadersMiddleware(
-						MetricsMiddleware(next),
+		s.inboundTrustMiddleware(
+			otelhttp.NewMiddleware("blogflow", otelhttp.WithPublicEndpointFn(s.isPublicEndpoint))(
+				s.loggingMiddleware(
+					s.recoveryMiddleware(
+						s.securityHeadersMiddleware(
+							MetricsMiddleware(next),
+						),
 					),
 				),
 			),

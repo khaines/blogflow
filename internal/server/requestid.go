@@ -42,14 +42,23 @@ func isValidRequestID(id string) bool {
 }
 
 // requestIDMiddleware adds a unique request ID to every request.
-// If the incoming request carries a valid X-Request-Id header the value is
-// reused (for distributed tracing propagation); otherwise a new UUID v4 is
-// generated. The ID is stored in the request context and set as a response
-// header.
+//
+// The incoming X-Request-Id header is adopted only when the request arrived
+// from a trusted proxy (server.trusted_proxy_cidrs) and the value passes
+// isValidRequestID. Anyone connecting directly to the listener is untrusted,
+// so a client-supplied ID is ignored and never echoed — otherwise any
+// anonymous caller could spoof log correlation. In every other case a fresh
+// UUID v4 is generated. The ID is stored in the request context and set as a
+// response header.
 func (s *Server) requestIDMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		id := r.Header.Get(requestIDHeader)
-		if !isValidRequestID(id) {
+		var id string
+		if s.isTrustedPeer(r) {
+			if incoming := r.Header.Get(requestIDHeader); isValidRequestID(incoming) {
+				id = incoming
+			}
+		}
+		if id == "" {
 			var err error
 			id, err = generateUUID()
 			if err != nil {

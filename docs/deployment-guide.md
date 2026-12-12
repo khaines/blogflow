@@ -990,6 +990,17 @@ When the peer is trusted, the client IP is resolved like this:
 When the peer is not trusted, the connection's remote address is always
 used and forwarded headers are ignored.
 
+`trusted_proxy_cidrs` is also the trust boundary for correlation state
+supplied by the caller. An inbound `X-Request-Id` header and inbound W3C
+trace context (`traceparent` / `tracestate`) plus OTel `baggage` are adopted
+only when the direct peer is a trusted proxy. From any other peer they are
+discarded: BlogFlow generates a fresh request ID and starts a new root span
+(the rejected trace context is not linked), so an anonymous client cannot
+pick the `request_id` or `trace_id` that shows up in your logs. With no
+trusted proxies configured nothing inbound is adopted, which is the intended
+default for a directly reachable blog; local tracing still works because the
+server starts its own root span per request.
+
 Every proxy you list in `trusted_proxy_cidrs` must append the address it
 received the connection from to `X-Forwarded-For` (or overwrite the header).
 Setting only `X-Real-IP` is not enough: BlogFlow prefers `X-Forwarded-For`,
