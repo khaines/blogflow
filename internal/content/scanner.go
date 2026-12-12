@@ -11,6 +11,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -26,6 +27,14 @@ type Post struct {
 	Summary     string        // truncated plain text
 	ReadingTime int           // minutes
 	Path        string        // original .md file path relative to content root
+
+	// plainText caches the stripped-HTML body computed on first use. Stripping
+	// tags and unescaping entities over a whole post body is the expensive part
+	// of excerpt generation, and full-text search would otherwise repeat it for
+	// every query that returns the post as a result. Guarded by an atomic
+	// pointer so concurrent first users are safe and later readers never lock;
+	// set once and effectively immutable after.
+	plainText atomic.Pointer[string]
 }
 
 // PlainText returns the canonical plain-text representation of the post's
@@ -33,8 +42,16 @@ type Post struct {
 // same state-machine extractor that produces post summaries. This is the
 // single source of truth for body text consumed by full-text search
 // tokenization and excerpt generation.
+//
+// The result is computed once and then cached on the post, so repeated calls
+// (one per search query that surfaces the post) do not re-strip the body.
 func (p *Post) PlainText() string {
-	return stripHTML(string(p.Content))
+	if cached := p.plainText.Load(); cached != nil {
+		return *cached
+	}
+	text := stripHTML(string(p.Content))
+	p.plainText.Store(&text)
+	return text
 }
 
 // Index is the in-memory content index, built by scanning the content directory.
