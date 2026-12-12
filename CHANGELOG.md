@@ -2,6 +2,10 @@
 
 ## main / unreleased
 
+### Changes
+
+* [BUGFIX] overlayfs/git-sync: the `sidecar` strategy now re-resolves the content path on every detected symlink swap and re-points the content layer at the new worktree (`OverlayFS.RelinkLayer`), instead of serving the worktree resolved at startup that git-sync eventually deletes. The strategy also watches the directory that holds the symlink, so a swap of a symlinked content path is actually observed. #319
+
 ### Security
 
 * [BUGFIX] Go: require Go 1.27.5 (`go 1.27.5` in go.mod) and `golang.org/x/net` v0.64.0. Clears the reachable standard-library and x/net vulnerabilities flagged by `govulncheck` (GO-2026-7037, GO-2026-7038 and friends, GO-2026-7051, GO-2026-7052). The builder image is re-pinned to `golang:1.27.5-bookworm` by digest. #358

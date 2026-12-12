@@ -50,9 +50,17 @@ var (
 
 // layerMeta stores resolved root paths for disk-backed layers.
 // Used for symlink escape detection on non-Linux platforms.
+//
+// layerMeta values are immutable once published: RelinkLayer replaces the
+// whole slice (copy-on-write) instead of mutating an element, so a resolver
+// that snapshots the slice under o.mu can keep reading its backing array
+// without holding the lock.
 type layerMeta struct {
 	rootPath string // empty for non-disk layers (embed.FS, MapFS)
 	isDisk   bool
+	// sourcePath is the path the layer was created from, before symlink
+	// resolution. RelinkLayer re-resolves it after a git-sync symlink swap.
+	sourcePath string
 }
 
 // OverlayFS is a layered filesystem where higher-priority layers
@@ -173,6 +181,7 @@ func NewFromPaths(themePath, contentPath, configPath string, defaults fs.FS) (*O
 	var layers []fs.FS
 	var names []string
 	var resolvedPaths []string
+	var sourcePaths []string
 
 	paths := []struct {
 		path string
@@ -187,20 +196,14 @@ func NewFromPaths(themePath, contentPath, configPath string, defaults fs.FS) (*O
 		if p.path == "" {
 			continue
 		}
-		resolved, err := filepath.EvalSymlinks(p.path)
+		resolved, err := resolveDiskLayer(p.path)
 		if err != nil {
-			return nil, fmt.Errorf("overlayfs: resolve %s path %q: %w", p.name, p.path, err)
-		}
-		info, err := os.Stat(resolved)
-		if err != nil {
-			return nil, fmt.Errorf("overlayfs: stat %s path %q: %w", p.name, resolved, err)
-		}
-		if !info.IsDir() {
-			return nil, fmt.Errorf("overlayfs: %s path %q is not a directory", p.name, resolved)
+			return nil, fmt.Errorf("overlayfs: %s path %q: %w", p.name, p.path, err)
 		}
 		layers = append(layers, os.DirFS(resolved))
 		names = append(names, p.name)
 		resolvedPaths = append(resolvedPaths, resolved)
+		sourcePaths = append(sourcePaths, p.path)
 	}
 
 	if defaults != nil {
@@ -211,10 +214,28 @@ func NewFromPaths(themePath, contentPath, configPath string, defaults fs.FS) (*O
 	ofs := NewOverlayFS(layers...).WithLayerNames(names)
 	for i, rp := range resolvedPaths {
 		if i < len(ofs.layerMeta) {
-			ofs.layerMeta[i] = layerMeta{rootPath: rp, isDisk: true}
+			ofs.layerMeta[i] = layerMeta{rootPath: rp, isDisk: true, sourcePath: sourcePaths[i]}
 		}
 	}
 	return ofs, nil
+}
+
+// resolveDiskLayer resolves path (following symlinks) and verifies it is a
+// directory. Layers are backed by the resolved target rather than the symlink
+// itself so that every read is bounded by a stable, known root.
+func resolveDiskLayer(path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve symlinks: %w", err)
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", fmt.Errorf("stat %q: %w", resolved, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("%q is not a directory", resolved)
+	}
+	return resolved, nil
 }
 
 // NewFromEmbed is a convenience constructor for embedding defaults from an embed.FS.
@@ -252,6 +273,7 @@ func (o *OverlayFS) Open(name string) (fs.File, error) {
 	o.mu.RLock()
 	layers := make([]fs.FS, len(o.layers))
 	copy(layers, o.layers)
+	metas := o.layerMeta // immutable snapshot; see layerMeta doc
 	negCacheGen := o.negCacheGen.Load()
 	o.mu.RUnlock()
 	runNegCacheAfterLayerSnapshotHook()
@@ -274,8 +296,8 @@ func (o *OverlayFS) Open(name string) (fs.File, error) {
 		f, err := layers[i].Open(name)
 		if err == nil {
 			// S1: Check symlink escape for disk layers
-			if i < len(o.layerMeta) && o.layerMeta[i].isDisk {
-				if symlinkErr := checkSymlinkSafe(o.layerMeta[i].rootPath, name); symlinkErr != nil {
+			if i < len(metas) && metas[i].isDisk {
+				if symlinkErr := checkSymlinkSafe(metas[i].rootPath, name); symlinkErr != nil {
 					_ = f.Close()
 					return nil, symlinkErr
 				}
@@ -288,7 +310,7 @@ func (o *OverlayFS) Open(name string) (fs.File, error) {
 				o.metrics.resolveDuration.WithLabelValues("open").Observe(time.Since(start).Seconds())
 				o.metrics.layerHitTotal.WithLabelValues(o.layerName(i)).Inc()
 			}
-			if i < len(o.layerMeta) && o.layerMeta[i].isDisk {
+			if i < len(metas) && metas[i].isDisk {
 				return hideGitInDir(f), nil
 			}
 			return f, nil
@@ -328,6 +350,7 @@ func (o *OverlayFS) ReadFile(name string) ([]byte, error) {
 	o.mu.RLock()
 	layers := make([]fs.FS, len(o.layers))
 	copy(layers, o.layers)
+	metas := o.layerMeta // immutable snapshot; see layerMeta doc
 	negCacheGen := o.negCacheGen.Load()
 	o.mu.RUnlock()
 	runNegCacheAfterLayerSnapshotHook()
@@ -350,8 +373,8 @@ func (o *OverlayFS) ReadFile(name string) ([]byte, error) {
 		f, err := layers[i].Open(name)
 		if err == nil {
 			// S1: Check symlink escape for disk layers.
-			if i < len(o.layerMeta) && o.layerMeta[i].isDisk {
-				if symlinkErr := checkSymlinkSafe(o.layerMeta[i].rootPath, name); symlinkErr != nil {
+			if i < len(metas) && metas[i].isDisk {
+				if symlinkErr := checkSymlinkSafe(metas[i].rootPath, name); symlinkErr != nil {
 					_ = f.Close()
 					return nil, symlinkErr
 				}
@@ -412,6 +435,7 @@ func (o *OverlayFS) ReadDir(name string) ([]fs.DirEntry, error) {
 	o.mu.RLock()
 	layers := make([]fs.FS, len(o.layers))
 	copy(layers, o.layers)
+	metas := o.layerMeta // immutable snapshot; see layerMeta doc
 	o.mu.RUnlock()
 
 	merged := make(map[string]fs.DirEntry)
@@ -420,8 +444,8 @@ func (o *OverlayFS) ReadDir(name string) ([]fs.DirEntry, error) {
 	for i := len(layers) - 1; i >= 0; i-- {
 		// Same policy as Open: disk layers must not list a directory that
 		// escapes the layer root or lies inside .git.
-		if i < len(o.layerMeta) && o.layerMeta[i].isDisk {
-			if err := checkSymlinkSafe(o.layerMeta[i].rootPath, name); err != nil {
+		if i < len(metas) && metas[i].isDisk {
+			if err := checkSymlinkSafe(metas[i].rootPath, name); err != nil {
 				return nil, err
 			}
 		}
@@ -486,6 +510,7 @@ func (o *OverlayFS) Stat(name string) (fs.FileInfo, error) {
 	o.mu.RLock()
 	layers := make([]fs.FS, len(o.layers))
 	copy(layers, o.layers)
+	metas := o.layerMeta // immutable snapshot; see layerMeta doc
 	negCacheGen := o.negCacheGen.Load()
 	o.mu.RUnlock()
 	runNegCacheAfterLayerSnapshotHook()
@@ -507,8 +532,8 @@ func (o *OverlayFS) Stat(name string) (fs.FileInfo, error) {
 	for i := startLayer; i < len(layers); i++ {
 		if sfs, ok := layers[i].(fs.StatFS); ok {
 			// S1: Check symlink escape for disk layers before stat
-			if i < len(o.layerMeta) && o.layerMeta[i].isDisk {
-				if symlinkErr := checkSymlinkSafe(o.layerMeta[i].rootPath, name); symlinkErr != nil {
+			if i < len(metas) && metas[i].isDisk {
+				if symlinkErr := checkSymlinkSafe(metas[i].rootPath, name); symlinkErr != nil {
 					return nil, symlinkErr
 				}
 			}
@@ -531,8 +556,8 @@ func (o *OverlayFS) Stat(name string) (fs.FileInfo, error) {
 			f, err := layers[i].Open(name)
 			if err == nil {
 				// S1: Check symlink escape for disk layers
-				if i < len(o.layerMeta) && o.layerMeta[i].isDisk {
-					if symlinkErr := checkSymlinkSafe(o.layerMeta[i].rootPath, name); symlinkErr != nil {
+				if i < len(metas) && metas[i].isDisk {
+					if symlinkErr := checkSymlinkSafe(metas[i].rootPath, name); symlinkErr != nil {
 						_ = f.Close()
 						return nil, symlinkErr
 					}
@@ -725,6 +750,15 @@ func runNegCacheInvalidationLockedHook() {
 // InvalidateLayer clears negative cache entries for a specific layer.
 // Called when files within a layer change (e.g., file edit, new file).
 func (o *OverlayFS) InvalidateLayer(layerIndex int) {
+	o.clearNegCacheFromLayer(layerIndex)
+}
+
+// clearNegCacheFromLayer drops every negative-cache entry that could have been
+// produced by layers [layerIndex, ...) and bumps the cache generation so stores
+// captured before the change are discarded. It takes the shard locks itself.
+// Callers that also change o.layers hold the write lock across this call so the
+// swap and the generation bump are atomic with respect to resolver snapshots.
+func (o *OverlayFS) clearNegCacheFromLayer(layerIndex int) {
 	o.lockAllNegCacheShards()
 	defer o.unlockAllNegCacheShards()
 	runNegCacheInvalidationLockedHook()
@@ -762,6 +796,10 @@ func (o *OverlayFS) InvalidateAll() {
 	o.negCacheGen.Add(1)
 }
 
+// ErrLayerNotFound is returned by RelinkLayer when the named layer is not a
+// disk-backed layer of the overlay.
+var ErrLayerNotFound = errors.New("overlayfs: layer not found")
+
 // ReplaceLayer atomically replaces a layer's backing fs.FS and clears
 // its negative cache entries. Used after git-sync symlink swaps where
 // the base directory path has changed.
@@ -774,23 +812,62 @@ func (o *OverlayFS) ReplaceLayer(layerIndex int, newFS fs.FS) error {
 	}
 	o.layers[layerIndex] = newFS
 
-	o.lockAllNegCacheShards()
-	defer o.unlockAllNegCacheShards()
-	runNegCacheInvalidationLockedHook()
+	// Clear neg-cache entries that reference this or higher layers.
+	o.clearNegCacheFromLayer(layerIndex)
+	return nil
+}
 
-	// Clear neg-cache entries that reference this or higher layers
-	for i := range o.negCacheShards {
-		shard := &o.negCacheShards[i]
-		if shard.m != nil {
-			for key, elem := range shard.m {
-				entry := elem.Value.(negCacheListEntry)
-				if entry.value.firstCandidateLayer >= layerIndex {
-					o.removeNegCacheElementLocked(shard, key, elem)
-				}
-			}
+// RelinkLayer re-resolves the directory path the named layer was created from
+// and atomically re-points the layer at whatever that path now resolves to.
+//
+// NewFromPaths resolves symlinks once, so an overlay built from a git-sync
+// content path stays pinned to the worktree that existed at startup — the one
+// git-sync eventually deletes. Callers that detect a symlink swap (the git-sync
+// sidecar strategy does this through fsnotify) call RelinkLayer so the overlay
+// follows the swap instead.
+//
+// Re-resolution happens before the layer is swapped, so a caller racing a
+// half-finished swap gets an error and keeps serving the previous worktree
+// rather than an empty or partially written one. Negative-cache entries for the
+// layer are dropped so files that were absent in the old worktree resolve
+// against the new one.
+func (o *OverlayFS) RelinkLayer(name string) error {
+	o.mu.RLock()
+	index, source := -1, ""
+	for i, layerName := range o.layerNames {
+		if layerName != name {
+			continue
 		}
+		if i >= len(o.layerMeta) || !o.layerMeta[i].isDisk {
+			o.mu.RUnlock()
+			return fmt.Errorf("overlayfs: layer %q is not disk-backed", name)
+		}
+		index, source = i, o.layerMeta[i].sourcePath
+		break
 	}
-	o.negCacheGen.Add(1)
+	o.mu.RUnlock()
+
+	if index < 0 {
+		return fmt.Errorf("%w: %q", ErrLayerNotFound, name)
+	}
+
+	resolved, err := resolveDiskLayer(source)
+	if err != nil {
+		return fmt.Errorf("overlayfs: relink %s layer: %w", name, err)
+	}
+
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	o.layers[index] = os.DirFS(resolved)
+	// Copy-on-write: resolvers read their snapshot without o.mu, so the slice
+	// backing array published here must never be mutated afterwards.
+	metas := make([]layerMeta, len(o.layerMeta))
+	copy(metas, o.layerMeta)
+	metas[index] = layerMeta{rootPath: resolved, isDisk: true, sourcePath: source}
+	o.layerMeta = metas
+
+	o.clearNegCacheFromLayer(index)
 	return nil
 }
 
@@ -826,6 +903,7 @@ func (o *OverlayFS) resolveInfo(name string) (*Resolution, error) {
 	o.mu.RLock()
 	layers := make([]fs.FS, len(o.layers))
 	copy(layers, o.layers)
+	metas := o.layerMeta // immutable snapshot; see layerMeta doc
 	names := make([]string, len(o.layerNames))
 	copy(names, o.layerNames)
 	o.mu.RUnlock()
@@ -834,8 +912,8 @@ func (o *OverlayFS) resolveInfo(name string) (*Resolution, error) {
 		f, err := layers[i].Open(name)
 		if err == nil {
 			// S1: Check symlink escape for disk layers
-			if i < len(o.layerMeta) && o.layerMeta[i].isDisk {
-				if symlinkErr := checkSymlinkSafe(o.layerMeta[i].rootPath, name); symlinkErr != nil {
+			if i < len(metas) && metas[i].isDisk {
+				if symlinkErr := checkSymlinkSafe(metas[i].rootPath, name); symlinkErr != nil {
 					_ = f.Close()
 					return nil, symlinkErr
 				}
