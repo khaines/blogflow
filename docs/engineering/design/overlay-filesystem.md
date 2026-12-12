@@ -224,9 +224,9 @@ type negCacheEntry struct {
 
 | Layer | Priority | Backing `fs.FS` | Mutability |
 |-------|:--------:|-----------------|------------|
-| Theme | 1 (highest) | `os.DirFS("/data/theme")` | Mutable (git-sync or go-git) |
-| Content | 2 | `os.DirFS("/data/content")` | Mutable (git-sync or go-git) |
-| Config | 3 | `os.DirFS("/data/config")` | Mutable (manual or git-sync) |
+| Theme | 1 (highest) | `(*os.Root).FS()` from `os.OpenRoot("/data/theme")` | Mutable (git-sync or go-git) |
+| Content | 2 | `(*os.Root).FS()` from `os.OpenRoot("/data/content")` | Mutable (git-sync or go-git) |
+| Config | 3 | `(*os.Root).FS()` from `os.OpenRoot("/data/config")` | Mutable (manual or git-sync) |
 | Defaults | 4 (lowest) | `embed.FS` | Immutable (compiled into binary) |
 
 ### 2.5 API Surface
@@ -284,10 +284,13 @@ func (o *OverlayFS) InvalidateAll()
 // its negative cache entries. Used after git-sync symlink swaps where
 // the base directory path has changed (e.g., /data/content-rev1 →
 // /data/content-rev2). The caller must provide the new fs.FS.
-// This is the correct method for handling symlink swaps — InvalidateLayer
-// alone is insufficient because the old os.DirFS still points to the
-// previous directory.
+// ReplaceDiskLayer(layerIndex, dir) is the race-safe variant: it opens the
+// directory with os.OpenRoot, so the replacement keeps kernel-enforced
+// confinement and the .git policy check.
 func (o *OverlayFS) ReplaceLayer(layerIndex int, newFS fs.FS) error
+
+// Close releases the directory handles held by disk-backed layers.
+func (o *OverlayFS) Close() error
 
 // LayerCount returns the number of active layers.
 func (o *OverlayFS) LayerCount() int
@@ -410,12 +413,12 @@ Error classification:
 
 ### 2.7 Content Integrity & Isolation
 
-**Go version requirement:** BlogFlow requires Go 1.22+ where `os.DirFS` is hardened against symlink escape via `openat2(2)` with `RESOLVE_BENEATH` on Linux. The `NewFromPaths` constructor asserts `runtime.Version() >= 1.22` at startup and panics if the requirement is not met. Note: `openat2`/`RESOLVE_BENEATH` is Linux-specific. On macOS and other platforms, symlink containment relies solely on the `os.Lstat`-based defense-in-depth check. This is an additional reason production deployments must target Linux. Defense-in-depth: before returning an `fs.File` from user-controlled layers (1–3), the implementation performs an `os.Lstat` on the resolved path; if the file is a symlink whose target is outside the layer root, `fs.ErrInvalid` is returned and a WARN is logged.
+**Go version requirement:** BlogFlow requires Go 1.27+ for `os.OpenRoot` / `(*os.Root).FS()`. The `NewFromPaths` constructor asserts `runtime.Version() >= 1.27` at startup and panics if the requirement is not met. Each disk layer is opened as an `*os.Root`, so every path is resolved beneath the layer root at open time — `RESOLVE_BENEATH` via `openat2(2)` on Linux, and fd-anchored `openat`/`O_NOFOLLOW` component walks on other Unix platforms and Windows. On any supported platform a symlink in a layer can therefore never reach outside the layer root, on `Open`, `ReadFile`, `Stat` **and** `ReadDir`, and there is no check-after-open window to race.
 
 **Overlay boundary confinement:**
-- Each disk-backed layer is constructed with `os.DirFS(basePath)`, which confines reads to the specified directory subtree. `os.DirFS` rejects absolute paths and `..` traversal at the OS level.
-- On top of `os.DirFS`, the overlay itself calls `fs.ValidPath()` before any layer access, providing defense in depth.
-- Symlinks within a layer directory that escape the base path are resolved by `os.DirFS` semantics — Go's `os.DirFS` follows symlinks but will not open paths outside the root. For additional hardening, the `NewFromPaths` constructor calls `filepath.EvalSymlinks` on each base path at startup to ensure the canonical path is used.
+- Each disk-backed layer is constructed with `os.OpenRoot(basePath)` and served through `(*os.Root).FS()`, which confines every operation to that directory subtree. Root refuses absolute symlink targets, `..` escapes above the root, and symlink loops.
+- On top of that, the overlay itself calls `fs.ValidPath()` before any layer access, providing defense in depth.
+- Layers that are not real directories (`embed.FS`, `fstest.MapFS`, or a bare `os.DirFS` handed to `NewOverlayFS`) are used as given; the overlay cannot confine them further, so they get no root and no symlink checks. `NewFromPaths` calls `filepath.EvalSymlinks` on each base path at startup so a git-sync swap of the *base path* is resolved to its canonical directory before the root is opened.
 
 **Untrusted content handling:**
 - Layers 1–3 contain user-provided files from git repositories. The overlay FS itself does not interpret file contents — it only resolves and returns `fs.File` handles.
@@ -474,10 +477,10 @@ Error classification:
 | 12 | Concurrent reads | Multiple goroutines call `Open` simultaneously | Thread-safe, no data races |
 | 13 | Concurrent read + invalidation | `Open` during `InvalidateLayer` | No panic, consistent result (before or after invalidation) |
 | 14 | Layer with permission error | OS returns `EACCES` on a disk layer | Return wrapped OS error immediately. Do NOT fall through — only `fs.ErrNotExist` triggers fallthrough. Log WARN with layer name and error details. |
-| 15 | Symlink escape attempt | Symlink in `/data/content/` points to `/etc/` | `os.DirFS` prevents escape; return `ErrNotExist` or `ErrInvalid` |
+| 15 | Symlink escape attempt | Symlink in `/data/content/` points to `/etc/` | `os.Root` refuses the resolution at open time; the error is not `fs.ErrNotExist`, so no lower layer is consulted |
 | 16 | Very deep nested path | `Open("a/b/c/d/e/f/g/h/file.txt")` | Normal resolution if path is valid; no artificial depth limit |
 | 17 | File replaced during read | File is overwritten between `Open` and `Read` | OS-level behavior — file handle sees content at open time (POSIX semantics) |
-| 18 | Symlink in user layer pointing outside root | Content layer has symlink → /etc/passwd | Return fs.ErrInvalid, log WARN with path and target |
+| 18 | Symlink in user layer pointing outside root | Content layer has symlink → /etc/passwd | Refused by `os.Root` at open time; no bytes served. A `.git`-directed symlink is refused earlier with `fs.ErrPermission` |
 | 19 | Stat then Open during concurrent layer swap | Stat resolves layer 2, swap occurs, Open resolves layer 4 | OpenFile() returns consistent handle+info from same layer |
 | 20 | Direct request for VCS metadata | `Open(".git/config")` | Refused by name before any layer lookup: `fs.ErrPermission` (403 via `http.FileServerFS`), whether or not the path exists |
 | 21 | Symlink into VCS metadata | Content repo commits `static/x -> ../.git/config` | Resolved path contains `.git`: return `fs.ErrPermission` from `Open`/`ReadFile`/`Stat` |
@@ -490,7 +493,7 @@ Error classification:
 | Integration Point | Real in Tests | Mocked in Unit Tests | Notes |
 |-------------------|:------------:|:-------------------:|-------|
 | `embed.FS` (defaults layer) | ✅ | — | Use `testing/fstest.MapFS` as a stand-in |
-| Disk filesystem (`os.DirFS`) | ✅ in integration | ✅ via `fstest.MapFS` in unit | Integration tests use `t.TempDir()` |
+| Disk filesystem (`os.OpenRoot` → `(*os.Root).FS()`) | ✅ in integration | ✅ via `fstest.MapFS` in unit | Integration tests use `t.TempDir()` |
 | `internal/gitops` invalidation | ❌ | ✅ | Test the `InvalidateLayer` API directly |
 | `internal/theme` template loading | ❌ | ✅ | Theme engine tested separately with mock `fs.FS` |
 | `internal/content` content scanning | ❌ | ✅ | Content pipeline tested separately with mock `fs.FS` |
@@ -584,7 +587,7 @@ Benchmarks run on every PR via `go test -bench=. -benchmem -count=5 ./internal/o
 The overlay FS does not handle authentication or authorization directly. It is an internal component invoked by other BlogFlow subsystems. Access control is enforced at two levels:
 
 - **HTTP layer**: The HTTP server controls which URLs are routable. Static assets are served from an explicit `/static/` prefix; templates are never directly accessible via HTTP.
-- **Filesystem layer**: Each disk-backed layer is confined to its base directory by `os.DirFS`. The overlay FS validates all paths with `fs.ValidPath()` before delegation.
+- **Filesystem layer**: Each disk-backed layer is confined to its base directory by `os.Root`. The overlay FS validates all paths with `fs.ValidPath()` before delegation.
 
 There is no per-file ACL. All files visible through the overlay are considered readable by the BlogFlow process. This is appropriate because the process runs as UID 65532 (nonroot) with read-only access to content volumes.
 
@@ -607,30 +610,30 @@ No data handled by the overlay FS is classified as confidential or restricted. C
 | Check | Implementation | Threat Mitigated |
 |-------|---------------|-----------------|
 | `fs.ValidPath(name)` | Go stdlib — rejects empty, absolute, `..`, backslash, null bytes, trailing slash | Path traversal, null byte injection |
-| `os.DirFS` confinement | Each layer rooted at its base directory | Directory escape |
+| `os.Root` confinement | Each disk layer opened with `os.OpenRoot`; every path resolved beneath the root by the OS | Directory escape |
 | `filepath.EvalSymlinks` on base paths | Constructor resolves symlinks at startup | Symlink-based root escape |
 | Non-interpretation of file content | Overlay returns raw bytes; parsing is the caller's responsibility | Injection via file content |
 | VCS metadata exclusion | Any requested path with a `.git` element (case-insensitive) is refused by name before layer lookup; on disk layers, any symlink-resolved path with a `.git` element is also refused. Both return `fs.ErrPermission` from `Open`/`ReadFile`/`Stat`/`ReadDir`; `.git` is omitted from merged listings and from directory handles returned by `Open` on disk layers | Publishing `.git/config` (which can hold the remote URL and credentials) through a committed symlink |
 
 **Size limits**: The overlay FS does not enforce file size limits. Downstream consumers (template parser, markdown parser, config loader) enforce their own limits. The content pipeline rejects markdown files > 10 MB; the config loader rejects YAML files > 1 MB.
 
-**Unicode normalization**: Path inputs are not Unicode-normalized. The overlay assumes paths are presented in NFC form by callers. A startup warning is logged on macOS (`runtime.GOOS == "darwin"`) in non-test builds advising against production use on macOS due to HFS+/APFS NFD normalization differences. The startup warning also notes that macOS lacks `openat2`/`RESOLVE_BENEATH` symlink hardening available on Linux — the `lstat` defense-in-depth check is the sole symlink containment mechanism on macOS.
+**Unicode normalization**: Path inputs are not Unicode-normalized. The overlay assumes paths are presented in NFC form by callers. A startup warning is logged on macOS (`runtime.GOOS == "darwin"`) in non-test builds advising against production use on macOS due to HFS+/APFS NFD normalization differences. Symlink containment itself does not depend on the platform: `os.Root` enforces it with fd-anchored lookups everywhere except `GOOS=js`, where Go documents a TOCTOU caveat.
 
 ### 5.4 Content Integrity
 
 **Path traversal prevention:**
 - `fs.ValidPath()` is the first check in every public method. It rejects any path containing `..`, any absolute path, any path with backslash or null bytes. This is a Go stdlib function with well-tested behavior.
-- `os.DirFS()` provides a second layer of defense. Even if a path somehow bypassed `fs.ValidPath()`, `os.DirFS` will not open files outside its root directory.
+- `os.Root` provides the second layer of defense, and it is the one that matters: a disk layer is served through `(*os.Root).FS()`, so even if a path somehow bypassed `fs.ValidPath()`, the OS will not open or list anything outside the layer's root directory.
 
 **Symlink handling:**
-- At construction time, `NewFromPaths` calls `filepath.EvalSymlinks` on each base path. If `/data/content` is a symlink to `/data/content-abc123` (common with git-sync), the resolved path is used.
-- Symlinks *within* a layer directory are followed by the OS, but `os.DirFS` confines them to the subtree. A symlink from `/data/content/evil` → `/etc/passwd` would be rejected.
+- At construction time, `NewFromPaths` calls `filepath.EvalSymlinks` on each base path. If `/data/content` is a symlink to `/data/content-abc123` (common with git-sync), the resolved path is used for `os.OpenRoot`.
+- Symlinks *within* a layer directory are followed by the OS, but only within the layer root. A symlink from `/data/content/evil` → `/etc/passwd` is refused by `os.Root` on `Open`, `ReadFile`, `Stat` and `ReadDir` alike (the `ReadDir` case previously had no check at all and could leak the list of names).
 - Content and theme layers are git clones, so the layer root contains `.git/`. Staying inside the root is not enough: a committed symlink such as `static/x -> ../.git/config` stays inside the root yet would publish the repository config. Every disk layer therefore refuses any path that is, or resolves to, something under `.git` (`fs.ErrPermission`, not `fs.ErrInvalid`, so callers can tell a policy refusal from an invalid path). This is git-specific policy in a generic abstraction; it is placed here because the overlay is the one choke point every consumer (`http.FileServerFS`, template loader, content scanner) goes through.
 
 **TOCTOU mitigation**: Callers should prefer `Open()`-then-`Stat()` on the returned file handle (atomic, single layer resolution) over `Stat()`-then-`Open()` (two-phase, may resolve from different layers during concurrent invalidation). The API provides `OpenFile(name string) (fs.File, fs.FileInfo, error)` as a convenience that returns both atomically.
 
 **Git-sync symlink swap:**
-- git-sync updates content by atomically swapping a symlink (e.g., `/data/content` → `/data/content-rev1` becomes `/data/content` → `/data/content-rev2`). The overlay FS handles this by re-evaluating `os.DirFS` after an invalidation signal. The watcher detects the symlink change, re-evaluates the symlink via `filepath.EvalSymlinks`, and calls `ReplaceLayer(layerIndex, os.DirFS(resolvedPath))` to atomically swap the underlying `fs.FS`. `InvalidateLayer` alone is insufficient for symlink swaps because the old `os.DirFS` would still point to the previous directory.
+- git-sync updates content by atomically swapping a symlink (e.g., `/data/content` → `/data/content-rev1` becomes `/data/content` → `/data/content-rev2`). The watcher detects the symlink change and swaps the layer: `ReplaceDiskLayer(layerIndex, resolvedPath)` opens the new directory with `os.OpenRoot` and atomically replaces the layer, so the replacement keeps kernel-enforced confinement and the `.git` check. `InvalidateLayer` alone is insufficient for symlink swaps because the old root still references the previous directory. `ReplaceLayer` remains available for non-directory backings; it drops the layer's root, so that layer is served as the caller supplied it, without `os.Root` confinement.
 
 ---
 
@@ -687,7 +690,7 @@ graph LR
 | **S**poofing | ❌ | Overlay FS has no identity/auth — not applicable | N/A |
 | **T**ampering | ✅ | Attacker modifies files in a disk layer to alter rendered output (e.g., inject `<script>` in a template) | Templates from user-controlled layers (theme, content) are treated as semi-trusted input. `html/template` auto-escaping protects data values injected INTO templates but does NOT protect against a malicious template itself. Actual mitigations: (a) operator controls which theme repo is mounted, (b) git commit signing recommended for theme repos (REQ-OFS-009), (c) template function allowlist — only safe functions registered (no functions returning `template.HTML`, `template.JS`, or `template.URL` types), (d) monitoring for unexpected template changes. |
 | **R**epudiation | ✅ | Attacker modifies content and denies responsibility | Git history provides audit trail. Overlay FS logs layer resolution at DEBUG level. |
-| **I**nformation Disclosure | ✅ | Path traversal escapes overlay root to read sensitive files (`/etc/passwd`, secrets mount); in-root symlink to `.git/config` publishes the git remote URL | `fs.ValidPath()` + `os.DirFS` confinement + `filepath.EvalSymlinks` at construction. VCS metadata exclusion (§5.3) refuses any path resolving under `.git`. Templates never served raw — only rendered output. |
+| **I**nformation Disclosure | ✅ | Path traversal escapes overlay root to read sensitive files (`/etc/passwd`, secrets mount); in-root symlink to `.git/config` publishes the git remote URL | `fs.ValidPath()` + `os.Root` confinement (kernel-resolved beneath each layer root) + `filepath.EvalSymlinks` on base paths at construction. VCS metadata exclusion (§5.3) refuses any path resolving under `.git`. Templates never served raw — only rendered output. |
 | **D**enial of Service | ✅ | Flood of requests for nonexistent paths causes stat storm across all 4 layers | Negative cache prevents repeated misses. Rendered HTML cache absorbs repeated hits. Rate limiting at HTTP layer. |
 | **E**levation of Privilege | ✅ | Attacker places a file in a higher-priority layer to shadow a safe default (e.g., override `base.html` to remove CSP headers) | Layer priority is explicit and documented. **Namespace partitioning**: the config loader reads ONLY from the config and defaults layers (bypassing theme and content layers). This prevents content repo authors from shadowing operator config. Template and content resolution uses all layers. Operators control which directories are mounted. Monitoring alerts on unexpected theme/config changes. |
 
@@ -695,12 +698,12 @@ graph LR
 
 | Threat | Mitigation | Residual Risk |
 |--------|-----------|---------------|
-| Path traversal | `fs.ValidPath()` + `os.DirFS` + `filepath.EvalSymlinks` | **Low** — relies on Go stdlib correctness; well-tested |
+| Path traversal | `fs.ValidPath()` + `os.Root` + `filepath.EvalSymlinks` | **Low** — relies on Go stdlib correctness; well-tested |
 | Template injection | `html/template` auto-escaping; raw HTML disabled in goldmark | **Medium** — Attacker who controls theme templates can inject arbitrary HTML/JS. Mitigated by operator mount control and recommended commit signing, but no technical enforcement in the overlay FS itself. |
 | Layer shadowing (EoP) | Documented layer priority; operator controls mounts | **Medium** — if attacker gains write to theme volume, they can shadow defaults. Mitigated by read-only mounts where possible and monitoring. |
 | DoS via stat storm | Negative cache; rendered HTML cache; HTTP rate limiting | **Low** — negative cache bounds stat calls to one per unique path per cache lifetime |
-| Symlink escape | `os.DirFS` confinement + `filepath.EvalSymlinks` | **Medium** — Pre-1.22 builds lack protection; defense-in-depth `lstat` check added for all user-controlled layers. |
-| In-root symlink to `.git` | VCS metadata exclusion on every disk layer (§5.3) | **Low** — requested names are refused before any lookup. The symlink-resolution check runs separately from the OS open (after it for `Open`/`ReadFile`/`Stat`, before it for `ReadDir`), so a TOCTOU window remains until layers move to `os.OpenRoot` (tracked in #321). |
+| Symlink escape | `os.Root` confinement on every disk layer | **Low** — containment is decided by the OS at open time (RESOLVE_BENEATH where available, fd-anchored walks elsewhere), so there is no check-after-open window left to race; `GOOS=js` is the documented exception and is not a supported deployment target. |
+| In-root symlink to `.git` | VCS metadata exclusion on every disk layer (§5.3) | **Low** — requested names are refused before any lookup. The symlink-resolution check that follows a `.git` target runs via `*os.Root` primitives (`Lstat`/`Readlink`) and fails closed on any resolution error. Because `os.Root` already prevents the resolution from leaving the layer root, a race here can only misjudge a `.git` target inside the root, and only for a writer who already controls the content volume. |
 | git-sync compromise | Out of scope for overlay FS; mitigated by K8s RBAC and pod security | **Accepted** — if the sidecar is compromised, it can write arbitrary files to the volume. Overlay FS cannot prevent this; defense is at the cluster level. |
 
 ---
@@ -875,7 +878,8 @@ graph LR
 - **Go stdlib references**:
   - [`io/fs` package](https://pkg.go.dev/io/fs) — `FS`, `ReadFileFS`, `ReadDirFS`, `StatFS`, `ValidPath`
   - [`embed` package](https://pkg.go.dev/embed) — `embed.FS`
-  - [`os.DirFS`](https://pkg.go.dev/os#DirFS) — directory-confined filesystem
+  - [`os.OpenRoot`](https://pkg.go.dev/os#OpenRoot) / [`os.Root.FS`](https://pkg.go.dev/os#Root.FS) — directory-confined filesystem backed by the OS
+  - [`os.DirFS`](https://pkg.go.dev/os#DirFS) — directory-confined filesystem for non-root backings
   - [`fs.Sub`](https://pkg.go.dev/io/fs#Sub) — subtree of an `fs.FS`
   - [`testing/fstest`](https://pkg.go.dev/testing/fstest) — `MapFS` for testing
 - **Related design docs**: Config System (planned), Theme Engine (planned), Content Pipeline (planned)

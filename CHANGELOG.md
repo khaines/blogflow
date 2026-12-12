@@ -4,6 +4,7 @@
 
 ### Security
 
+* [BUGFIX] overlayfs: disk layers are opened with `os.OpenRoot` and served through `(*os.Root).FS()`, so every path is resolved beneath the layer root by the OS at open time. This closes the symlink TOCTOU window in `Open`/`ReadFile`/`Stat` (the symlink check used to run only *after* the file was already opened) and the `ReadDir` gap (listing a directory that resolves outside the layer root is now refused, not just reading a file through it). `/data/theme`, `/data/content` and `/data/config` are all real directories, so all three get the stronger confinement; layers that are not directories (`embed.FS`, `fstest.MapFS`, a bare `os.DirFS`) are used exactly as before. The `.git` rule from #309 is unchanged in effect but now resolves symlinks with `*os.Root` primitives and returns `fs.ErrPermission`, never falling through to a lower layer. Adds `OverlayFS.Close` (releases the per-layer directory handles) and `OverlayFS.ReplaceDiskLayer`, an `os.Root`-backed counterpart to `ReplaceLayer` for git-sync symlink swaps; `ReplaceLayer` now drops a replaced layer's root and closes it. #321
 * [BUGFIX] Go: require Go 1.27.5 (`go 1.27.5` in go.mod) and `golang.org/x/net` v0.64.0. Clears the reachable standard-library and x/net vulnerabilities flagged by `govulncheck` (GO-2026-7037, GO-2026-7038 and friends, GO-2026-7051, GO-2026-7052). The builder image is re-pinned to `golang:1.27.5-bookworm` by digest. #358
 
 ## 0.5.1 / 2026-10-31

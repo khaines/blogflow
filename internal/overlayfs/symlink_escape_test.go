@@ -1,196 +1,201 @@
 package overlayfs
 
 import (
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
 )
 
-func TestCheckSymlinkSafe_RejectsEscapeFromOverlay(t *testing.T) {
-	t.Parallel()
-
-	// Create a fake overlay root directory.
-	overlayRoot, err := os.MkdirTemp("", "overlay-root-*")
+// openRoot opens dir as an *os.Root, the confinement primitive every disk
+// layer is built on.
+func openRoot(t *testing.T, dir string) *os.Root {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
 	if err != nil {
-		t.Fatalf("create overlay root: %v", err)
+		t.Fatalf("os.OpenRoot(%q): %v", dir, err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(overlayRoot) })
+	t.Cleanup(func() { _ = root.Close() })
+	return root
+}
 
-	// Create a symlink inside the overlay that points outside it.
-	fakeThemeDir := filepath.Join(overlayRoot, "theme")
-	if err := os.Mkdir(fakeThemeDir, 0o750 /* test fixture */); err != nil {
-		t.Fatalf("create theme dir: %v", err)
+// writeLayerFile creates a file (and parents) under dir.
+func writeLayerFile(t *testing.T, dir, rel, content string) {
+	t.Helper()
+	full := filepath.Join(dir, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+		t.Fatalf("mkdir %q: %v", filepath.Dir(full), err)
 	}
-
-	// Resolve the absolute path of the OS temp dir (which is outside overlayRoot).
-	absTemp, err := filepath.EvalSymlinks(os.TempDir())
-	if err != nil {
-		t.Fatalf("eval os.TempDir(): %v", err)
-	}
-
-	// Create a symlink inside the overlay pointing to the OS temp directory.
-	symlinkPath := filepath.Join(fakeThemeDir, "etc-passwd")
-	if err := os.Symlink(absTemp, symlinkPath); err != nil {
-		t.Fatalf("create symlink: %v", err)
-	}
-
-	// The path as it would appear to the overlay layer.
-	overlayPath := "theme/etc-passwd"
-
-	err = checkSymlinkSafe(overlayRoot, overlayPath)
-	if err == nil {
-		t.Fatal("expected checkSymlinkSafe to reject a symlink escaping the overlay root")
-	}
-	if _, ok := err.(*fs.PathError); !ok {
-		t.Errorf("expected *fs.PathError, got %T: %v", err, err)
+	if err := os.WriteFile(full, []byte(content), 0o600 /* test fixture */); err != nil {
+		t.Fatalf("write %q: %v", full, err)
 	}
 }
 
-func TestCheckSymlinkSafe_AllowsEmptyRoot(t *testing.T) {
-	t.Parallel()
-
-	// Non-disk layers (root == "") should pass through without error.
-	err := checkSymlinkSafe("", "foo.txt")
-	if err != nil {
-		t.Fatalf("expected nil for non-disk layer (empty root), got: %v", err)
+// linkLayer creates a symlink at dir/rel pointing at target.
+func linkLayer(t *testing.T, dir, rel, target string) {
+	t.Helper()
+	full := filepath.Join(dir, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+		t.Fatalf("mkdir %q: %v", filepath.Dir(full), err)
+	}
+	if err := os.Symlink(target, full); err != nil {
+		t.Fatalf("symlink %q -> %q: %v", full, target, err)
 	}
 }
 
-func TestCheckSymlinkSafe_HandlesNonexistentPath(t *testing.T) {
+// escapeFixture builds a layer root with every shape of symlink the resolver
+// has to handle, plus a directory outside the root holding a secret.
+func escapeFixture(t *testing.T) (layerDir, outsideDir string) {
+	t.Helper()
+	layerDir = t.TempDir()
+	outsideDir = t.TempDir()
+
+	writeLayerFile(t, outsideDir, "secret.txt", "TOP-SECRET")
+	writeLayerFile(t, layerDir, "a.txt", "a")
+	writeLayerFile(t, layerDir, "sub/b.txt", "b")
+	writeLayerFile(t, layerDir, "sub/inner/c.txt", "c")
+
+	linkLayer(t, layerDir, "alias.txt", "a.txt")
+	linkLayer(t, layerDir, "sublink", "sub")
+	linkLayer(t, layerDir, "sub/rel.txt", "inner/c.txt")
+	linkLayer(t, layerDir, "out", outsideDir)
+	linkLayer(t, layerDir, "abs", filepath.Join(outsideDir, "secret.txt"))
+	linkLayer(t, layerDir, "upup", "../..")
+	linkLayer(t, layerDir, "dangling", "missing")
+	linkLayer(t, layerDir, "loop1", "loop2")
+	linkLayer(t, layerDir, "loop2", "loop1")
+
+	return layerDir, outsideDir
+}
+
+func TestResolveWithinRoot(t *testing.T) {
 	t.Parallel()
 
-	overlayRoot, err := os.MkdirTemp("", "overlay-root-*")
-	if err != nil {
-		t.Fatalf("create overlay root: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(overlayRoot) })
+	layerDir, _ := escapeFixture(t)
+	root := openRoot(t, layerDir)
 
-	// A path that doesn't exist should not error (allow fallthrough to next layer).
-	err = checkSymlinkSafe(overlayRoot, "does-not-exist.txt")
-	if err != nil {
-		t.Fatalf("expected nil for nonexistent path (not a symlink issue), got: %v", err)
+	tests := []struct {
+		name         string
+		in           string
+		want         string
+		wantErr      bool
+		wantNotExist bool
+	}{
+		{name: "regular file", in: "a.txt", want: "a.txt"},
+		{name: "nested file", in: "sub/b.txt", want: "sub/b.txt"},
+		{name: "root itself", in: ".", want: "."},
+		{name: "redundant dots", in: "sub/./inner/c.txt", want: "sub/inner/c.txt"},
+		{name: "symlink inside root", in: "alias.txt", want: "a.txt"},
+		{name: "dir symlink inside root", in: "sublink/b.txt", want: "sub/b.txt"},
+		{name: "symlink chain inside root", in: "sub/rel.txt", want: "sub/inner/c.txt"},
+		{name: "missing path", in: "nope.txt", wantErr: true, wantNotExist: true},
+		{name: "dangling symlink", in: "dangling", wantErr: true, wantNotExist: true},
+		{name: "absolute symlink", in: "abs", wantErr: true},
+		{name: "dir symlink out of root", in: "out", wantErr: true},
+		{name: "path through escaping symlink", in: "out/secret.txt", wantErr: true},
+		{name: "escape via dotdot target", in: "upup", wantErr: true},
+		{name: "symlink loop", in: "loop1", wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := resolveWithinRoot(root, tc.in)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("resolveWithinRoot(%q) = %q, want error", tc.in, got)
+				}
+				if tc.wantNotExist && !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("resolveWithinRoot(%q) error = %v, want fs.ErrNotExist", tc.in, err)
+				}
+				if !tc.wantNotExist && !errors.Is(err, fs.ErrPermission) {
+					t.Fatalf("resolveWithinRoot(%q) error = %v, want fs.ErrPermission", tc.in, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveWithinRoot(%q): %v", tc.in, err)
+			}
+			if got != tc.want {
+				t.Fatalf("resolveWithinRoot(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
 	}
 }
 
-func TestCheckSymlinkSafe_RejectsRootSymlinkEscape(t *testing.T) {
+func TestCheckGitSafe(t *testing.T) {
 	t.Parallel()
 
-	overlayRoot, err := os.MkdirTemp("", "overlay-root-*")
-	if err != nil {
-		t.Fatalf("create overlay root: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(overlayRoot) })
+	layerDir := t.TempDir()
+	writeLayerFile(t, layerDir, ".git/config", "url = https://u:SECRET@host/r.git\n")
+	writeLayerFile(t, layerDir, "static/ok.css", "body{}")
+	linkLayer(t, layerDir, "static/leak.css", "../.git/config")
+	linkLayer(t, layerDir, "static/gitdir", "../.git")
+	linkLayer(t, layerDir, "static/alias.css", "ok.css")
+	linkLayer(t, layerDir, "static/hop1", "hop2")
+	linkLayer(t, layerDir, "static/hop2", "../.git/config")
+	outsideDir := t.TempDir()
+	writeLayerFile(t, outsideDir, "secret.txt", "TOP-SECRET")
+	linkLayer(t, layerDir, "escape", outsideDir)
 
-	// Create a symlink at the root level pointing outside.
-	absTemp, err := filepath.EvalSymlinks(os.TempDir())
-	if err != nil {
-		t.Fatalf("eval os.TempDir(): %v", err)
+	root := openRoot(t, layerDir)
+
+	tests := []struct {
+		name    string
+		in      string
+		wantErr bool
+	}{
+		{name: "regular file", in: "static/ok.css"},
+		{name: "symlink to a sibling inside the layer", in: "static/alias.css"},
+		{name: "missing path falls through", in: "static/not-there.css"},
+		{name: "symlink into .git", in: "static/leak.css", wantErr: true},
+		{name: "directory symlink into .git", in: "static/gitdir", wantErr: true},
+		{name: "file through directory symlink into .git", in: "static/gitdir/config", wantErr: true},
+		{name: "symlink chain into .git", in: "static/hop1", wantErr: true},
+		{name: "escaping symlink", in: "escape/secret.txt", wantErr: true},
 	}
 
-	symlinkName := filepath.Join(overlayRoot, "escape")
-	if err := os.Symlink(absTemp, symlinkName); err != nil {
-		t.Fatalf("create symlink: %v", err)
-	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	err = checkSymlinkSafe(overlayRoot, "escape")
-	if err == nil {
-		t.Fatal("expected checkSymlinkSafe to reject a symlink from overlay root escaping outward")
+			err := checkGitSafe(root, tc.in)
+			if tc.wantErr {
+				if !errors.Is(err, fs.ErrPermission) {
+					t.Fatalf("checkGitSafe(%q) error = %v, want fs.ErrPermission", tc.in, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("checkGitSafe(%q): %v", tc.in, err)
+			}
+		})
 	}
 }
 
-func TestCheckSymlinkSafe_RejectsNestedChainEscape(t *testing.T) {
+func TestCheckGitSafe_MissingRootPathFallsThrough(t *testing.T) {
 	t.Parallel()
 
-	overlayRoot, err := os.MkdirTemp("", "overlay-root-*")
-	if err != nil {
-		t.Fatalf("create overlay root: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(overlayRoot) })
-
-	// Create a chain: inside-overlay -> leaf-dir  -> os.TempDir()
-	chainDir := filepath.Join(overlayRoot, "chain")
-	if err := os.Mkdir(chainDir, 0o750 /* test fixture */); err != nil {
-		t.Fatalf("create chain dir: %v", err)
-	}
-
-	linkTarget := filepath.Join(overlayRoot, "leaf")
-	leafFile := filepath.Join(linkTarget, "file.txt")
-	if err := os.MkdirAll(linkTarget, 0o750 /* test fixture */); err != nil {
-		t.Fatalf("create leaf dir: %v", err)
-	}
-	if err := os.WriteFile(leafFile, []byte("safe"), 0o600 /* test fixture */); err != nil {
-		t.Fatalf("write leaf file: %v", err)
-	}
-
-	// leaf -> linkTarget (safe, stays inside overlay)
-	if err := os.Symlink(linkTarget, filepath.Join(chainDir, "leaf")); err != nil {
-		t.Fatalf("create safe symlink: %v", err)
-	}
-
-	// Now create: inside-overlay -> outside
-	absTemp, err := filepath.EvalSymlinks(os.TempDir())
-	if err != nil {
-		t.Fatalf("eval os.TempDir(): %v", err)
-	}
-
-	escapeLink := filepath.Join(linkTarget, "escape")
-	if err := os.Symlink(absTemp, escapeLink); err != nil {
-		t.Fatalf("create escape symlink in chain: %v", err)
-	}
-
-	// Resolving through the chain should still detect the escape.
-	err = checkSymlinkSafe(overlayRoot, "chain/leaf/escape")
-	if err == nil {
-		t.Fatal("expected checkSymlinkSafe to reject a symlink chain that ultimately escapes the overlay root")
+	root := openRoot(t, t.TempDir())
+	if err := checkGitSafe(root, "does-not-exist.txt"); err != nil {
+		t.Fatalf("expected nil for a path missing from this layer, got: %v", err)
 	}
 }
 
-// TestOverlayFS_SymlinkOpen validates that an OverlayFS using real disk layers
-// (via os.DirFS) correctly invokes checkSymlinkSafe through the Open path.
-// This tests the integration of symlink escape detection end-to-end.
-func TestOverlayFS_SymlinkOpen(t *testing.T) {
+// TestCheckGitSafe_ClosesOnPathIntoGitDespiteValidName documents that the rule
+// is enforced on the *resolved* path: the requested name is clean, the target
+// is not.
+func TestCheckGitSafe_ClosesOnPathIntoGitDespiteValidName(t *testing.T) {
 	t.Parallel()
 
-	// Set up two disk layers with real files.
-	overlayRoot, err := os.MkdirTemp("", "overlay-root-*")
-	if err != nil {
-		t.Fatalf("create overlay root: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(overlayRoot) })
+	layerDir := t.TempDir()
+	writeLayerFile(t, layerDir, ".git/HEAD", "ref: refs/heads/main\n")
+	linkLayer(t, layerDir, "posts/latest.md", "../.git/HEAD")
 
-	targetFile := filepath.Join(overlayRoot, "target.txt")
-	if err := os.WriteFile(targetFile, []byte("safe content"), 0o600 /* test fixture */); err != nil {
-		t.Fatalf("write target: %v", err)
+	root := openRoot(t, layerDir)
+	if err := checkGitSafe(root, "posts/latest.md"); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("checkGitSafe(posts/latest.md) = %v, want fs.ErrPermission", err)
 	}
-
-	upperDir, err := os.MkdirTemp("", "upper-*")
-	if err != nil {
-		t.Fatalf("create upper dir: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(upperDir) })
-
-	// Write a normal file in the upper layer.
-	if err := os.WriteFile(filepath.Join(upperDir, "upper.txt"), []byte("upper"), 0o600 /* test fixture */); err != nil {
-		t.Fatalf("write upper file: %v", err)
-	}
-
-	ofs := NewOverlayFS(os.DirFS(upperDir), os.DirFS(overlayRoot)).WithLayerNames([]string{"upper", "lower"})
-
-	// Open a file from the lower layer — should succeed.
-	upperRoot, _ := filepath.EvalSymlinks(upperDir)
-	lowerRoot, _ := filepath.EvalSymlinks(overlayRoot)
-	ofs.layerMeta[1] = layerMeta{rootPath: lowerRoot, isDisk: true}
-
-	// Verify upper layer root resolved to a real directory
-	info, err := os.Stat(upperRoot)
-	if err != nil || !info.IsDir() {
-		t.Fatalf("upperRoot %q is not a resolvable directory", upperRoot)
-	}
-	// Open a file from the lower layer — should succeed.
-	f, err := ofs.Open("target.txt")
-	if err != nil {
-		t.Fatalf("Open lower-layer file: %v", err)
-	}
-	_ = f.Close()
 }
