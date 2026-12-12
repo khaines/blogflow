@@ -3,7 +3,6 @@ package handlers
 
 import (
 	"encoding/xml"
-	"fmt"
 	"net/http"
 	"time"
 
@@ -123,10 +122,10 @@ func (h *FeedHandler) serveAtom(w http.ResponseWriter, r *http.Request, cfg *con
 		entries = append(entries, AtomEntry{
 			Title: p.Title,
 			Link: AtomLink{
-				Href: fmt.Sprintf("%s/posts/%s", baseURL, p.Slug),
+				Href: baseURL + PostPath(p.Slug),
 				Rel:  "alternate",
 			},
-			ID:      fmt.Sprintf("%s/posts/%s", baseURL, p.Slug),
+			ID:      baseURL + PostPath(p.Slug),
 			Updated: p.Date.UTC().Format(time.RFC3339),
 			Summary: p.Summary,
 		})
@@ -165,10 +164,10 @@ func (h *FeedHandler) serveRSS(w http.ResponseWriter, r *http.Request, cfg *conf
 	for _, p := range posts {
 		items = append(items, RSSItem{
 			Title:       p.Title,
-			Link:        fmt.Sprintf("%s/posts/%s", baseURL, p.Slug),
+			Link:        baseURL + PostPath(p.Slug),
 			Description: p.Summary,
 			PubDate:     p.Date.UTC().Format(time.RFC1123Z),
-			GUID:        fmt.Sprintf("%s/posts/%s", baseURL, p.Slug),
+			GUID:        baseURL + PostPath(p.Slug),
 		})
 	}
 

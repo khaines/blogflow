@@ -60,6 +60,7 @@ reading_time: 8
 **Validation rules**:
 
 - `slug` and `template` must be plain filenames—no `/`, `\`, `..`, or null bytes.
+- Slugs are URL path segments, so characters such as `?`, `#`, a space, `<`, or `%` are allowed but are percent-encoded in the feed, sitemap, and page URLs (for example `slug: "a b"` is published at `/posts/a%20b`). Prefer lowercase `[a-z0-9-]` slugs for clean, copy-pasteable links.
 - `image` must use `http` or `https` scheme.
 - Duplicate slugs across posts are rejected at startup (fail-fast).
 

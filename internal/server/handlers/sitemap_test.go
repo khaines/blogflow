@@ -70,9 +70,71 @@ func TestSitemapHandler(t *testing.T) {
 		t.Errorf("post-1 lastmod = %q, want 2025-01-15", urlset.URLs[1].LastMod)
 	}
 
-	// Page.
-	if urlset.URLs[3].Loc != "https://example.com/about" {
+	// Page. Static pages are served at /pages/{slug}; a bare /{slug} 404s.
+	if urlset.URLs[3].Loc != "https://example.com/pages/about" {
 		t.Errorf("page loc = %q", urlset.URLs[3].Loc)
+	}
+}
+
+// TestSitemapHandler_EscapesSlugs covers slugs that are legal front matter
+// (a plain path segment) but illegal in a raw URL path: '?', '#', spaces and
+// '<' must be percent-encoded so the emitted <loc> stays a parseable URL.
+func TestSitemapHandler_EscapesSlugs(t *testing.T) {
+	cfg := testConfig()
+	idx := testIndex(0)
+	base := time.Date(2025, 1, 15, 12, 0, 0, 0, time.UTC)
+
+	postSlugs := []string{"hello?world", "a b", "c#d", "<angle>"}
+	for i, slug := range postSlugs {
+		p := &content.Post{Slug: slug, Summary: "summary"}
+		p.Title = "Post " + slug
+		p.Date = base.AddDate(0, 0, -i)
+		idx.Posts = append(idx.Posts, p)
+		idx.BySlug[slug] = p
+	}
+
+	pageSlugs := []string{"about", "contact us"}
+	for _, slug := range pageSlugs {
+		p := &content.Post{Slug: slug, Summary: "summary"}
+		p.Title = "Page " + slug
+		idx.Pages = append(idx.Pages, p)
+		idx.PageBySlug[slug] = p
+	}
+
+	h := handlers.NewSitemapHandler(handlers.NewDeps(cfg, idx, nil))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sitemap.xml", nil))
+
+	var urlset handlers.URLSet
+	if err := xml.Unmarshal(rec.Body.Bytes(), &urlset); err != nil {
+		t.Fatalf("invalid sitemap XML: %v", err)
+	}
+
+	// home + 4 posts + 2 pages
+	if len(urlset.URLs) != 7 {
+		t.Fatalf("urls = %d, want 7", len(urlset.URLs))
+	}
+
+	wantPosts := []string{
+		"https://example.com/posts/hello%3Fworld",
+		"https://example.com/posts/a%20b",
+		"https://example.com/posts/c%23d",
+		"https://example.com/posts/%3Cangle%3E",
+	}
+	for i, want := range wantPosts {
+		if got := urlset.URLs[i+1].Loc; got != want {
+			t.Errorf("post %d loc = %q, want %q", i, got, want)
+		}
+	}
+
+	wantPages := []string{
+		"https://example.com/pages/about",
+		"https://example.com/pages/contact%20us",
+	}
+	for i, want := range wantPages {
+		if got := urlset.URLs[i+5].Loc; got != want {
+			t.Errorf("page %d loc = %q, want %q", i, got, want)
+		}
 	}
 }
 
