@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"html"
 	"html/template"
+	"io"
 	"io/fs"
 	"log/slog"
 	"path"
@@ -270,11 +271,16 @@ func (s *Scanner) scanDir(contentFS fs.FS, dir string, idx *Index, isPage, bestE
 			return nil
 		}
 
-		data, err := fs.ReadFile(contentFS, filePath)
+		data, err := readContentFile(contentFS, filePath)
 		if err != nil {
-			s.logger.Warn("skipping file: read error",
+			msg := "skipping file: read error"
+			if errors.Is(err, errContentFileTooLarge) {
+				msg = "skipping file: exceeds maximum content size"
+			}
+			s.logger.Warn(msg,
 				"path", filePath,
 				"error", err,
+				"max_bytes", maxRenderSize,
 			)
 			skipped++
 			return nil
@@ -376,6 +382,44 @@ func (s *Scanner) scanDir(contentFS fs.FS, dir string, idx *Index, isPage, bestE
 		return nil
 	})
 	return skipped, err
+}
+
+// errContentFileTooLarge is returned by readContentFile when a content file
+// exceeds maxRenderSize. It is distinguishable so the scan can report the size
+// refusal separately from an I/O error.
+var errContentFileTooLarge = errors.New("content file exceeds maximum size")
+
+// readContentFile reads a markdown file without ever buffering more than
+// maxRenderSize bytes, no matter what the content repository contains.
+//
+// The size is checked from file metadata first, so an oversized file is
+// rejected without being read or allocated: a committed 5 GB post costs a
+// single stat on every scan/reload instead of an OOM. The read is additionally
+// bounded (io.LimitReader over max+1 bytes) because metadata is not
+// authoritative on every fs.FS and the file can grow between Stat and Read.
+func readContentFile(contentFS fs.FS, p string) ([]byte, error) {
+	info, err := fs.Stat(contentFS, p)
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() > maxRenderSize {
+		return nil, fmt.Errorf("%w: %s is %d bytes (limit %d)", errContentFileTooLarge, p, info.Size(), maxRenderSize)
+	}
+
+	f, err := contentFS.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxRenderSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxRenderSize {
+		return nil, fmt.Errorf("%w: %s exceeds %d bytes", errContentFileTooLarge, p, maxRenderSize)
+	}
+	return data, nil
 }
 
 // slugFromPath generates a slug from a file path by stripping directory and extension.
