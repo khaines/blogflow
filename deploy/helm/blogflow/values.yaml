@@ -81,6 +81,15 @@ siteConfig:
     read_timeout: 5s
     write_timeout: 10s
     idle_timeout: 120s
+    # -- Content-Security-Policy source lists. Defaults keep existing blogs
+    # working (any https image/font host). Tighten to block third-party
+    # tracking beacons, e.g. img_src: ["'self'", "data:"], font_src: ["'self'"].
+    # style_src needs 'unsafe-inline' only for themes that ship inline <style>
+    # blocks; pages that render Mermaid diagrams get it automatically.
+    csp:
+      img_src: ["'self'", "https:", "data:"]
+      font_src: ["'self'", "https:"]
+      style_src: ["'self'"]
   cache:
     enabled: true
     ttl: 1h

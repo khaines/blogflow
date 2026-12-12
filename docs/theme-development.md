@@ -541,30 +541,90 @@ my-theme/
 
 ### Content-Security-Policy
 
-BlogFlow enforces a strict Content-Security-Policy via an **HTTP header** set
-in the server middleware (`internal/server/server.go`,
-`securityHeadersMiddleware`). The default policy is:
+BlogFlow sends a Content-Security-Policy on **every** response (HTML, feeds,
+sitemaps, metrics, 404s) from `securityHeadersMiddleware` in
+`internal/server/server.go`. The policy **body** is composed in
+`internal/csp` so every response shape shares the same directives.
+
+The policy for a normal theme-rendered page is:
 
 ```
-default-src 'none'; script-src 'none'; object-src 'none';
-connect-src 'none'; style-src 'self'; img-src 'self' https: data:;
-font-src 'self' https:; base-uri 'self'; form-action 'self';
+default-src 'none'; script-src 'self'; style-src 'self';
+img-src 'self' https: data:; font-src 'self' https:; connect-src 'none';
+object-src 'none'; base-uri 'self'; form-action 'self';
 frame-ancestors 'self'
 ```
 
-The `base.html` meta tag contains a similar CSP as **supplementary
-defense-in-depth**. However, when the HTTP header is present (which it always
-is when served by BlogFlow), browsers ignore the meta tag CSP entirely. The
-meta tag only matters if someone serves the HTML files through a different
-server that omits the header.
+`upgrade-insecure-requests` is appended when the site is served over TLS
+(`server.tls_terminated: true` or an `https://` `site.base_url`). It is omitted
+for plain-HTTP deployments, where browsers would otherwise rewrite same-origin
+`http://` asset URLs to `https://` and every asset would fail to load.
 
-**To allow external resources** (CDN fonts, analytics scripts, etc.), you must
-modify the `securityHeadersMiddleware` in `internal/server/server.go` — editing
-the `base.html` meta tag alone has no effect.
+Every response also carries `Cross-Origin-Opener-Policy: same-origin` and
+`Cross-Origin-Resource-Policy: same-origin`.
+
+#### What this means for your theme
+
+- **No inline styles, no inline scripts.** `script-src` and `style-src` are
+  `'self'`. Ship CSS and JS as files under `static/` and reference them with
+  `<link>`/`<script src>` (see above). A custom theme that really needs inline
+  `<style>` blocks can opt back in with
+  `server.csp.style_src: ["'self'", "'unsafe-inline'"]`.
+- **Mermaid pages get `'unsafe-inline'` automatically.** mermaid.js creates a
+  `<style>` element inside the SVG it renders at runtime, and no CSP hash or
+  nonce can cover a stylesheet that does not exist until the browser has parsed
+  it. Responses whose HTML contains a Mermaid block
+  (`class="language-mermaid"`, or the pre-converted `class="mermaid"`) are
+  served with `style-src 'self' 'unsafe-inline'`; every other page keeps the
+  strict policy.
+- **There is no `<meta>` copy of the policy.** `base.html` no longer ships a
+  `<meta http-equiv="Content-Security-Policy">`. A meta policy is enforced *in
+  addition to* the header (the intersection), so a stale copy would silently
+  re-block the inline styles Mermaid pages need, and it cannot express
+  `frame-ancestors`, `upgrade-insecure-requests`, or the operator's host lists.
+  The HTTP header is the single source of truth.
+
+#### Allowing external images and fonts
+
+These lists are configuration (not code), under `server.csp`:
+
+```yaml
+server:
+  csp:
+    img_src: ["'self'", "https:", "data:"]  # default: any https host, plus data:
+    font_src: ["'self'", "https:"]          # default: any https host
+    style_src: ["'self'"]                   # add "'unsafe-inline'" for inline-CSS themes
+```
+
+Each entry is a single CSP source expression — `'self'`, `data:`, `https:`,
+`https://cdn.example.com`, `*.example.com`, and so on. The lists are read at
+startup (like `tls_terminated` and `hsts_max_age`); restart to apply a change. To stop third-party
+tracking beacons, narrow the lists, e.g. `img_src: ["'self'", "data:"]` and
+`font_src: ["'self'"]`; a blog that hot-links images then needs those hosts
+listed explicitly. Environment overrides (comma-separated):
+`BLOGFLOW_SERVER_CSP_IMG_SRC`, `BLOGFLOW_SERVER_CSP_FONT_SRC`,
+`BLOGFLOW_SERVER_CSP_STYLE_SRC`.
+
+#### Static homepages
+
+`site.homepage: "static:<path>"` serves operator-authored HTML with no theme
+around it, so BlogFlow sends a **relaxed** policy instead of the strict one
+(it no longer sends no policy at all):
+
+```
+default-src 'none'; script-src 'self' 'unsafe-inline';
+style-src 'self' 'unsafe-inline' https:; img-src <img_src>; font-src <font_src>;
+connect-src 'self' https:; object-src 'none'; base-uri 'self';
+form-action 'self'; frame-ancestors 'self'
+```
+
+Inline script/style and CDN stylesheets stay allowed (a hand-written landing
+page usually needs them), while plugins/objects, `<base>` rewriting,
+cross-origin framing and off-site form targets remain blocked.
 
 > ⚠️ `frame-ancestors` **cannot** be set via a `<meta>` tag — the browser spec
 > forbids it. This directive is only effective in the HTTP header, which
-> BlogFlow already sets.
+> BlogFlow always sends.
 
 ---
 

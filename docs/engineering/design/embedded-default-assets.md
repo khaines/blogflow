@@ -540,6 +540,8 @@ The `base.html` template includes a Content Security Policy that locks down reso
 
 > **Explicit directives:** `script-src 'none'`, `object-src 'none'`, and `connect-src 'none'` are stated explicitly rather than relying on `default-src 'none'` inheritance. This avoids accidental inheritance bugs if `default-src` is ever changed and makes the policy self-documenting for reviewers.
 
+> **Amendment (#314):** the `<meta>` CSP was removed from `base.html`. It could not stay in sync with a policy that handlers widen per response (pages that render Mermaid need `style-src 'unsafe-inline'`) or with the operator-configurable `server.csp.*` host lists, and because a meta policy is enforced *in addition to* the header, a stale copy would silently tighten pages back. The HTTP response header is now the single source of truth; it is set on every response by `securityHeadersMiddleware` and its body is composed in `internal/csp`.
+
 This CSP:
 - Explicitly blocks all JavaScript execution (`script-src 'none'`)
 - Explicitly blocks plugins/embeds (`object-src 'none'`)

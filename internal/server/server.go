@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/khaines/blogflow/internal/config"
+	"github.com/khaines/blogflow/internal/csp"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
 
@@ -38,6 +39,7 @@ type Server struct {
 	readyCh        chan struct{}
 	readyOnce      sync.Once
 	ipResolver     *ClientIPResolver
+	strictCSP      string // Content-Security-Policy sent by securityHeadersMiddleware
 	contentChecker atomic.Pointer[ContentChecker]
 }
 
@@ -61,6 +63,10 @@ func New(cfg *config.Config, logger *slog.Logger) *Server {
 		logger:     logger,
 		readyCh:    make(chan struct{}),
 		ipResolver: ipResolver,
+		// The strict policy never changes for the life of the process (it is
+		// built from the startup config), so build it once instead of joining
+		// ten directives on every request.
+		strictCSP: csp.Policy(cfg, csp.Strict),
 	}
 
 	s.httpServer = &http.Server{
@@ -365,11 +371,14 @@ func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
-		w.Header().Set("Content-Security-Policy",
-			"default-src 'none'; script-src 'self'; object-src 'none'; "+
-				"connect-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; "+
-				"font-src 'self' https:; base-uri 'self'; form-action 'self'; "+
-				"frame-ancestors 'self'")
+		// Isolate the browsing context and stop other origins from reading our
+		// responses as no-cors subresources (images, scripts, fonts).
+		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+		// The strict policy is the floor for every response. Handlers may raise
+		// it for the two shapes that need more (pages that render Mermaid, and
+		// operator-authored static HTML homepages); they never remove it.
+		w.Header().Set("Content-Security-Policy", s.strictCSP)
 		w.Header().Set("Permissions-Policy",
 			"camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=(), interest-cohort=()")
 		if s.config.Server.TLSTerminated {

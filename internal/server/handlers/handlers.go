@@ -15,6 +15,7 @@ import (
 
 	"github.com/khaines/blogflow/internal/config"
 	"github.com/khaines/blogflow/internal/content"
+	"github.com/khaines/blogflow/internal/csp"
 	"github.com/khaines/blogflow/internal/search"
 	"github.com/khaines/blogflow/internal/theme"
 )
@@ -225,7 +226,7 @@ func HomeHandler(deps *Deps) http.HandlerFunc {
 // index is replaced (content sync).
 func serveStaticHome(w http.ResponseWriter, r *http.Request, deps *Deps, hp string, fallback http.HandlerFunc) {
 	if cached := deps.staticHTML.Load(); cached != nil {
-		w.Header().Del("Content-Security-Policy")
+		setStaticHomeHeaders(w, deps)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write(*cached)
 		return
@@ -249,11 +250,20 @@ func serveStaticHome(w http.ResponseWriter, r *http.Request, deps *Deps, hp stri
 
 	deps.staticHTML.Store(&data)
 
-	// Static homepage pages manage their own CSP via <meta> tags or inline
-	// styles. Remove the server-set CSP so it does not block inline content.
-	w.Header().Del("Content-Security-Policy")
+	setStaticHomeHeaders(w, deps)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write(data)
+}
+
+// setStaticHomeHeaders replaces the strict default policy with the relaxed one
+// a static homepage needs. Such a page is hand-written operator HTML that may
+// carry its own inline <style>/<script> and pull stylesheets from a CDN, so the
+// strict theme policy (which allows no inline styles and no third-party CSS)
+// would break it. The relaxed policy still forbids plugins/objects, <base>
+// rewriting, cross-origin framing and off-site form targets, and keeps the
+// configurable img-src/font-src lists.
+func setStaticHomeHeaders(w http.ResponseWriter, deps *Deps) {
+	w.Header().Set("Content-Security-Policy", csp.Policy(deps.LoadConfig(), csp.StaticPage))
 }
 
 // PostsListHandler returns a handler for /posts (paginated post list).
@@ -550,9 +560,27 @@ func renderTemplate(w http.ResponseWriter, r *http.Request, deps *Deps, name str
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
+	// Only pages that actually contain a Mermaid diagram need inline styles:
+	// mermaid.js builds a <style> element inside the SVG it renders at runtime,
+	// and no CSP hash or nonce can cover a stylesheet that does not exist until
+	// the browser has already parsed it. Every other page keeps the strict
+	// policy from securityHeadersMiddleware.
+	if hasMermaidDiagram(buf.Bytes()) {
+		w.Header().Set("Content-Security-Policy", csp.Policy(deps.LoadConfig(), csp.InlineStyles))
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(statusCode)
 	_, _ = buf.WriteTo(w)
+}
+
+// hasMermaidDiagram reports whether rendered HTML contains a Mermaid diagram
+// that the default theme's mermaid-init.js will turn into an SVG. The shipped
+// content pipeline emits <pre><code class="language-mermaid">; the plain
+// "mermaid" class is also matched so a theme or a raw-HTML post that emits the
+// pre-converted markup keeps working.
+func hasMermaidDiagram(html []byte) bool {
+	return bytes.Contains(html, []byte(`class="language-mermaid"`)) ||
+		bytes.Contains(html, []byte(`class="mermaid"`))
 }
 
 // queryInt reads an integer query parameter with a default value.
