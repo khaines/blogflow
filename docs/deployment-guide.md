@@ -1076,7 +1076,7 @@ readinessProbe:
 
 ### Ops Port
 
-When `server.ops_port` is configured, the health and readiness endpoints (`/healthz`, `/readyz`, `/readyz/content`) are served on **both** the main port and the ops port, and `/metrics` moves to the ops port only.
+When `server.ops_port` is configured, the health and readiness endpoints (`/healthz`, `/readyz`, `/readyz/content`) are served on **both** the main port and the ops port, and `/metrics` is served on the ops port only. Without an ops port, `/metrics` stays off the public port unless `server.metrics_public: true` is set.
 
 > `server.metrics_port` (`BLOGFLOW_SERVER_METRICS_PORT`) is a **deprecated alias** for `ops_port`, retained for backward compatibility — it still works but logs a deprecation warning at startup. Prefer `ops_port` / `BLOGFLOW_SERVER_OPS_PORT`. Setting both to different values is a validation error.
 >
@@ -1084,7 +1084,7 @@ When `server.ops_port` is configured, the health and readiness endpoints (`/heal
 
 | Port | `/healthz` | `/readyz` | `/readyz/content` | `/metrics` |
 |------|-----------|-----------|-------------------|------------|
-| Main (8080) | ✅ | ✅ | ✅ | ❌ (when ops_port set) |
+| Main (8080) | ✅ | ✅ | ✅ | ❌ (404 unless `metrics_public: true`) |
 | Ops (9090) | ✅ | ✅ | ✅ | ✅ |
 
 ### Private Health — isolate probes from public traffic
@@ -1124,11 +1124,30 @@ one, both, or neither.
 
 ### Prometheus (built-in)
 
-Prometheus metrics are always available. No extra configuration is needed.
+Prometheus metrics are collected unconditionally, but the `/metrics` endpoint is
+**not** served on the public content port by default. Choose one of:
+
+```yaml
+server:
+  port: 8080
+  ops_port: 9090          # recommended: /metrics on an internal port
+```
+
+or, if the public port is already protected by your ingress/WAF:
+
+```yaml
+server:
+  metrics_public: true    # opt in to /metrics on the public content port
+```
+
+With neither option set, `/metrics` returns a minimal `404` on the public port
+(written before the middleware chain, so scrapes cost no span or access-log
+line) and metrics are not exposed at all. `metrics_public` is additive: when
+`ops_port` is also set, metrics are served on both listeners.
 
 | Feature | Details |
 |---------|---------|
-| Endpoint | `/metrics` on the main port, or on a dedicated `ops_port` |
+| Endpoint | `/metrics` on a dedicated `ops_port`, or on the main port when `metrics_public: true` |
 | RED metrics | Request rate, error rate, and duration (p50/p95/p99) per path |
 | Content analytics | Views per content item: `blogflow_content_views_total{type, slug}` |
 | Overlay FS metrics | Layer hit rate, cache hit ratio, resolve duration, negative-cache size |
@@ -1136,15 +1155,12 @@ Prometheus metrics are always available. No extra configuration is needed.
 | Go runtime | Goroutines, memory, GC pause duration, open file descriptors |
 | Grafana dashboard | [Pre-built JSON](../examples/grafana/) — import and go |
 
-To move metrics off the main port:
-
-```yaml
-server:
-  port: 8080
-  ops_port: 9090   # /metrics (and health/readiness) served here
-```
-
 > `metrics_port` remains a deprecated alias for `ops_port`.
+>
+> **Exposure:** before this default changed, `/metrics` was served on the public
+> content port whenever no ops port was configured. It is now opt-in on the
+> public port (`metrics_public: true`); the recommended configuration is an
+> internal `ops_port`.
 
 #### Content analytics
 

@@ -74,10 +74,16 @@ siteConfig:
     name: default
   server:
     port: 8080
-    # -- Dedicated ops/observability port (0 = serve on main port)
+    # -- Dedicated ops/observability port. Leave unset unless service.opsPort
+    # -- (or the deprecated service.metricsPort) is set — the chart renders
+    # -- server.ops_port from those values.
     # ops_port: 9090
     # -- metrics_port is a deprecated alias for ops_port
     # metrics_port: 9090
+    # -- Serve /metrics on the public content port. Off by default so metrics
+    # -- are not scrapeable from the internet. Set service.opsPort instead to
+    # -- scrape /metrics on an internal port (recommended).
+    metrics_public: false
     read_timeout: 5s
     write_timeout: 10s
     idle_timeout: 120s
@@ -103,7 +109,11 @@ service:
   type: ClusterIP
   # -- Service port
   port: 8080
-  # -- Dedicated ops/observability port (0 = disabled, ops endpoints served on main port)
+  # -- Dedicated ops/observability port (0 = disabled). Since issue #310 the
+  # -- /metrics endpoint is NOT served on the public content port unless
+  # -- siteConfig.server.metrics_public is true, so set this (e.g. 9090) to keep
+  # -- Prometheus scraping working on an internal port. Also adds the port to
+  # -- the Service and Deployment.
   opsPort: 0
   # -- DEPRECATED alias for opsPort (kept for backward compatibility; prefer opsPort).
   # -- If both opsPort and metricsPort are non-zero, opsPort takes precedence and

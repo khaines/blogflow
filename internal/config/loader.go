@@ -462,6 +462,14 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 		c.Server.PrivateHealth = b
 		return nil
 	},
+	"BLOGFLOW_SERVER_METRICS_PUBLIC": func(c *Config, v string, _ *slog.Logger) error {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("cannot parse env var BLOGFLOW_SERVER_METRICS_PUBLIC as bool: %w", err)
+		}
+		c.Server.MetricsPublic = b
+		return nil
+	},
 	"BLOGFLOW_SITE_HOMEPAGE": func(c *Config, v string, _ *slog.Logger) error {
 		c.Site.Homepage = v
 		return nil
@@ -563,6 +571,11 @@ func Validate(cfg *Config) error {
 			Message: "conflicts with server.ops_port; set only one (metrics_port is a deprecated alias for ops_port)",
 		})
 	}
+
+	// Server.MetricsPublic is an exposure control without structural constraints:
+	// it is valid alone, alongside ops_port (metrics then also appear on the
+	// public port) and alongside private_health (health stays private while
+	// metrics are deliberately public), so it is not validated here.
 
 	// Server.PrivateHealth requires a separate ops port: health and readiness
 	// are removed from the public port, so they must have somewhere (the ops

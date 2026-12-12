@@ -5,6 +5,8 @@ set -euo pipefail
 # Starts the stack, tests every public endpoint, tears it down.
 
 BASE_URL="${BASE_URL:-http://localhost:8080}"
+# /metrics lives on the ops listener, not the public port (issue #310).
+METRICS_URL="${METRICS_URL:-http://localhost:9090}"
 COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.yml}"
 PASS=0
 FAIL=0
@@ -104,7 +106,8 @@ check_status   "GET /pages/about → 200"                             "$BASE_URL
 check_status   "GET /tags/blogflow → 200"                           "$BASE_URL/tags/blogflow"                        200
 check_content_type "GET /feed.xml → 200, xml content-type"          "$BASE_URL/feed.xml"                             200 "xml"
 check_content_type "GET /sitemap.xml → 200, xml content-type"       "$BASE_URL/sitemap.xml"                          200 "xml"
-check_body     "GET /metrics → 200, has blogflow metric"            "$BASE_URL/metrics"                              200 "blogflow_http_requests_total"
+check_status   "GET /metrics on public port → 404 (opt-in required)"  "$BASE_URL/metrics"                              404
+check_body     "GET /metrics on ops port → 200, has blogflow metric" "$METRICS_URL/metrics"                           200 "blogflow_http_requests_total"
 check_status   "GET /nonexistent → 404"                             "$BASE_URL/nonexistent"                          404
 
 # ---------- summary -------------------------------------------------------- #
