@@ -21,6 +21,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -48,11 +49,16 @@ var (
 	negCacheInvalidationLockedHook atomic.Pointer[negCacheTestHook]
 )
 
-// layerMeta stores resolved root paths for disk-backed layers.
-// Used for symlink escape detection on non-Linux platforms.
-type layerMeta struct {
-	rootPath string // empty for non-disk layers (embed.FS, MapFS)
-	isDisk   bool
+// layerView is one layer of a consistent snapshot: the layer filesystem and,
+// for a directory-backed layer, the os.Root that confines it.
+//
+// root is non-nil only for disk layers opened through os.Root (NewFromPaths,
+// ReplaceDiskLayer). Layers backed by any other fs.FS implementation
+// (embed.FS, fstest.MapFS, a bare os.DirFS) keep a nil root and are trusted
+// as given; the overlay cannot confine them further.
+type layerView struct {
+	fsys fs.FS
+	root *os.Root
 }
 
 // OverlayFS is a layered filesystem where higher-priority layers
@@ -61,7 +67,9 @@ type layerMeta struct {
 type OverlayFS struct {
 	layers     []fs.FS
 	layerNames []string
-	layerMeta  []layerMeta
+	// layerRoots runs parallel to layers and holds the *os.Root that backs a
+	// disk layer, or nil. Guarded by mu.
+	layerRoots []*os.Root
 
 	mu sync.RWMutex // protects layers slice during hot-reload
 
@@ -132,7 +140,7 @@ func NewOverlayFS(layers ...fs.FS) *OverlayFS {
 	return &OverlayFS{
 		layers:             filtered,
 		layerNames:         filteredNames,
-		layerMeta:          make([]layerMeta, len(filtered)),
+		layerRoots:         make([]*os.Root, len(filtered)),
 		maxNegCacheEntries: 100_000,
 	}
 }
@@ -165,14 +173,28 @@ func (o *OverlayFS) WithLayerNames(names []string) *OverlayFS {
 // Empty path strings cause that layer to be omitted.
 // The defaults embed.FS is always included as the lowest layer.
 // The defaults parameter should already have its prefix stripped via fs.Sub.
+//
+// Each directory layer is opened with os.OpenRoot and the overlay serves it
+// through (*os.Root).FS(), so every path is resolved beneath the layer root
+// by the kernel (RESOLVE_BENEATH on Linux, the equivalent elsewhere). A symlink
+// inside the layer can therefore never reach outside it — not on Open, and not
+// on ReadDir, which previously had no symlink check at all.
 func NewFromPaths(themePath, contentPath, configPath string, defaults fs.FS) (*OverlayFS, error) {
-	if !goVersionAtLeast(1, 22) {
-		panic(fmt.Sprintf("blogflow: Go 1.22+ required for os.DirFS symlink hardening, got %s", runtime.Version()))
+	if !goVersionAtLeast(1, 27) {
+		panic(fmt.Sprintf("blogflow: Go 1.27+ required for os.Root-backed layers, got %s", runtime.Version()))
 	}
 
 	var layers []fs.FS
 	var names []string
-	var resolvedPaths []string
+	var roots []*os.Root
+
+	// closeRoots releases the directory handles taken so far when a later
+	// layer fails to open.
+	closeRoots := func() {
+		for _, r := range roots {
+			_ = r.Close()
+		}
+	}
 
 	paths := []struct {
 		path string
@@ -189,18 +211,26 @@ func NewFromPaths(themePath, contentPath, configPath string, defaults fs.FS) (*O
 		}
 		resolved, err := filepath.EvalSymlinks(p.path)
 		if err != nil {
+			closeRoots()
 			return nil, fmt.Errorf("overlayfs: resolve %s path %q: %w", p.name, p.path, err)
 		}
 		info, err := os.Stat(resolved)
 		if err != nil {
+			closeRoots()
 			return nil, fmt.Errorf("overlayfs: stat %s path %q: %w", p.name, resolved, err)
 		}
 		if !info.IsDir() {
+			closeRoots()
 			return nil, fmt.Errorf("overlayfs: %s path %q is not a directory", p.name, resolved)
 		}
-		layers = append(layers, os.DirFS(resolved))
+		root, err := os.OpenRoot(resolved)
+		if err != nil {
+			closeRoots()
+			return nil, fmt.Errorf("overlayfs: open %s root %q: %w", p.name, resolved, err)
+		}
+		roots = append(roots, root)
+		layers = append(layers, root.FS())
 		names = append(names, p.name)
-		resolvedPaths = append(resolvedPaths, resolved)
 	}
 
 	if defaults != nil {
@@ -209,9 +239,9 @@ func NewFromPaths(themePath, contentPath, configPath string, defaults fs.FS) (*O
 	}
 
 	ofs := NewOverlayFS(layers...).WithLayerNames(names)
-	for i, rp := range resolvedPaths {
-		if i < len(ofs.layerMeta) {
-			ofs.layerMeta[i] = layerMeta{rootPath: rp, isDisk: true}
+	for i, root := range roots {
+		if i < len(ofs.layerRoots) {
+			ofs.layerRoots[i] = root
 		}
 	}
 	return ofs, nil
@@ -249,11 +279,8 @@ func (o *OverlayFS) Open(name string) (fs.File, error) {
 		start = time.Now()
 	}
 
-	o.mu.RLock()
-	layers := make([]fs.FS, len(o.layers))
-	copy(layers, o.layers)
+	view := o.snapshotLayers()
 	negCacheGen := o.negCacheGen.Load()
-	o.mu.RUnlock()
 	runNegCacheAfterLayerSnapshotHook()
 
 	startLayer := 0
@@ -262,7 +289,7 @@ func (o *OverlayFS) Open(name string) (fs.File, error) {
 	if entry, ok := o.negCacheLookup(name); ok {
 		negCacheHit = true
 		cachedFirstCandidateLayer = entry.firstCandidateLayer
-		if entry.firstCandidateLayer < len(layers) {
+		if entry.firstCandidateLayer < len(view) {
 			startLayer = entry.firstCandidateLayer
 			if o.metrics != nil {
 				o.metrics.negCacheHit.Inc()
@@ -270,14 +297,15 @@ func (o *OverlayFS) Open(name string) (fs.File, error) {
 		}
 	}
 
-	for i := startLayer; i < len(layers); i++ {
-		f, err := layers[i].Open(name)
+	for i := startLayer; i < len(view); i++ {
+		f, err := view[i].fsys.Open(name)
 		if err == nil {
-			// S1: Check symlink escape for disk layers
-			if i < len(o.layerMeta) && o.layerMeta[i].isDisk {
-				if symlinkErr := checkSymlinkSafe(o.layerMeta[i].rootPath, name); symlinkErr != nil {
+			// The os.Root behind a disk layer already confined this open to the
+			// layer root, so the only check left is the .git policy.
+			if view[i].root != nil {
+				if gitErr := checkGitSafe(view[i].root, name); gitErr != nil {
 					_ = f.Close()
-					return nil, symlinkErr
+					return nil, gitErr
 				}
 			}
 			// Cache: record that layers [0, i) don't have this path
@@ -288,13 +316,12 @@ func (o *OverlayFS) Open(name string) (fs.File, error) {
 				o.metrics.resolveDuration.WithLabelValues("open").Observe(time.Since(start).Seconds())
 				o.metrics.layerHitTotal.WithLabelValues(o.layerName(i)).Inc()
 			}
-			if i < len(o.layerMeta) && o.layerMeta[i].isDisk {
-				return hideGitInDir(f), nil
-			}
-			return f, nil
+			// The VCS-metadata rule is a policy of the overlay, not of os.Root,
+			// so it applies to directory handles from every kind of layer.
+			return hideGitInDir(f), nil
 		}
 		if !isNotExist(err) {
-			return nil, err // EACCES, EIO — propagate immediately
+			return nil, err // EACCES, EIO, root escape — propagate immediately
 		}
 	}
 
@@ -325,11 +352,8 @@ func (o *OverlayFS) ReadFile(name string) ([]byte, error) {
 		start = time.Now()
 	}
 
-	o.mu.RLock()
-	layers := make([]fs.FS, len(o.layers))
-	copy(layers, o.layers)
+	view := o.snapshotLayers()
 	negCacheGen := o.negCacheGen.Load()
-	o.mu.RUnlock()
 	runNegCacheAfterLayerSnapshotHook()
 
 	startLayer := 0
@@ -338,7 +362,7 @@ func (o *OverlayFS) ReadFile(name string) ([]byte, error) {
 	if entry, ok := o.negCacheLookup(name); ok {
 		negCacheHit = true
 		cachedFirstCandidateLayer = entry.firstCandidateLayer
-		if entry.firstCandidateLayer < len(layers) {
+		if entry.firstCandidateLayer < len(view) {
 			startLayer = entry.firstCandidateLayer
 			if o.metrics != nil {
 				o.metrics.negCacheHit.Inc()
@@ -346,14 +370,15 @@ func (o *OverlayFS) ReadFile(name string) ([]byte, error) {
 		}
 	}
 
-	for i := startLayer; i < len(layers); i++ {
-		f, err := layers[i].Open(name)
+	for i := startLayer; i < len(view); i++ {
+		f, err := view[i].fsys.Open(name)
 		if err == nil {
-			// S1: Check symlink escape for disk layers.
-			if i < len(o.layerMeta) && o.layerMeta[i].isDisk {
-				if symlinkErr := checkSymlinkSafe(o.layerMeta[i].rootPath, name); symlinkErr != nil {
+			// The os.Root behind a disk layer already confined this open to the
+			// layer root, so the only check left is the .git policy.
+			if view[i].root != nil {
+				if gitErr := checkGitSafe(view[i].root, name); gitErr != nil {
 					_ = f.Close()
-					return nil, symlinkErr
+					return nil, gitErr
 				}
 			}
 			// Always bound the payload read. Stat is advisory for mutable or
@@ -409,28 +434,25 @@ func (o *OverlayFS) ReadDir(name string) ([]fs.DirEntry, error) {
 		start = time.Now()
 	}
 
-	o.mu.RLock()
-	layers := make([]fs.FS, len(o.layers))
-	copy(layers, o.layers)
-	o.mu.RUnlock()
+	view := o.snapshotLayers()
 
 	merged := make(map[string]fs.DirEntry)
 	found := false
 
-	for i := len(layers) - 1; i >= 0; i-- {
-		// Same policy as Open: disk layers must not list a directory that
-		// escapes the layer root or lies inside .git.
-		if i < len(o.layerMeta) && o.layerMeta[i].isDisk {
-			if err := checkSymlinkSafe(o.layerMeta[i].rootPath, name); err != nil {
+	for i := len(view) - 1; i >= 0; i-- {
+		// The os.Root behind a disk layer refuses to list a directory that
+		// resolves outside the layer root; the .git policy still applies.
+		if view[i].root != nil {
+			if err := checkGitSafe(view[i].root, name); err != nil {
 				return nil, err
 			}
 		}
-		entries, err := fs.ReadDir(layers[i], name)
+		entries, err := fs.ReadDir(view[i].fsys, name)
 		if err != nil {
 			if isNotExist(err) {
 				continue
 			}
-			return nil, err // EACCES, EIO — propagate
+			return nil, err // EACCES, EIO, root escape — propagate
 		}
 		found = true
 		for _, e := range entries {
@@ -483,11 +505,8 @@ func (o *OverlayFS) Stat(name string) (fs.FileInfo, error) {
 		start = time.Now()
 	}
 
-	o.mu.RLock()
-	layers := make([]fs.FS, len(o.layers))
-	copy(layers, o.layers)
+	view := o.snapshotLayers()
 	negCacheGen := o.negCacheGen.Load()
-	o.mu.RUnlock()
 	runNegCacheAfterLayerSnapshotHook()
 
 	startLayer := 0
@@ -496,7 +515,7 @@ func (o *OverlayFS) Stat(name string) (fs.FileInfo, error) {
 	if entry, ok := o.negCacheLookup(name); ok {
 		negCacheHit = true
 		cachedFirstCandidateLayer = entry.firstCandidateLayer
-		if entry.firstCandidateLayer < len(layers) {
+		if entry.firstCandidateLayer < len(view) {
 			startLayer = entry.firstCandidateLayer
 			if o.metrics != nil {
 				o.metrics.negCacheHit.Inc()
@@ -504,14 +523,13 @@ func (o *OverlayFS) Stat(name string) (fs.FileInfo, error) {
 		}
 	}
 
-	for i := startLayer; i < len(layers); i++ {
-		if sfs, ok := layers[i].(fs.StatFS); ok {
-			// S1: Check symlink escape for disk layers before stat
-			if i < len(o.layerMeta) && o.layerMeta[i].isDisk {
-				if symlinkErr := checkSymlinkSafe(o.layerMeta[i].rootPath, name); symlinkErr != nil {
-					return nil, symlinkErr
-				}
+	for i := startLayer; i < len(view); i++ {
+		if view[i].root != nil {
+			if gitErr := checkGitSafe(view[i].root, name); gitErr != nil {
+				return nil, gitErr
 			}
+		}
+		if sfs, ok := view[i].fsys.(fs.StatFS); ok {
 			info, err := sfs.Stat(name)
 			if err == nil {
 				if i > 0 && (!negCacheHit || i != cachedFirstCandidateLayer) {
@@ -528,15 +546,8 @@ func (o *OverlayFS) Stat(name string) (fs.FileInfo, error) {
 			}
 		} else {
 			// Fallback: open and stat
-			f, err := layers[i].Open(name)
+			f, err := view[i].fsys.Open(name)
 			if err == nil {
-				// S1: Check symlink escape for disk layers
-				if i < len(o.layerMeta) && o.layerMeta[i].isDisk {
-					if symlinkErr := checkSymlinkSafe(o.layerMeta[i].rootPath, name); symlinkErr != nil {
-						_ = f.Close()
-						return nil, symlinkErr
-					}
-				}
 				info, statErr := f.Stat()
 				_ = f.Close()
 				if statErr == nil {
@@ -765,17 +776,66 @@ func (o *OverlayFS) InvalidateAll() {
 // ReplaceLayer atomically replaces a layer's backing fs.FS and clears
 // its negative cache entries. Used after git-sync symlink swaps where
 // the base directory path has changed.
+//
+// A replacement that is not backed by an os.Root loses the kernel-enforced
+// layer confinement and the .git policy check for that layer; prefer
+// ReplaceDiskLayer when the new backing is a directory. Any os.Root held by
+// the replaced layer is released, so a caller that keeps using the old fs.FS
+// sees its opens fail closed rather than serve a stale root.
 func (o *OverlayFS) ReplaceLayer(layerIndex int, newFS fs.FS) error {
 	o.mu.Lock()
-	defer o.mu.Unlock()
-
 	if layerIndex < 0 || layerIndex >= len(o.layers) {
+		o.mu.Unlock()
 		return fmt.Errorf("overlayfs: layer index %d out of range [0, %d)", layerIndex, len(o.layers))
 	}
 	o.layers[layerIndex] = newFS
+	oldRoot := o.layerRoots[layerIndex]
+	o.layerRoots[layerIndex] = nil
+	done := o.invalidateFromLayerLocked(layerIndex)
+	o.mu.Unlock()
 
+	done()
+	if oldRoot != nil {
+		_ = oldRoot.Close()
+	}
+	return nil
+}
+
+// ReplaceDiskLayer atomically replaces a layer with a directory opened through
+// os.OpenRoot, so the new backing keeps the kernel-enforced confinement and the
+// .git policy check. It is the race-safe counterpart to ReplaceLayer for
+// git-sync symlink swaps and go-git checkouts.
+func (o *OverlayFS) ReplaceDiskLayer(layerIndex int, dir string) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("overlayfs: open root for layer %d dir %q: %w", layerIndex, dir, err)
+	}
+
+	o.mu.Lock()
+	if layerIndex < 0 || layerIndex >= len(o.layers) {
+		o.mu.Unlock()
+		_ = root.Close()
+		return fmt.Errorf("overlayfs: layer index %d out of range [0, %d)", layerIndex, len(o.layers))
+	}
+	o.layers[layerIndex] = root.FS()
+	oldRoot := o.layerRoots[layerIndex]
+	o.layerRoots[layerIndex] = root
+	done := o.invalidateFromLayerLocked(layerIndex)
+	o.mu.Unlock()
+
+	done()
+	if oldRoot != nil {
+		_ = oldRoot.Close()
+	}
+	return nil
+}
+
+// invalidateFromLayerLocked drops negative cache entries that reference
+// layerIndex or any lower layer. o.mu must be held; the returned function
+// releases the cache shard locks and must be called after o.mu is released so
+// the lock order (o.mu before shard locks) stays consistent with lookups.
+func (o *OverlayFS) invalidateFromLayerLocked(layerIndex int) func() {
 	o.lockAllNegCacheShards()
-	defer o.unlockAllNegCacheShards()
 	runNegCacheInvalidationLockedHook()
 
 	// Clear neg-cache entries that reference this or higher layers
@@ -791,7 +851,43 @@ func (o *OverlayFS) ReplaceLayer(layerIndex int, newFS fs.FS) error {
 		}
 	}
 	o.negCacheGen.Add(1)
-	return nil
+	return o.unlockAllNegCacheShards
+}
+
+// Close releases the directory handles held by disk-backed layers. The overlay
+// must not be used again afterwards; further disk-layer operations fail closed.
+// Close is idempotent.
+func (o *OverlayFS) Close() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	var errs []error
+	for i, root := range o.layerRoots {
+		if root == nil {
+			continue
+		}
+		o.layerRoots[i] = nil
+		if err := root.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// snapshotLayers returns a consistent view of the layers and the disk roots
+// that confine them. Safe to call concurrently with ReplaceLayer and Close.
+func (o *OverlayFS) snapshotLayers() []layerView {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+
+	view := make([]layerView, len(o.layers))
+	for i, l := range o.layers {
+		view[i] = layerView{fsys: l}
+		if i < len(o.layerRoots) {
+			view[i].root = o.layerRoots[i]
+		}
+	}
+	return view
 }
 
 // LayerCount returns the number of active layers.
@@ -824,20 +920,26 @@ func (o *OverlayFS) resolveInfo(name string) (*Resolution, error) {
 	}
 
 	o.mu.RLock()
-	layers := make([]fs.FS, len(o.layers))
-	copy(layers, o.layers)
+	view := make([]layerView, len(o.layers))
+	for i, l := range o.layers {
+		view[i] = layerView{fsys: l}
+		if i < len(o.layerRoots) {
+			view[i].root = o.layerRoots[i]
+		}
+	}
 	names := make([]string, len(o.layerNames))
 	copy(names, o.layerNames)
 	o.mu.RUnlock()
 
-	for i := 0; i < len(layers); i++ {
-		f, err := layers[i].Open(name)
+	for i := 0; i < len(view); i++ {
+		f, err := view[i].fsys.Open(name)
 		if err == nil {
-			// S1: Check symlink escape for disk layers
-			if i < len(o.layerMeta) && o.layerMeta[i].isDisk {
-				if symlinkErr := checkSymlinkSafe(o.layerMeta[i].rootPath, name); symlinkErr != nil {
+			// The os.Root behind a disk layer already confined this open to the
+			// layer root, so the only check left is the .git policy.
+			if view[i].root != nil {
+				if gitErr := checkGitSafe(view[i].root, name); gitErr != nil {
 					_ = f.Close()
-					return nil, symlinkErr
+					return nil, gitErr
 				}
 			}
 			_ = f.Close()
@@ -889,35 +991,104 @@ func readAll(f fs.File) ([]byte, error) {
 	return data, nil
 }
 
-// checkSymlinkSafe verifies the opened path hasn't escaped the layer root
-// via symlink. This is defense-in-depth for platforms without openat2/RESOLVE_BENEATH.
+// maxSymlinkFollows bounds symlink chasing inside a layer, mirroring the
+// kernel's own limit so a symlink loop fails closed instead of spinning.
+const maxSymlinkFollows = 40
+
+// errLayerPathDenied is the denial for a layer path that resolves somewhere the
+// overlay refuses to serve. It is surfaced as fs.ErrPermission (HTTP 403) and,
+// not being fs.ErrNotExist, never falls through to a lower layer.
+func errLayerPathDenied(name string) error {
+	return &fs.PathError{Op: "open", Path: name, Err: fs.ErrPermission}
+}
+
+// resolveWithinRoot returns the layer-relative path name resolves to inside
+// root, following symlinks. Every lookup goes through root, so an intermediate
+// result can never point outside the layer root: os.Root refuses absolute
+// targets and ".." escapes. That is what closes the symlink TOCTOU window —
+// containment is decided at open time by the kernel, not by a check that runs
+// after the fact.
+func resolveWithinRoot(root *os.Root, name string) (string, error) {
+	pending := strings.Split(name, "/")
+	resolved := ""
+	follows := 0
+
+	for len(pending) > 0 {
+		comp := pending[0]
+		pending = pending[1:]
+
+		switch comp {
+		case "", ".":
+			continue
+		case "..":
+			// Only reachable through a symlink target; fs.ValidPath rejects it
+			// in the request path. Walking above the root is an escape.
+			if resolved == "" {
+				return "", errLayerPathDenied(name)
+			}
+			if i := strings.LastIndexByte(resolved, '/'); i >= 0 {
+				resolved = resolved[:i]
+			} else {
+				resolved = ""
+			}
+			continue
+		}
+
+		next := comp
+		if resolved != "" {
+			next = resolved + "/" + comp
+		}
+		info, err := root.Lstat(next)
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&fs.ModeSymlink == 0 {
+			resolved = next
+			continue
+		}
+
+		follows++
+		if follows > maxSymlinkFollows {
+			return "", errLayerPathDenied(name)
+		}
+		target, err := root.Readlink(next)
+		if err != nil {
+			return "", err
+		}
+		if filepath.IsAbs(target) || path.IsAbs(target) {
+			return "", errLayerPathDenied(name)
+		}
+		pending = append(strings.Split(target, "/"), pending...)
+	}
+
+	if resolved == "" {
+		return ".", nil
+	}
+	return resolved, nil
+}
+
+// checkGitSafe enforces the .git rule: a path that resolves, inside the layer
+// root, into a .git directory is refused. Content layers are git clones, and
+// .git/config can hold the remote URL, so a symlink committed to the content
+// repo (e.g. static/x -> ../.git/config) must not be able to publish it.
 //
-// It also refuses any path that is, or resolves to, something inside a .git
-// directory. Content layers are git clones, and .git/config can hold the
-// remote URL; a symlink committed to the content repo (e.g.
-// static/x -> ../.git/config) must not be able to publish it.
-func checkSymlinkSafe(root, name string) error {
-	if root == "" {
-		return nil // non-disk layer, skip check
-	}
-	if hasGitComponent(name) {
-		return &fs.PathError{Op: "open", Path: name, Err: fs.ErrPermission}
-	}
-	fullPath := filepath.Join(root, filepath.FromSlash(name))
-	resolved, err := filepath.EvalSymlinks(fullPath)
+// Escaping the layer root is no longer this function's job: disk layers are
+// served through os.Root, which cannot leave the root at all, and the .git
+// directory it can still reach is inside it.
+func checkGitSafe(root *os.Root, name string) error {
+	resolved, err := resolveWithinRoot(root, name)
 	if err != nil {
-		// Path doesn't exist in this layer — not a symlink issue, allow fallthrough
 		if errors.Is(err, fs.ErrNotExist) {
+			// Nothing at this path in this layer: let the layer report the miss
+			// so the overlay falls through as usual.
 			return nil
 		}
-		return err
+		// The path resolved somewhere we refuse to follow (or changed under us
+		// between the open and the check). Fail closed.
+		return errLayerPathDenied(name)
 	}
-	// Verify resolved path is still under root
-	if !strings.HasPrefix(resolved, root+string(filepath.Separator)) && resolved != root {
-		return &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
-	}
-	if rel, relErr := filepath.Rel(root, resolved); relErr == nil && hasGitComponent(filepath.ToSlash(rel)) {
-		return &fs.PathError{Op: "open", Path: name, Err: fs.ErrPermission}
+	if hasGitComponent(resolved) {
+		return errLayerPathDenied(name)
 	}
 	return nil
 }

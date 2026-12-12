@@ -104,6 +104,13 @@ func main() {
 		logger.Error("failed to create overlay filesystem", "error", err)
 		os.Exit(1)
 	}
+	// Disk layers hold directory handles for kernel-enforced confinement;
+	// release them when the process is winding down.
+	defer func() {
+		if closeErr := contentOverlay.Close(); closeErr != nil {
+			logger.Error("failed to close overlay filesystem", "error", closeErr)
+		}
+	}()
 	if _, metricsErr := contentOverlay.WithOptions(overlayfs.WithMetrics(prometheus.DefaultRegisterer)); metricsErr != nil {
 		logger.Warn("overlay FS metrics registration failed", "error", metricsErr)
 	}
@@ -117,6 +124,11 @@ func main() {
 			logger.Error("failed to create config overlay", "error", cfgErr)
 			os.Exit(1)
 		}
+		defer func() {
+			if closeErr := configOverlay.Close(); closeErr != nil {
+				logger.Error("failed to close config overlay filesystem", "error", closeErr)
+			}
+		}()
 		configFS = configOverlay
 	} else {
 		configFS = blogflow.Defaults
