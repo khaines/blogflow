@@ -33,6 +33,7 @@ This file maps each section of the design document template (`docs/engineering/d
 |--------|----------|-------|
 | 01 | `01-architecture-checklist.md` | Architecture patterns |
 | 02 | `02-microservice-implementation-checklist.md` | Microservice design |
+| 03 | `03-coding-conventions-checklist.md` | General coding conventions |
 | 03a | `03a-go-coding-standards.md` | Go coding standards |
 | 04 | `04-testing-checklist.md` | General testing |
 | 04a | `04a-unit-testing-checklist.md` | Unit testing |
@@ -46,7 +47,7 @@ This file maps each section of the design document template (`docs/engineering/d
 | 10 | `10-runtime-environment-checklist.md` | Runtime / containers / K8s |
 | 13 | `13-infrastructure-as-code-checklist.md` | Infrastructure as Code |
 
-> **Note**: Not all checklists listed above may exist yet. They will be created in a future phase. If a checklist file is not found, skip it and note the gap.
+> **Note**: Every checklist referenced above exists under `docs/engineering/checklists/` — see that directory's [README](../../../docs/engineering/checklists/README.md) for the index. IDs `06` and `12` are unused by design.
 
 ---
 
