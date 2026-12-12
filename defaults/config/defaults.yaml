@@ -24,6 +24,8 @@ theme:
 
 server:
   port: 8080
+  # Timeouts are Go durations and must be at least 1s. Zero or negative values
+  # mean "no timeout" in net/http and are rejected (slowloris protection).
   read_timeout: "5s"
   write_timeout: "10s"
   idle_timeout: "120s"

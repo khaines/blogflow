@@ -633,6 +633,94 @@ func TestValidate_ZeroTimeouts(t *testing.T) {
 	}
 }
 
+// --- #326: server timeouts below the 1s minimum are rejected ---
+
+func TestValidate_ServerTimeoutBelowMinimum(t *testing.T) {
+	fields := []struct {
+		name string
+		set  func(*Config, time.Duration)
+	}{
+		{"server.read_timeout", func(c *Config, d time.Duration) { c.Server.ReadTimeout = d }},
+		{"server.write_timeout", func(c *Config, d time.Duration) { c.Server.WriteTimeout = d }},
+		{"server.idle_timeout", func(c *Config, d time.Duration) { c.Server.IdleTimeout = d }},
+	}
+	values := []struct {
+		name  string
+		value time.Duration
+		// disabled marks values that http.Server would treat as "no limit".
+		disabled bool
+	}{
+		{"zero", 0, true},
+		{"negative", -5 * time.Second, true},
+		{"one nanosecond", time.Nanosecond, false},
+		{"sub-second", 500 * time.Millisecond, false},
+		{"just under one second", MinServerTimeout - time.Nanosecond, false},
+	}
+	for _, f := range fields {
+		for _, v := range values {
+			t.Run(f.name+"/"+v.name, func(t *testing.T) {
+				cfg := Default()
+				f.set(cfg, v.value)
+				err := Validate(cfg)
+				if err == nil {
+					t.Fatalf("expected validation error for %s = %s", f.name, v.value)
+				}
+				cfgErr, ok := err.(*ConfigError)
+				if !ok {
+					t.Fatalf("expected *ConfigError, got %T", err)
+				}
+				var found *FieldError
+				for i := range cfgErr.Errors {
+					if cfgErr.Errors[i].Field == f.name {
+						found = &cfgErr.Errors[i]
+						break
+					}
+				}
+				if found == nil {
+					t.Fatalf("expected %s field error, got: %v", f.name, err)
+				}
+				if !strings.Contains(found.Message, "at least 1s") {
+					t.Errorf("expected message to state the 1s minimum, got: %q", found.Message)
+				}
+				// The message must explain *why* for the disabling values; that is
+				// the security-relevant case.
+				hasSlowloris := strings.Contains(found.Message, "slowloris")
+				if v.disabled && !hasSlowloris {
+					t.Errorf("expected slowloris explanation for disabled timeout, got: %q", found.Message)
+				}
+				if !v.disabled && hasSlowloris {
+					t.Errorf("did not expect slowloris explanation for %s, got: %q", v.value, found.Message)
+				}
+			})
+		}
+	}
+}
+
+func TestValidate_ServerTimeoutAtOrAboveMinimum(t *testing.T) {
+	for _, d := range []time.Duration{MinServerTimeout, 2 * time.Second, 5 * time.Second, 10 * time.Second, 120 * time.Second} {
+		t.Run(d.String(), func(t *testing.T) {
+			cfg := Default()
+			cfg.Server.ReadTimeout = d
+			cfg.Server.WriteTimeout = d
+			cfg.Server.IdleTimeout = d
+			if err := Validate(cfg); err != nil {
+				t.Fatalf("expected %s to be accepted, got: %v", d, err)
+			}
+		})
+	}
+}
+
+func TestValidate_DefaultServerTimeoutsUnchanged(t *testing.T) {
+	cfg := Default()
+	if err := Validate(cfg); err != nil {
+		t.Fatalf("defaults must validate, got: %v", err)
+	}
+	if cfg.Server.ReadTimeout < MinServerTimeout || cfg.Server.WriteTimeout < MinServerTimeout || cfg.Server.IdleTimeout < MinServerTimeout {
+		t.Fatalf("defaults must respect MinServerTimeout: read=%s write=%s idle=%s",
+			cfg.Server.ReadTimeout, cfg.Server.WriteTimeout, cfg.Server.IdleTimeout)
+	}
+}
+
 // --- M1: field validation bounds ---
 
 func TestValidate_FieldBounds(t *testing.T) {
