@@ -27,6 +27,19 @@ server:
   read_timeout: "5s"
   write_timeout: "10s"
   idle_timeout: "120s"
+  # Content-Security-Policy source lists (env: BLOGFLOW_SERVER_CSP_IMG_SRC,
+  # BLOGFLOW_SERVER_CSP_FONT_SRC, BLOGFLOW_SERVER_CSP_STYLE_SRC — comma-separated).
+  # The defaults keep existing blogs working: images from any https host plus
+  # data: URIs, fonts from any https host, stylesheets from this origin only.
+  # Tighten them to stop third-party tracking beacons, e.g.:
+  #   img_src: ["'self'", "data:"]
+  #   font_src: ["'self'"]
+  # style_src only needs 'unsafe-inline' for a theme that ships inline <style>
+  # blocks; pages that render Mermaid diagrams get it automatically.
+  csp:
+    img_src: ["'self'", "https:", "data:"]
+    font_src: ["'self'", "https:"]
+    style_src: ["'self'"]
 
 cache:
   enabled: true

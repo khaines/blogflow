@@ -88,6 +88,35 @@ type ServerConfig struct {
 	TLSTerminated     bool          `yaml:"tls_terminated"`
 	HSTSMaxAge        int           `yaml:"hsts_max_age"`
 	TrustedProxyCIDRs []string      `yaml:"trusted_proxy_cidrs"`
+	// CSP holds the Content-Security-Policy source lists. Env overrides:
+	// BLOGFLOW_SERVER_CSP_IMG_SRC, BLOGFLOW_SERVER_CSP_FONT_SRC and
+	// BLOGFLOW_SERVER_CSP_STYLE_SRC (comma-separated).
+	CSP CSPConfig `yaml:"csp"`
+}
+
+// CSPConfig holds the Content-Security-Policy source lists BlogFlow sends in
+// the CSP response header. Each entry is one CSP source expression, for
+// example "'self'", "https:", "data:" or "https://images.example.com".
+//
+// The defaults are permissive enough to keep existing blogs working: images
+// may come from any https host (and data: URIs), fonts from any https host,
+// and stylesheets from this origin only. Operators who want to stop
+// third-party tracking beacons tighten these lists, e.g.
+//
+//	server:
+//	  csp:
+//	    img_src: ["'self'", "data:"]
+//	    font_src: ["'self'"]
+//
+// An empty list falls back to the default. style_src exists so themes that ship
+// inline <style> blocks can opt back into 'unsafe-inline' (the default theme
+// does not need it; pages that render Mermaid diagrams get it automatically).
+// The lists are read when the server is constructed — like tls_terminated and
+// hsts_max_age — so a change takes effect on restart.
+type CSPConfig struct {
+	ImgSrc   []string `yaml:"img_src"`
+	FontSrc  []string `yaml:"font_src"`
+	StyleSrc []string `yaml:"style_src"`
 }
 
 // EffectiveOpsPort returns the resolved internal ops/observability port,
@@ -203,6 +232,11 @@ func Default() *Config {
 			IdleTimeout:   120 * time.Second,
 			TLSTerminated: false,
 			HSTSMaxAge:    63072000, // 2 years
+			CSP: CSPConfig{
+				ImgSrc:   []string{"'self'", "https:", "data:"},
+				FontSrc:  []string{"'self'", "https:"},
+				StyleSrc: []string{"'self'"},
+			},
 		},
 		Cache: CacheConfig{
 			Enabled:    true,
@@ -247,6 +281,72 @@ func (c Config) LogValue() slog.Value {
 		r.Sync.Webhook.Secret = "[REDACTED]"
 	}
 	return slog.AnyValue(r)
+}
+
+const (
+	maxCSPSources     = 32
+	maxCSPSourceBytes = 256
+)
+
+// validateCSPSources validates the operator-configurable CSP source lists.
+// Each entry must be a single, syntactically safe source expression: the values
+// are concatenated into a response header, so an entry containing whitespace,
+// ';' or ',' could smuggle in an extra directive.
+func validateCSPSources(c CSPConfig) []FieldError {
+	var errs []FieldError
+	for _, list := range []struct {
+		field  string
+		values []string
+	}{
+		{"server.csp.img_src", c.ImgSrc},
+		{"server.csp.font_src", c.FontSrc},
+		{"server.csp.style_src", c.StyleSrc},
+	} {
+		if len(list.values) == 0 {
+			errs = append(errs, FieldError{
+				Field:   list.field,
+				Value:   list.values,
+				Message: "must not be empty — omit the key to use the default, or list sources such as 'self'",
+			})
+			continue
+		}
+		if len(list.values) > maxCSPSources {
+			errs = append(errs, FieldError{
+				Field:   list.field,
+				Value:   len(list.values),
+				Message: fmt.Sprintf("must contain at most %d sources", maxCSPSources),
+			})
+		}
+		for _, v := range list.values {
+			if !ValidCSPSource(v) {
+				errs = append(errs, FieldError{
+					Field:   list.field,
+					Value:   v,
+					Message: "must be one CSP source expression (e.g. 'self', https:, data:, https://images.example.com) with no whitespace, \";\" or \",\"",
+				})
+			}
+		}
+	}
+	return errs
+}
+
+// ValidCSPSource reports whether s is a single CSP source expression that is
+// safe to concatenate into the Content-Security-Policy header value. It rejects
+// anything that could terminate a directive (whitespace, ';') or split the
+// header (','), so the policy builder can also use it as a last line of defence.
+func ValidCSPSource(s string) bool {
+	if s == "" || len(s) > maxCSPSourceBytes {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case strings.ContainsRune(":/.-_*'%@~+", r):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // validateCIDROrIP checks that s is a valid IPv4 address, IPv6 address, or CIDR.

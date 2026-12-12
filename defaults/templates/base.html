@@ -3,8 +3,13 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta http-equiv="Content-Security-Policy"
-          content="default-src 'none'; script-src 'self'; object-src 'none'; connect-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; font-src 'self' https:; base-uri 'self'; form-action 'self'">
+    {{/* Content-Security-Policy is sent as an HTTP response header by the server
+         (internal/server/securityHeadersMiddleware). It is deliberately not
+         duplicated in a <meta> tag: a meta policy is enforced in addition to the
+         header (the intersection), so a stale copy here would silently re-block
+         inline styles on pages that legitimately need them, and cannot express
+         frame-ancestors or the operator's server.csp.* host lists. Tune the
+         policy with server.csp.* in site.yaml instead of editing markup. */}}
     <title>{{block "title" .}}{{.Site.Title}}{{end}}</title>
     <meta name="description" content="{{block "meta_description" .}}{{.Site.Description}}{{end}}">
     <meta property="og:title" content="{{block "og_title" .}}{{.Site.Title}}{{end}}">

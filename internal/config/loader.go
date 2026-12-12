@@ -438,6 +438,30 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 		c.Server.HSTSMaxAge = n
 		return nil
 	},
+	"BLOGFLOW_SERVER_CSP_IMG_SRC": func(c *Config, v string, _ *slog.Logger) error {
+		sources, err := splitCSPSources(v, "BLOGFLOW_SERVER_CSP_IMG_SRC")
+		if err != nil {
+			return err
+		}
+		c.Server.CSP.ImgSrc = sources
+		return nil
+	},
+	"BLOGFLOW_SERVER_CSP_FONT_SRC": func(c *Config, v string, _ *slog.Logger) error {
+		sources, err := splitCSPSources(v, "BLOGFLOW_SERVER_CSP_FONT_SRC")
+		if err != nil {
+			return err
+		}
+		c.Server.CSP.FontSrc = sources
+		return nil
+	},
+	"BLOGFLOW_SERVER_CSP_STYLE_SRC": func(c *Config, v string, _ *slog.Logger) error {
+		sources, err := splitCSPSources(v, "BLOGFLOW_SERVER_CSP_STYLE_SRC")
+		if err != nil {
+			return err
+		}
+		c.Server.CSP.StyleSrc = sources
+		return nil
+	},
 	"BLOGFLOW_SERVER_OPS_PORT": func(c *Config, v string, _ *slog.Logger) error {
 		n, err := strconv.Atoi(v)
 		if err != nil {
@@ -508,6 +532,23 @@ func applyEnvOverrides(cfg *Config, log *slog.Logger) ([]string, error) {
 	return applied, nil
 }
 
+// splitCSPSources parses a comma-separated CSP source list from an env var.
+// An empty result is an error rather than a silent fallback, so a typo in the
+// env var cannot quietly re-open the default (permissive) list.
+func splitCSPSources(v, name string) ([]string, error) {
+	parts := strings.Split(v, ",")
+	sources := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			sources = append(sources, s)
+		}
+	}
+	if len(sources) == 0 {
+		return nil, fmt.Errorf("env var %s resolved to no sources; omit it to use the default", name)
+	}
+	return sources, nil
+}
+
 // Package-level validation maps.
 var (
 	validStrategies    = map[string]bool{"watch": true, "webhook": true, "sidecar": true, "poll": true}
@@ -574,6 +615,12 @@ func Validate(cfg *Config) error {
 			Message: "requires server.ops_port (or the deprecated server.metrics_port) to be set (health & readiness are moved off the public port)",
 		})
 	}
+
+	// Server.CSP: each source list must be non-empty (when set) and every
+	// entry must be a syntactically safe CSP source expression. The values end
+	// up in a response header, so anything that could terminate a directive
+	// (whitespace, ';', ',') or split the header is rejected here.
+	errs = append(errs, validateCSPSources(cfg.Server.CSP)...)
 
 	// Server timeouts: must be > 0
 	if cfg.Server.ReadTimeout <= 0 {
