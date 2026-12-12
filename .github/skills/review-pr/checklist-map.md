@@ -2,6 +2,10 @@
 
 This file maps file patterns to engineering checklists so the `review-pr` skill knows which checklists to apply when reviewing a pull request. The skill reads this map, matches changed files against the patterns below, and loads the corresponding checklists from `docs/engineering/checklists/`.
 
+All checklists referenced below exist in this repository; the directory index is [`docs/engineering/checklists/README.md`](../../../docs/engineering/checklists/README.md). IDs `06` and `12` are intentionally unused — nothing in this repository references them.
+
+Paths in this map are matched against the repository as it is today. Rows that describe a surface the repository does not have (Terraform, Pulumi, an ADR directory) are marked so a reviewer does not hunt for a directory that will never match; update the row when the surface is introduced.
+
 ---
 
 ## Primary Mapping
@@ -12,7 +16,8 @@ This file maps file patterns to engineering checklists so the `review-pr` skill 
 | `*.go` | 03, 03a | All Go files get coding conventions + Go standards |
 | `*.go` (in `cmd/`, `internal/`) | 03, 03a, 02, 04 | Component code also gets microservice + testing checklists |
 | `*_test.go` | 03, 03a, 04, 04a | Unit test files get unit-testing checklist |
-| `*_integration_test.go`, `test/integration/**` | 03, 03a, 04, 04b | Integration tests get integration-testing checklist |
+| `scripts/e2e-test.sh`, `docker-compose*.yml` | 04, 04b, 10 | End-to-end suite and the compose stacks it drives — BlogFlow has no `test/integration/**` directory or `*_integration_test.go` files |
+| `cmd/blogflow/**` (startup, bootstrap, reload) | 03, 03a, 04, 04b, 01 | Process wiring is only exercised by the real binary, so integration testing applies |
 | `*.go` with logging calls | 03, 03a, 09a | Add logging checklist when log statements are present |
 | `*.go` with metrics instrumentation | 03, 03a, 09b | Add metrics checklist when metrics code is present |
 | `*.go` with tracing spans | 03, 03a, 09c | Add tracing checklist when tracing code is present |
@@ -25,9 +30,10 @@ This file maps file patterns to engineering checklists so the `review-pr` skill 
 | **Infrastructure** | | |
 | `Dockerfile*`, `docker-compose*` | 10, 05 | Container definitions: runtime env + container security |
 | `deploy/**` | 10 | Deployment manifests |
-| `**/helm/**` | 10 | Helm charts |
-| `**/*.tf`, `**/*.tfvars` | 10, 13 | Terraform files: runtime env + IaC |
-| `**/pulumi/**` | 10, 13 | Pulumi files: runtime env + IaC |
+| `deploy/helm/**` | 10, 13 | Helm chart: runtime env + IaC |
+| `deploy/azure/**` (Bicep) | 10, 13 | Azure Container Apps modules and parameters |
+| `**/*.tf`, `**/*.tfvars` | 10, 13 | Terraform files — **no Terraform in the repo today**; row applies when it is added |
+| `**/pulumi/**` | 10, 13 | Pulumi files — **no Pulumi in the repo today**; row applies when it is added |
 | **Auth / Security** | | |
 | `**/auth/**` | 05, 07 | **CRITICAL** — always apply security + privacy |
 | `**/security/**` | 05 | **CRITICAL** — always apply security |
@@ -42,12 +48,13 @@ This file maps file patterns to engineering checklists so the `review-pr` skill 
 | Above paths with tracing changes | 09, 09c | Add tracing checklist |
 | **Documentation** | | |
 | `**/*.md` | 11, markdown-style-guide | Any Markdown file in any directory gets documentation + style checklists |
+| `docs/engineering/design/**` | 01, 11, markdown-style-guide | Design documents: architecture review applies to the spec itself |
+| `docs/engineering/checklists/**` | 11, markdown-style-guide | Checklist edits — a checklist is a review contract, so it is reviewed as docs |
 | **Architecture** | | |
-| `docs/engineering/adr/*` | 01 | Architecture decision records |
+| `docs/engineering/adr/**` | 01 | Architecture decision records — the directory does not exist yet; rows above cover today's specs |
 | New component directories | 01, 02 | Architecture + microservice for new components |
 | **IaC** | | |
-| `**/terraform/**` | 13, 10 | IaC + runtime environment |
-| `**/pulumi/**` | 13, 10 | IaC + runtime environment |
+| `deploy/azure/**`, `deploy/helm/**` | 13, 10 | IaC + runtime environment |
 | **CI/CD** | | |
 | `.github/workflows/*` | 10, 05 | Runtime environment + security (secrets, permissions) |
 
@@ -74,7 +81,7 @@ This file maps file patterns to engineering checklists so the `review-pr` skill 
 | 13 | `13-infrastructure-as-code-checklist.md` | Infrastructure as Code |
 | — | `markdown-style-guide-checklist.md` | Markdown formatting |
 
-> **Note**: Not all checklists listed above may exist yet. They will be created in a future phase. If a checklist file is not found, skip it and note the gap in the review output.
+> **Note**: IDs `06` and `12` are not part of this scheme — no skill or document references them. If a future checklist needs one of those numbers, add it here and in `docs/engineering/checklists/README.md` in the same pull request.
 
 ---
 
