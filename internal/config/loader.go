@@ -203,6 +203,17 @@ func (l *Loader) Load() (*Config, error) {
 		"duration", time.Since(start),
 	)
 
+	// Log the effective timeout values operators would otherwise have to infer
+	// from the config they wrote (plus env overrides): validation guarantees
+	// each is at least MinServerTimeout. ReadHeaderTimeout is not configurable
+	// and stays fixed in the server package.
+	l.logger.Info("server timeouts effective",
+		"read_timeout", cfg.Server.ReadTimeout,
+		"write_timeout", cfg.Server.WriteTimeout,
+		"idle_timeout", cfg.Server.IdleTimeout,
+		"minimum", MinServerTimeout,
+	)
+
 	l.current.Store(cfg)
 	return cfg, nil
 }
@@ -575,26 +586,31 @@ func Validate(cfg *Config) error {
 		})
 	}
 
-	// Server timeouts: must be > 0
-	if cfg.Server.ReadTimeout <= 0 {
+	// Server timeouts: must be at least MinServerTimeout. A zero or negative
+	// value is how Go's http.Server spells "no timeout", which disables the
+	// limit entirely and allows slowloris-style connection exhaustion; a
+	// sub-second value is below any realistic request budget. Both are rejected
+	// rather than clamped, so the running server never silently differs from
+	// the configuration an operator wrote.
+	for _, tc := range []struct {
+		field string
+		value time.Duration
+	}{
+		{"server.read_timeout", cfg.Server.ReadTimeout},
+		{"server.write_timeout", cfg.Server.WriteTimeout},
+		{"server.idle_timeout", cfg.Server.IdleTimeout},
+	} {
+		if tc.value >= MinServerTimeout {
+			continue
+		}
+		msg := fmt.Sprintf("must be at least %s (got %s)", MinServerTimeout, tc.value)
+		if tc.value <= 0 {
+			msg += "; a zero or negative timeout disables the limit and allows slowloris-style connection exhaustion"
+		}
 		errs = append(errs, FieldError{
-			Field:   "server.read_timeout",
-			Value:   cfg.Server.ReadTimeout,
-			Message: "must be greater than 0",
-		})
-	}
-	if cfg.Server.WriteTimeout <= 0 {
-		errs = append(errs, FieldError{
-			Field:   "server.write_timeout",
-			Value:   cfg.Server.WriteTimeout,
-			Message: "must be greater than 0",
-		})
-	}
-	if cfg.Server.IdleTimeout <= 0 {
-		errs = append(errs, FieldError{
-			Field:   "server.idle_timeout",
-			Value:   cfg.Server.IdleTimeout,
-			Message: "must be greater than 0",
+			Field:   tc.field,
+			Value:   tc.value,
+			Message: msg,
 		})
 	}
 

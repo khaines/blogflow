@@ -5,6 +5,7 @@
 ### Security
 
 * [BUGFIX] Go: require Go 1.27.5 (`go 1.27.5` in go.mod) and `golang.org/x/net` v0.64.0. Clears the reachable standard-library and x/net vulnerabilities flagged by `govulncheck` (GO-2026-7037, GO-2026-7038 and friends, GO-2026-7051, GO-2026-7052). The builder image is re-pinned to `golang:1.27.5-bookworm` by digest. #358
+* [BUGFIX] Config: `server.read_timeout`, `server.write_timeout` and `server.idle_timeout` now have a 1s minimum. Zero and negative values (how `net/http` spells "no timeout", which allows slowloris-style connection exhaustion) stay rejected, and sub-second values — previously accepted — are rejected too, with an error that names the field, the value and the minimum. Timeouts are validated before the server is built, from both `site.yaml` and `BLOGFLOW_SERVER_*_TIMEOUT` env overrides, and the effective values are logged at startup. `ReadHeaderTimeout` is unchanged (fixed at 5s). #326
 
 ## 0.5.1 / 2026-10-31
 

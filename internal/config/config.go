@@ -90,6 +90,17 @@ type ServerConfig struct {
 	TrustedProxyCIDRs []string      `yaml:"trusted_proxy_cidrs"`
 }
 
+// MinServerTimeout is the smallest value accepted for server.read_timeout,
+// server.write_timeout and server.idle_timeout.
+//
+// Go's http.Server treats a zero or negative timeout as "no limit", so those
+// values disable the corresponding connection limit and enable slowloris-style
+// connection exhaustion. Values below this floor are rejected by Validate
+// rather than silently clamped: clamping would run the server with a
+// configuration different from the one the operator wrote, while rejection
+// fails fast and says exactly what the minimum is.
+const MinServerTimeout = 1 * time.Second
+
 // EffectiveOpsPort returns the resolved internal ops/observability port,
 // preferring OpsPort and falling back to the deprecated MetricsPort alias.
 // A return value of 0 means no dedicated ops port is configured (ops

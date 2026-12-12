@@ -78,6 +78,8 @@ siteConfig:
     # ops_port: 9090
     # -- metrics_port is a deprecated alias for ops_port
     # metrics_port: 9090
+    # Timeouts must be Go durations of at least 1s. Zero or negative
+    # values disable the limit in net/http and are rejected at startup.
     read_timeout: 5s
     write_timeout: 10s
     idle_timeout: 120s

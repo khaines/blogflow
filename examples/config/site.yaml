@@ -70,9 +70,9 @@ server:
                               # directly, so liveness/readiness keep working while the
                               # public internet cannot reach or flood these endpoints.
                               # Override: BLOGFLOW_SERVER_PRIVATE_HEALTH
-  read_timeout: "5s"          # Max time to read request (Go duration)
-  write_timeout: "10s"        # Max time to write response
-  idle_timeout: "120s"        # Max time for idle keep-alive connections
+  read_timeout: "5s"          # Max time to read request (Go duration, min 1s)
+  write_timeout: "10s"        # Max time to write response (min 1s)
+  idle_timeout: "120s"        # Max time for idle keep-alive connections (min 1s)
   # tls_terminated: false     # Set to true when behind a TLS-terminating reverse proxy
                               # to enable Strict-Transport-Security (HSTS) header.
                               # Override: BLOGFLOW_SERVER_TLS_TERMINATED

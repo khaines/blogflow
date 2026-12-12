@@ -226,3 +226,67 @@ func TestLoad_NoDeprecationWarningWhenOpsPortAlsoSet(t *testing.T) {
 		t.Errorf("did not expect deprecation warning when ops_port is set, got:\n%s", out)
 	}
 }
+
+// The effective server timeouts (after YAML + env overrides) are logged at
+// startup so operators can see exactly what http.Server will enforce. #326
+func TestLoad_LogsEffectiveServerTimeouts(t *testing.T) {
+	var buf bytes.Buffer
+	logger := testLogger(&buf)
+
+	fsys := fstest.MapFS{
+		"site.yaml": &fstest.MapFile{
+			Data: []byte("server:\n  read_timeout: \"6s\"\n  write_timeout: \"11s\"\n  idle_timeout: \"90s\"\n"),
+		},
+	}
+	loader := NewLoader(fsys, WithLogger(logger))
+	if _, err := loader.Load(); err != nil {
+		t.Fatalf("Load() error: %v", err)
+	}
+
+	out := buf.String()
+	if !strings.Contains(out, "server timeouts effective") {
+		t.Fatalf("expected 'server timeouts effective' log, got:\n%s", out)
+	}
+	for _, want := range []string{"read_timeout=6s", "write_timeout=11s", "idle_timeout=1m30s", "minimum=1s"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %q in log, got:\n%s", want, out)
+		}
+	}
+}
+
+// Defaults are logged too, when no site.yaml is present.
+func TestLoad_LogsEffectiveServerTimeouts_Defaults(t *testing.T) {
+	var buf bytes.Buffer
+	loader := NewLoader(fstest.MapFS{}, WithLogger(testLogger(&buf)))
+	if _, err := loader.Load(); err != nil {
+		t.Fatalf("Load() error: %v", err)
+	}
+	out := buf.String()
+	for _, want := range []string{"read_timeout=5s", "write_timeout=10s", "idle_timeout=2m0s"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %q in log, got:\n%s", want, out)
+		}
+	}
+}
+
+// A timeout below the minimum is rejected at load time over the YAML path, and
+// the rejection is logged.
+func TestLoad_RejectsSubSecondTimeoutFromYAML(t *testing.T) {
+	var buf bytes.Buffer
+	fsys := fstest.MapFS{
+		"site.yaml": &fstest.MapFile{
+			Data: []byte("server:\n  read_timeout: \"100ms\"\n"),
+		},
+	}
+	loader := NewLoader(fsys, WithLogger(testLogger(&buf)))
+	_, err := loader.Load()
+	if err == nil {
+		t.Fatal("expected Load() to reject read_timeout: 100ms")
+	}
+	if !strings.Contains(err.Error(), "server.read_timeout") {
+		t.Errorf("expected error to name server.read_timeout, got: %v", err)
+	}
+	if !strings.Contains(buf.String(), "config validation failed") {
+		t.Errorf("expected 'config validation failed' log, got:\n%s", buf.String())
+	}
+}
