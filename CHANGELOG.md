@@ -4,6 +4,7 @@
 
 ### Security
 
+* [BUGFIX] CI: Publish and Release build the image locally and scan it with Trivy before logging in or pushing, so a failed `CRITICAL,HIGH` scan no longer leaves a vulnerable `:main`, `:latest` or semver tag published; the kubeconform download is verified against a pinned SHA256 and the release `CHECKSUMS` asset instead of being piped straight into `tar`; `deploy.yml` passes `workflow_run.head_sha` through `env:` rather than interpolating it into a shell line; and the committed `.claude/settings.local.json` allowlist (`Edit(*)`, `Bash(git *)`, …) is removed from git and gitignored. #362
 * [BUGFIX] Go: require Go 1.27.5 (`go 1.27.5` in go.mod) and `golang.org/x/net` v0.64.0. Clears the reachable standard-library and x/net vulnerabilities flagged by `govulncheck` (GO-2026-7037, GO-2026-7038 and friends, GO-2026-7051, GO-2026-7052). The builder image is re-pinned to `golang:1.27.5-bookworm` by digest. #358
 
 ## 0.5.1 / 2026-10-31
@@ -21,6 +22,7 @@ Security and maintenance release. Everyone running v0.5.0 should upgrade: it was
 
 ### Changes
 
+* [CHANGE] CI: Publish and Release now build twice — once locally (`linux/amd64`, GHA layer cache) to gate on the Trivy scan, then once multi-platform (`linux/amd64,linux/arm64`) to push, reusing the cached layers. #362
 * [CHANGE] Metrics: `blogflow_http_requests_total` and the request-duration histogram now report non-standard HTTP methods as `method="OTHER"`. #309
 * [CHANGE] Go: move to Go 1.27 (Go 1.27 in CI and the `golang:1.27-bookworm` build image), since raised to Go 1.27.3 by #341. #297 #308
 * [ENHANCEMENT] CI: add a `govulncheck` job to pull-request CI, required before the Docker build. #341
