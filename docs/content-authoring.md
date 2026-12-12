@@ -650,6 +650,8 @@ All environment variables use the `BLOGFLOW_` prefix:
 | `BLOGFLOW_SERVER_IDLE_TIMEOUT`     | `server.idle_timeout`        | duration |
 | `BLOGFLOW_CACHE_ENABLED`           | `cache.enabled`              | bool     |
 | `BLOGFLOW_SYNC_STRATEGY`           | `sync.strategy`              | string   |
+| `BLOGFLOW_SYNC_REPO`               | `sync.repo`                  | string   |
+| `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO`| `sync.allow_insecure_repo`   | bool     |
 | `BLOGFLOW_WEBHOOK_SECRET`          | `sync.webhook.secret`        | string   |
 | `BLOGFLOW_SYNC_WEBHOOK_RATE_LIMIT` | `sync.webhook.rate_limit`    | int      |
 | `BLOGFLOW_FEED_TYPE`               | `feed.type`                  | string   |
@@ -662,6 +664,10 @@ BlogFlow enforces strict secret hygiene:
   `BLOGFLOW_WEBHOOK_SECRET` environment variable. Never place secrets in
   `site.yaml`.
 - **Git tokens**: Use environment variables or mounted secrets (Kubernetes).
+- **Repo transport**: `sync.repo` only accepts encrypted transports
+  (`https://`, `ssh://`, scp-style `user@host:path`). Plaintext `http://`
+  and local paths need `sync.allow_insecure_repo: true` for development, and
+  are still refused when a git token is configured.
 - **YAML scanning**: BlogFlow scans YAML files for common secret patterns
   (tokens, keys, passwords) and rejects them before parsing.
 - **YAML safety**: Anchor/alias constructs are rejected to prevent

@@ -139,6 +139,12 @@ func main() {
 	if *contentRepo != "" || *contentBranch != "" {
 		cfgCopy := *cfg
 		if *contentRepo != "" {
+			// The flag overrides the config file after validation ran, so its
+			// value needs the same transport allowlist as sync.repo (issue #322).
+			if repoErr := config.ValidateRepoURL("content-repo", *contentRepo, cfgCopy.Sync.AllowInsecureRepo); repoErr != nil {
+				logger.Error("invalid --content-repo value", "error", repoErr)
+				os.Exit(1)
+			}
 			cfgCopy.Sync.Repo = *contentRepo
 		}
 		if *contentBranch != "" {

@@ -110,13 +110,23 @@ type CacheConfig struct {
 
 // SyncConfig holds content sync strategy settings.
 type SyncConfig struct {
-	Strategy     string        `yaml:"strategy"`
-	Repo         string        `yaml:"repo"`
-	Branch       string        `yaml:"branch"`
-	CloneDepth   int           `yaml:"clone_depth"`   // git clone/pull depth; default 1, recommended 10
-	PollInterval string        `yaml:"poll_interval"` // Go duration (e.g. "5m"); empty = disabled
-	SparseDirs   []string      `yaml:"sparse_dirs"`   // limit checkout to these dirs; empty = full checkout
-	Webhook      WebhookConfig `yaml:"webhook"`
+	Strategy string `yaml:"strategy"`
+	// Repo is the content repository. Only encrypted transports are accepted
+	// by default: https://, ssh:// and the scheme-less scp-style
+	// user@host:path. Plaintext (http://, git://) and local sources (file://,
+	// bare filesystem paths) require AllowInsecureRepo and are refused
+	// outright when they embed credentials or BLOGFLOW_GIT_TOKEN is set.
+	Repo         string   `yaml:"repo"`
+	Branch       string   `yaml:"branch"`
+	CloneDepth   int      `yaml:"clone_depth"`   // git clone/pull depth; default 1, recommended 10
+	PollInterval string   `yaml:"poll_interval"` // Go duration (e.g. "5m"); empty = disabled
+	SparseDirs   []string `yaml:"sparse_dirs"`   // limit checkout to these dirs; empty = full checkout
+	// AllowInsecureRepo, when true, permits plaintext (http://, git://) and
+	// local (file://, bare path) repo sources for development. It does NOT
+	// permit sending credentials over a plaintext transport.
+	// Env: BLOGFLOW_SYNC_ALLOW_INSECURE_REPO. Default false.
+	AllowInsecureRepo bool          `yaml:"allow_insecure_repo"`
+	Webhook           WebhookConfig `yaml:"webhook"`
 }
 
 // WebhookConfig holds webhook receiver settings.
