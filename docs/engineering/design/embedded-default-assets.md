@@ -346,6 +346,7 @@ var Defaults fs.FS
 **Static asset safety:**
 - `main.css` is authored in plain CSS — no preprocessor, no build step, no supply chain risk from npm/node tooling.
 - `favicon.svg` is a simple inline SVG. SVG is validated to contain no `<script>` elements or event handlers.
+- Vendored third-party JavaScript (`mermaid.min.js`) is pinned by a manifest beside the bundle that records the upstream version and the SHA-256/size of every vendored file; `go test ./...` recomputes the digests against the embedded bytes, and a scheduled workflow reports when upstream publishes a newer release. See [vendored-assets.md](vendored-assets.md).
 
 **Default content safety:**
 - `about.md` is plain markdown with standard front matter. The content pipeline's goldmark configuration disables raw HTML in markdown by default, so even if the about page contained HTML, it would be escaped.
