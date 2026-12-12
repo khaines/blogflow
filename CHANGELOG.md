@@ -4,7 +4,12 @@
 
 ### Security
 
+* [BUGFIX] Server: inbound `X-Request-Id`, W3C trace context (`traceparent`/`tracestate`) and OTel `baggage` are adopted only when the direct peer is a trusted proxy (`server.trusted_proxy_cidrs`); from any other peer they are discarded, so a fresh request ID is generated and a new root span started. Previously any anonymous client could choose the `request_id` and `trace_id` that appear in logs, parent BlogFlow spans to an arbitrary trace and inject baggage into spans and outbound calls (otelhttp now runs with a trust-aware `WithPublicEndpointFn`, and the headers are stripped ahead of it). With `trusted_proxy_cidrs` unset, nothing inbound is trusted and local tracing works from the server's own root span. #323
 * [BUGFIX] Go: require Go 1.27.5 (`go 1.27.5` in go.mod) and `golang.org/x/net` v0.64.0. Clears the reachable standard-library and x/net vulnerabilities flagged by `govulncheck` (GO-2026-7037, GO-2026-7038 and friends, GO-2026-7051, GO-2026-7052). The builder image is re-pinned to `golang:1.27.5-bookworm` by digest. #358
+
+### Changes
+
+* [CHANGE] Server: a client-supplied `X-Request-Id` is no longer echoed back unless the request arrives from a `server.trusted_proxy_cidrs` peer. Reverse proxies that forward a request ID should be listed in `trusted_proxy_cidrs`; deployments that do not set it now always see a server-generated UUID v4. #323
 
 ## 0.5.1 / 2026-10-31
 

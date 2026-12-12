@@ -81,13 +81,19 @@ type ServerConfig struct {
 	// deprecated MetricsPort alias) to be set. Use this so orchestrator probes
 	// (which reach the container port directly) keep working while the public
 	// internet cannot reach or flood these endpoints.
-	PrivateHealth     bool          `yaml:"private_health"`
-	ReadTimeout       time.Duration `yaml:"read_timeout"`
-	WriteTimeout      time.Duration `yaml:"write_timeout"`
-	IdleTimeout       time.Duration `yaml:"idle_timeout"`
-	TLSTerminated     bool          `yaml:"tls_terminated"`
-	HSTSMaxAge        int           `yaml:"hsts_max_age"`
-	TrustedProxyCIDRs []string      `yaml:"trusted_proxy_cidrs"`
+	PrivateHealth bool          `yaml:"private_health"`
+	ReadTimeout   time.Duration `yaml:"read_timeout"`
+	WriteTimeout  time.Duration `yaml:"write_timeout"`
+	IdleTimeout   time.Duration `yaml:"idle_timeout"`
+	TLSTerminated bool          `yaml:"tls_terminated"`
+	HSTSMaxAge    int           `yaml:"hsts_max_age"`
+	// TrustedProxyCIDRs lists the proxies (IP or CIDR, IPv4 or IPv6) whose
+	// forwarded headers are believed. It is the trust boundary for the
+	// client IP (X-Forwarded-For / X-Real-IP) and for caller-supplied
+	// correlation state: an inbound X-Request-Id, traceparent/tracestate and
+	// baggage are honoured only when the direct peer is in this list.
+	// Configured in site.yaml only (no environment override).
+	TrustedProxyCIDRs []string `yaml:"trusted_proxy_cidrs"`
 }
 
 // EffectiveOpsPort returns the resolved internal ops/observability port,
