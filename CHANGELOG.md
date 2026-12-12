@@ -4,6 +4,8 @@
 
 ### Security
 
+* [BUGFIX] content: link and image destinations are now checked for dangerous URL schemes *after* HTML character references and percent escapes are decoded. `isSafeURL` previously inspected the destination exactly as written, so `javascript&#58;alert(1)` contained no literal `:` and passed as a relative URL. goldmark's own dangerous-URL filter masks this in the default safe mode, but it produced `href="javascript:alert(1)"` under raw-HTML rendering, so the sanitizer no longer depends on it. Decoding runs up to three nested passes and also applies the tab/CR/LF stripping and backslash-to-slash conversion browsers perform, so numeric and named entity references, single- and double-percent-encoded colons, and entity-obfuscated protocol-relative (`&#47;&#47;host`) destinations are all rejected. #316
+* [BUGFIX] content: the scanner stats each markdown file and skips oversized ones with a warning before reading them, instead of reading the whole file and only then hitting the 10 MiB render cap. The read is additionally bounded by `io.LimitReader` for filesystems whose metadata cannot be trusted (or a file that grows between stat and open). A committed multi-gigabyte post now costs one `stat` per scan instead of an out-of-memory kill on every reload. #324
 * [BUGFIX] Go: require Go 1.27.5 (`go 1.27.5` in go.mod) and `golang.org/x/net` v0.64.0. Clears the reachable standard-library and x/net vulnerabilities flagged by `govulncheck` (GO-2026-7037, GO-2026-7038 and friends, GO-2026-7051, GO-2026-7052). The builder image is re-pinned to `golang:1.27.5-bookworm` by digest. #358
 
 ## 0.5.1 / 2026-10-31
