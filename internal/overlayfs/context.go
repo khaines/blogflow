@@ -195,6 +195,11 @@ func (c *ContextOverlayFS) ReplaceLayer(layerIndex int, newFS fs.FS) error {
 	return c.inner.ReplaceLayer(layerIndex, newFS)
 }
 
+// RelinkLayer delegates to the inner OverlayFS.
+func (c *ContextOverlayFS) RelinkLayer(name string) error {
+	return c.inner.RelinkLayer(name)
+}
+
 // checkPath validates the path and logs a WARN on traversal attempts.
 func (c *ContextOverlayFS) checkPath(ctx context.Context, op, name string) error {
 	if fs.ValidPath(name) {

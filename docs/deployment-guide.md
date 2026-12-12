@@ -159,7 +159,13 @@ sidecar container polls the git remote on a configurable interval (default
 60 s). When new commits are found, it clones them into a new directory and
 atomically swaps a symlink to point at the new content. BlogFlow's `sidecar`
 strategy watches `/data/content` with fsnotify and detects the symlink
-Create/Remove/Rename events, then triggers a debounced content reload.
+Create/Remove/Rename events, then re-resolves the content path, re-points the
+content layer at the worktree the symlink now refers to, and triggers a
+debounced content reload. Re-resolution happens on every swap because the
+`content` layer is otherwise pinned to the worktree resolved at startup — the
+one git-sync deletes once the new worktree is published. If the link cannot be
+resolved when the event is handled (a swap observed halfway through), the
+reload is skipped and the previous worktree keeps serving until the next swap.
 
 **Why choose this pattern:**
 - No inbound webhook needed — ideal for restricted networks or air-gapped clusters

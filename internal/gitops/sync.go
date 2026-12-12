@@ -14,6 +14,12 @@ import (
 // ContentReloader is called when content changes are detected.
 type ContentReloader func() error
 
+// ContentRelinker re-points the content layer at the directory a swapped
+// symlink now resolves to. Strategies that only observe a path swap (git-sync
+// sidecar mode) call it before ContentReloader so the rescan reads the new
+// worktree instead of the one resolved at startup.
+type ContentRelinker func() error
+
 // Strategy defines the interface for content sync mechanisms.
 type Strategy interface {
 	// Start begins watching/listening for content changes.

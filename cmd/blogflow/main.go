@@ -224,6 +224,17 @@ func main() {
 		ws.SetDirs(*contentPath)
 	}
 
+	// Wire up the sidecar strategy. git-sync publishes a new worktree by
+	// swapping a symlink, so the content layer must be re-resolved before each
+	// reload — otherwise the overlay keeps serving the worktree that existed at
+	// startup (the one git-sync is about to delete).
+	if sc, ok := syncStrategy.(*gitops.SidecarStrategy); ok {
+		if cp := *contentPath; cp != "" {
+			sc.SetDir(cp)
+			sc.SetRelinker(func() error { return contentOverlay.RelinkLayer("content") })
+		}
+	}
+
 	// Wire up puller for poll sync (reuse bootstrap's Puller to avoid duplicate auth)
 	if ps, ok := syncStrategy.(*gitops.PollStrategy); ok && cfg.Sync.Repo != "" {
 		if bootstrapPuller != nil {

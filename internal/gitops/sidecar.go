@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -14,9 +16,11 @@ const defaultSidecarDir = "/data/content"
 
 // SidecarStrategy watches for git-sync sidecar symlink swaps.
 // git-sync atomically swaps a symlink in a shared volume; this strategy
-// detects those swaps via fsnotify and triggers a content reload.
+// detects those swaps via fsnotify, re-resolves the content layer, and triggers
+// a content reload.
 type SidecarStrategy struct {
 	reloader ContentReloader
+	relinker ContentRelinker
 	logger   *slog.Logger
 	dir      string
 	debounce time.Duration
@@ -43,6 +47,12 @@ func NewSidecarStrategy(reloader ContentReloader, logger *slog.Logger) *SidecarS
 // Must be called before Start.
 func (w *SidecarStrategy) SetDir(dir string) { w.dir = dir }
 
+// SetRelinker configures the callback that re-points the content layer at the
+// worktree the swap now refers to. It runs before every reload so the rescan
+// sees the new worktree; when it is not set the strategy only reloads.
+// Must be called before Start.
+func (w *SidecarStrategy) SetRelinker(relinker ContentRelinker) { w.relinker = relinker }
+
 // Start begins watching for sidecar symlink swaps.
 // It returns promptly; background work runs in a separate goroutine.
 func (w *SidecarStrategy) Start(ctx context.Context) error {
@@ -62,9 +72,11 @@ func (w *SidecarStrategy) Start(ctx context.Context) error {
 		return fmt.Errorf("gitops: create sidecar watcher: %w", err)
 	}
 
-	if err := watcher.Add(w.dir); err != nil {
-		_ = watcher.Close()
-		return fmt.Errorf("gitops: sidecar watch %q: %w", w.dir, err)
+	for _, dir := range watchRoots(w.dir) {
+		if addErr := watcher.Add(dir); addErr != nil {
+			_ = watcher.Close()
+			return fmt.Errorf("gitops: sidecar watch %q: %w", dir, addErr)
+		}
 	}
 
 	w.watcher = watcher
@@ -72,6 +84,26 @@ func (w *SidecarStrategy) Start(ctx context.Context) error {
 	w.logger.Info("sidecar strategy started", "dir", w.dir)
 	go w.loop(ctx)
 	return nil
+}
+
+// watchRoots returns the directories to watch for a symlink swap at dir.
+//
+// git-sync swaps the link by creating it under a temporary name and renaming
+// it over the destination, so the events land in the directory that holds the
+// link — not in the worktree the link currently resolves to. When dir is itself
+// a symlink (the usual case: a stable content path pointing at the newest
+// worktree), watching dir alone would watch the old worktree and never observe
+// the swap, so the parent directory is watched as well.
+func watchRoots(dir string) []string {
+	roots := []string{dir}
+	info, err := os.Lstat(dir)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return roots
+	}
+	if parent := filepath.Dir(filepath.Clean(dir)); parent != dir {
+		roots = append(roots, parent)
+	}
+	return roots
 }
 
 // Stop gracefully shuts down the sidecar watcher.
@@ -155,11 +187,26 @@ func (w *SidecarStrategy) loop(ctx context.Context) {
 
 		case <-timerC:
 			w.logger.Info("symlink swap detected, reloading content")
-			if err := w.reloader(); err != nil {
-				w.logger.Error("content reload failed", "err", err)
-			}
+			w.reload()
 			timer = nil
 			timerC = nil
 		}
+	}
+}
+
+// reload re-points the content layer at the swapped-to worktree and then
+// reloads, skipping the reload when the link cannot be re-resolved: the swap
+// may be observed halfway through, and re-indexing a layer we could not
+// re-point would publish the worktree git-sync is about to delete.
+func (w *SidecarStrategy) reload() {
+	if w.relinker != nil {
+		if err := w.relinker(); err != nil {
+			w.logger.Error("content layer relink failed; keeping previous content", "err", err)
+			return
+		}
+		w.logger.Info("content layer re-resolved after symlink swap")
+	}
+	if err := w.reloader(); err != nil {
+		w.logger.Error("content reload failed", "err", err)
 	}
 }
