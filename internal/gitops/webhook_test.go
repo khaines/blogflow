@@ -187,8 +187,11 @@ func TestWebhookHandler_WrongBranch(t *testing.T) {
 		t.Fatalf("got %d, want %d", rec.Code, http.StatusAccepted)
 	}
 
-	if rec.Header().Get("X-Blogflow-Branch-Skipped") == "" {
-		t.Error("expected X-Blogflow-Branch-Skipped header")
+	if rec.Header().Get("X-Blogflow-Branch-Skipped") != "" {
+		t.Error("the payload ref must not be echoed back in a response header")
+	}
+	if strings.Contains(rec.Body.String(), "develop") {
+		t.Errorf("the payload ref must not be echoed back in the body, got: %q", rec.Body.String())
 	}
 
 	if called.Load() {

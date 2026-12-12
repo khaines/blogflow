@@ -354,7 +354,7 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 		c.Sync.Branch = v
 		return nil
 	},
-	"BLOGFLOW_WEBHOOK_SECRET": func(c *Config, v string, _ *slog.Logger) error {
+	WebhookSecretEnvVar: func(c *Config, v string, _ *slog.Logger) error {
 		c.Sync.Webhook.Secret = v
 		return nil
 	},
@@ -476,9 +476,29 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 	},
 }
 
+// WebhookSecretEnvVar is the environment variable that carries the webhook HMAC
+// secret. The file-based variant (WebhookSecretEnvVar + "_FILE") takes
+// precedence, so the secret can be mounted as a file instead of being visible
+// in /proc/<pid>/environ.
+const WebhookSecretEnvVar = "BLOGFLOW_WEBHOOK_SECRET" //nolint:gosec // G101: an env var name, not a credential
+
+// WebhookSecretFileEnvVar names a file to read the webhook secret from. It wins
+// over WebhookSecretEnvVar when both are set.
+const WebhookSecretFileEnvVar = WebhookSecretEnvVar + "_FILE"
+
 // secretEnvVars identifies env vars that should be redacted in logs.
 var secretEnvVars = map[string]bool{
-	"BLOGFLOW_WEBHOOK_SECRET": true,
+	WebhookSecretEnvVar: true,
+}
+
+// ReadWebhookSecret returns the webhook HMAC secret from the environment,
+// honouring the _FILE convention (WebhookSecretFileEnvVar wins over
+// WebhookSecretEnvVar). It returns ok=false when neither is set.
+//
+// The webhook path calls this for every delivery that presents a signature, so a
+// rotated secret file takes effect without a restart.
+func ReadWebhookSecret(logger *slog.Logger) (string, bool, error) {
+	return envfile.ReadEnvOrFile(WebhookSecretEnvVar, logger)
 }
 
 func applyEnvOverrides(cfg *Config, log *slog.Logger) ([]string, error) {

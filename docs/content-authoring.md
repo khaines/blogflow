@@ -606,7 +606,8 @@ sync:
   strategy: "watch"                  # string — "watch", "webhook", or "sidecar"
   webhook:
     path: "/api/webhook"             # string — webhook endpoint path
-    # secret: — NEVER set in YAML; use BLOGFLOW_WEBHOOK_SECRET env var
+    # secret: — NEVER set in YAML; use BLOGFLOW_WEBHOOK_SECRET_FILE (mounted
+    # 0400 file) or the BLOGFLOW_WEBHOOK_SECRET env var
     allowed_events:                  # []string — accepted GitHub event types
       - "push"
     branch_filter: "main"            # string — only sync pushes to this branch
@@ -651,6 +652,7 @@ All environment variables use the `BLOGFLOW_` prefix:
 | `BLOGFLOW_CACHE_ENABLED`           | `cache.enabled`              | bool     |
 | `BLOGFLOW_SYNC_STRATEGY`           | `sync.strategy`              | string   |
 | `BLOGFLOW_WEBHOOK_SECRET`          | `sync.webhook.secret`        | string   |
+| `BLOGFLOW_WEBHOOK_SECRET_FILE`     | `sync.webhook.secret` (read from this file; wins over the env var) | string |
 | `BLOGFLOW_SYNC_WEBHOOK_RATE_LIMIT` | `sync.webhook.rate_limit`    | int      |
 | `BLOGFLOW_FEED_TYPE`               | `feed.type`                  | string   |
 
@@ -659,8 +661,11 @@ All environment variables use the `BLOGFLOW_` prefix:
 BlogFlow enforces strict secret hygiene:
 
 - **Webhook secret** (`sync.webhook.secret`): Must be set via
-  `BLOGFLOW_WEBHOOK_SECRET` environment variable. Never place secrets in
-  `site.yaml`.
+  `BLOGFLOW_WEBHOOK_SECRET_FILE` (a mounted `0400` file, preferred — env vars are
+  readable via `/proc/<pid>/environ`) or the `BLOGFLOW_WEBHOOK_SECRET`
+  environment variable. Never place secrets in `site.yaml`. The secret is
+  re-read on every delivery, so writing a new value to the file rotates the HMAC
+  key without a restart.
 - **Git tokens**: Use environment variables or mounted secrets (Kubernetes).
 - **YAML scanning**: BlogFlow scans YAML files for common secret patterns
   (tokens, keys, passwords) and rejects them before parsing.

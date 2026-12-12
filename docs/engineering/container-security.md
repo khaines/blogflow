@@ -393,7 +393,8 @@ All other traffic — inbound and outbound — is **denied by default** when bot
 
 1. **Never store secrets in config files, images, or git repositories.**
 2. **Never bake secrets into the container image at build time.**
-3. **Use environment variables or Kubernetes Secrets at runtime.**
+3. **Prefer mounted secret files over environment variables**, which are
+   readable via `/proc/<pid>/environ` by anything sharing the PID namespace.
 
 ### Kubernetes Secrets
 
@@ -434,9 +435,37 @@ env:
         key: BLOGFLOW_WEBHOOK_SECRET
 ```
 
+Mount the webhook secret as a file and point BlogFlow at it (the `_FILE`
+convention from `internal/envfile`):
+
+```yaml
+volumes:
+  - name: webhook-secret
+    secret:
+      secretName: blogflow-secrets
+      defaultMode: 0400
+      items:
+        - key: BLOGFLOW_WEBHOOK_SECRET
+          path: webhook-secret
+containers:
+  - name: blogflow
+    env:
+      - name: BLOGFLOW_WEBHOOK_SECRET_FILE
+        value: /etc/blogflow/secrets/webhook-secret
+    volumeMounts:
+      - name: webhook-secret
+        mountPath: /etc/blogflow/secrets
+        readOnly: true
+```
+
+The secret is re-read on every delivery, so rotating the Secret (or rewriting
+the file) takes effect without a restart. Other secrets can be supplied the same
+way with their own `_FILE` variables.
+
 ### Recommendations
 
-- **Rotate secrets regularly** and redeploy pods to pick up new values.
+- **Rotate secrets regularly.** The webhook secret is re-read per delivery from
+  `BLOGFLOW_WEBHOOK_SECRET_FILE`; other secrets still need a redeploy.
 - **Use an external secrets operator** (e.g., External Secrets Operator, Sealed
   Secrets, or Vault Agent) to sync secrets from a vault into Kubernetes.
 - **Limit RBAC**: Only the BlogFlow service account should have `get` access to

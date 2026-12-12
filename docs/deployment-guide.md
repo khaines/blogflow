@@ -390,11 +390,10 @@ for the full Deployment):
           env:
             - name: BLOGFLOW_SYNC_STRATEGY
               value: "webhook"
-            - name: BLOGFLOW_WEBHOOK_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: blogflow-webhook-secret
-                  key: webhook-secret
+            # The secret is projected as a 0400 file and read through the
+            # _FILE variant, so it never appears in /proc/<pid>/environ.
+            - name: BLOGFLOW_WEBHOOK_SECRET_FILE
+              value: /etc/blogflow/secrets/webhook-secret
             - name: BLOGFLOW_GIT_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -458,7 +457,8 @@ cache:
 1. Go to your **content repository** → Settings → Webhooks → Add webhook.
 2. Set **Payload URL** to `https://blog.example.com/api/webhook`.
 3. Set **Content type** to `application/json`.
-4. Set **Secret** to the same value as `BLOGFLOW_WEBHOOK_SECRET`.
+4. Set **Secret** to the same value as the server's webhook secret
+   (`BLOGFLOW_WEBHOOK_SECRET_FILE` contents, or `BLOGFLOW_WEBHOOK_SECRET`).
 5. Under **Which events?**, select **Just the push event**.
 6. Save.
 
@@ -588,17 +588,45 @@ defaults to `AuthNone`.
   `forbidden_ip`, `missing_signature`,
   `invalid_signature`, `body_too_large`, `body_read_error`,
   `failure_budget_exceeded`, `verified_budget_exceeded`, `event_rejected`,
-  `invalid_payload`, `branch_skipped`, `reload_failed`).
+  `invalid_payload`, `branch_skipped`, `replayed_delivery`,
+  `secret_unavailable`, `reload_failed`).
   Alert on `failure_budget_exceeded` to see sustained forgery attempts that
   are no longer logged. Once a source is over its budget, its rejections
   (including `forbidden_ip`) are counted as `failure_budget_exceeded`
   instead, so `forbidden_ip` stops rising while that source floods.
 - Request body size is capped at 1 MB by default.
+- **Replay protection**: `X-GitHub-Delivery` values from signature-verified
+  deliveries are remembered for 10 minutes (bounded LRU of 2048 entries). A
+  repeat of the same delivery is answered `200 OK` ("duplicate delivery") and
+  counted as `replayed_delivery`, without triggering a reload — so GitHub's
+  automatic retries still settle while a captured signed request cannot be
+  replayed. Deliberate re-delivery from the GitHub UI more than 10 minutes after
+  the original is treated as a new delivery.
+- Branch-mismatch responses are `202 Accepted` with the body
+  `branch skipped (no action)`. The payload `ref` is no longer echoed in the
+  response (the `X-Blogflow-Branch-Skipped` header was removed).
+- **Settings reload without a restart**: `allowed_ips`, `allowed_events`,
+  `branch_filter` and `max_body_size` are read from the running configuration
+  for every delivery, and the secret is re-read from `BLOGFLOW_WEBHOOK_SECRET`
+  or `BLOGFLOW_WEBHOOK_SECRET_FILE` for every delivery. Rotating the secret file
+  therefore takes effect on the next delivery, which is what makes secret
+  rotation possible at all — the old secret would otherwise have to sign the
+  request that introduces the new one. `rate_limit` and the webhook `path`
+  remain startup-scoped. The secret is only read for requests that present a
+  well-formed `X-Hub-Signature-256`, so unsigned junk costs no file read. When a
+  configured secret file cannot be read, deliveries fail closed with `503`
+  (`secret_unavailable`) and GitHub retries them.
+- Reloads triggered by webhooks are serialised, and the content snapshot
+  generation is monotonic: an older reload can never overwrite a newer one.
 - Behind a reverse proxy, set `server.trusted_proxy_cidrs` so per-IP
   budgets and `allowed_ips` see the real client address (see
-  [Client IP resolution](#client-ip-resolution)).
-- The webhook secret must be set via `BLOGFLOW_WEBHOOK_SECRET` environment
-  variable — never in `site.yaml` (BlogFlow rejects YAML containing secrets).
+  [Client IP resolution](#client-ip-resolution)). When `allowed_ips` is set
+  while `trusted_proxy_cidrs` is empty, BlogFlow logs a startup WARN: all
+  callers appear to come from the proxy address, so the allowlist either blocks
+  GitHub or admits everyone and the per-IP budgets are shared.
+- The webhook secret must be set via `BLOGFLOW_WEBHOOK_SECRET_FILE` (preferred,
+  a mounted 0400 file) or the `BLOGFLOW_WEBHOOK_SECRET` environment variable —
+  never in `site.yaml` (BlogFlow rejects YAML containing secrets).
 - Consider restricting webhook ingress to [GitHub's webhook IP
   ranges](https://api.github.com/meta) via NetworkPolicy or ingress annotations.
 - Apply a NetworkPolicy restricting ingress to TCP 8080 from the ingress
@@ -913,7 +941,8 @@ Follow the same steps as [Pattern 3](#github-webhook-setup):
 1. Content repo → Settings → Webhooks → Add webhook.
 2. Payload URL: `https://blog.example.com/api/webhook`
 3. Content type: `application/json`
-4. Secret: same as `BLOGFLOW_WEBHOOK_SECRET`
+4. Secret: same as the server's webhook secret
+   (`BLOGFLOW_WEBHOOK_SECRET_FILE` contents, or `BLOGFLOW_WEBHOOK_SECRET`).
 5. Events: push only.
 
 ### Volume strategy
@@ -937,6 +966,7 @@ Set credentials via environment variables in `.env`:
 | `BLOGFLOW_GIT_TOKEN` | PAT or GitHub App token for private content repos |
 | `BLOGFLOW_GIT_SSH_KEY` | Path to SSH deploy key (mount into container) |
 | `BLOGFLOW_WEBHOOK_SECRET` | HMAC-SHA256 shared secret (min 32 chars) |
+| `BLOGFLOW_WEBHOOK_SECRET_FILE` | Path to a 0400 file holding that secret (preferred) |
 
 For SSH auth, mount the key into the container:
 
@@ -1352,10 +1382,16 @@ BlogFlow loads git authentication from environment variables at startup via
 
 ### Webhook secret
 
-- Set via `BLOGFLOW_WEBHOOK_SECRET` (environment variable only — never YAML).
+- Set `BLOGFLOW_WEBHOOK_SECRET_FILE` to a mounted file (0400) containing the
+  secret, or `BLOGFLOW_WEBHOOK_SECRET` to the value itself. `_FILE` wins when
+  both are set. Environment variables are readable via `/proc/<pid>/environ` by
+  anything sharing the PID namespace, so the file form is preferred.
 - Must be at least 32 characters.
 - Used for HMAC-SHA256 signature validation on incoming webhooks.
 - Must match the secret configured in GitHub's webhook settings.
+- The secret is re-read on every delivery: writing a new value to the mounted
+  file (or restarting the pod with a new Secret) rotates the HMAC key without
+  waiting for a config reload.
 
 ---
 
@@ -1367,6 +1403,7 @@ and feed options, see the inline comments in the config examples above.
 | Variable | Description | Default | Used by |
 |---|---|---|---|
 | `BLOGFLOW_SYNC_STRATEGY` | Sync strategy: `watch`, `webhook`, `sidecar` | `watch` | All patterns |
+| `BLOGFLOW_WEBHOOK_SECRET_FILE` | Path to a file containing the HMAC-SHA256 webhook secret (preferred: mount as 0400) | — | Webhook patterns (3, 4) |
 | `BLOGFLOW_WEBHOOK_SECRET` | HMAC-SHA256 webhook secret (≥ 32 bytes) | *(required for webhook)* | Webhook patterns (3, 4) |
 | `BLOGFLOW_GIT_TOKEN` | Git PAT or GitHub App token | — | Webhook patterns (3, 4) |
 | `BLOGFLOW_GIT_SSH_KEY` | Path to SSH private key file | — | Webhook patterns (3, 4) |
