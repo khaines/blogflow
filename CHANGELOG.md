@@ -2,6 +2,10 @@
 
 ## main / unreleased
 
+### Security
+
+* [BUGFIX] Go: require Go 1.27.5 (`go 1.27.5` in go.mod) and `golang.org/x/net` v0.64.0. Clears the reachable standard-library and x/net vulnerabilities flagged by `govulncheck` (GO-2026-7037, GO-2026-7038 and friends, GO-2026-7051, GO-2026-7052). The builder image is re-pinned to `golang:1.27.5-bookworm` by digest. #358
+
 ## 0.5.1 / 2026-10-31
 
 Security and maintenance release. Everyone running v0.5.0 should upgrade: it was built before the fixes below, including 13 reachable Go standard-library vulnerabilities and gRPC CVE-2026-84445.
