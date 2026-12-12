@@ -22,6 +22,9 @@ go.work.sum
 .DS_Store
 Thumbs.db
 
+# Claude Code local (per-developer) settings — never commit a shared allowlist
+.claude/settings.local.json
+
 # Environment
 .env
 .env.local

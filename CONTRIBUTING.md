@@ -294,6 +294,14 @@ Five reusable skills in `.github/skills/` automate common workflows:
 | `review-pr` | Structured PR review |
 | `update-changelog` | Generate a changelog entry |
 
+### Local Claude Code Settings
+
+The shared agent wrappers in `.claude/agents/` are safe to commit; per-developer
+permission grants are not. Put any Claude Code permission allowlist in
+`.claude/settings.local.json`, which is gitignored — do not commit a broad
+`Edit(*)` / `Bash(git *)` allowlist that would auto-approve actions in every
+contributor's session.
+
 ### Review-Fix Loop (RFL)
 
 The RFL process uses a **3-agent council** to review changes:
