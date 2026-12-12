@@ -507,6 +507,7 @@ Environment variables use a `BLOGFLOW_` prefix with underscore-separated paths f
 | `cache.enabled` | `BLOGFLOW_CACHE_ENABLED` | `BLOGFLOW_CACHE_ENABLED=false` |
 | `sync.strategy` | `BLOGFLOW_SYNC_STRATEGY` | `BLOGFLOW_SYNC_STRATEGY=webhook` |
 | `sync.repo` | `BLOGFLOW_SYNC_REPO` | `BLOGFLOW_SYNC_REPO="git@github.com:org/content.git"` |
+| `sync.allow_insecure_repo` | `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO` | `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO=true` |
 | `sync.branch` | `BLOGFLOW_SYNC_BRANCH` | `BLOGFLOW_SYNC_BRANCH=main` |
 | `sync.webhook.rate_limit` | `BLOGFLOW_SYNC_WEBHOOK_RATE_LIMIT` | `BLOGFLOW_SYNC_WEBHOOK_RATE_LIMIT=20` |
 | `sync.webhook.allowed_ips` | `BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS` | `BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS="203.0.113.10,198.51.100.0/24"` |

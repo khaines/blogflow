@@ -190,3 +190,32 @@ func TestBootstrapContent_PullExisting(t *testing.T) {
 		t.Fatalf("expected post file after pull: %v", err)
 	}
 }
+
+// TestBootstrapContent_RefusesTokenOverPlaintextHTTP covers the last line of
+// defence for issue #322: even if a plaintext http repo URL reaches bootstrap
+// (development opt-in), a configured git token is never sent over it.
+func TestBootstrapContent_RefusesTokenOverPlaintextHTTP(t *testing.T) {
+	// NOT parallel: configures process-wide environment variables.
+	t.Setenv("BLOGFLOW_GIT_SSH_KEY", "")
+	t.Setenv("BLOGFLOW_GIT_TOKEN", "test-token-value")
+
+	destDir := filepath.Join(t.TempDir(), "content")
+
+	cfg := config.Default()
+	cfg.Sync.Repo = "http://git.example.com/org/content.git"
+	cfg.Sync.AllowInsecureRepo = true
+
+	puller, branch, dest := bootstrapContent(cfg, destDir, slog.Default())
+	if puller != nil {
+		t.Error("expected nil puller when a token would cross plaintext http")
+	}
+	if branch != "main" {
+		t.Errorf("expected branch %q, got %q", "main", branch)
+	}
+	if dest != destDir {
+		t.Errorf("expected dest %q, got %q", destDir, dest)
+	}
+	if _, err := os.Stat(filepath.Join(destDir, ".git")); err == nil {
+		t.Error("did not expect a clone when a token would cross plaintext http")
+	}
+}

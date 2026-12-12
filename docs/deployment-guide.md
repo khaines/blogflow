@@ -507,6 +507,14 @@ BLOGFLOW_GIT_TOKEN=ghp_YourTokenHere
 
 go-git uses this as `x-access-token` basic auth (GitHub convention).
 
+> **Repo URL transport:** `BLOGFLOW_SYNC_REPO` must use an encrypted
+> transport — `https://`, `ssh://` or scheme-less scp-style
+> `user@host:path`. An `http://` URL is rejected at config load (and on the
+> `--content-repo` flag) unless `sync.allow_insecure_repo` /
+> `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO=true` opts in for local development, and
+> even then it is refused when it embeds credentials or when
+> `BLOGFLOW_GIT_TOKEN` is set: a token is never sent in cleartext.
+>
 > **Credentials in the repo URL:** prefer `BLOGFLOW_GIT_TOKEN` over
 > embedding credentials in `BLOGFLOW_SYNC_REPO`
 > (`https://user:token@host/...`). If you do embed them, BlogFlow moves them
@@ -1367,6 +1375,8 @@ and feed options, see the inline comments in the config examples above.
 | Variable | Description | Default | Used by |
 |---|---|---|---|
 | `BLOGFLOW_SYNC_STRATEGY` | Sync strategy: `watch`, `webhook`, `sidecar` | `watch` | All patterns |
+| `BLOGFLOW_SYNC_REPO` | Content repo URL — `https://`, `ssh://` or scp-style `user@host:path` only | — | Patterns with a content repo |
+| `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO` | Allow plaintext (`http://`, `git://`) and local (`file://`, bare path) repo URLs — development only | `false` | Local development |
 | `BLOGFLOW_WEBHOOK_SECRET` | HMAC-SHA256 webhook secret (≥ 32 bytes) | *(required for webhook)* | Webhook patterns (3, 4) |
 | `BLOGFLOW_GIT_TOKEN` | Git PAT or GitHub App token | — | Webhook patterns (3, 4) |
 | `BLOGFLOW_GIT_SSH_KEY` | Path to SSH private key file | — | Webhook patterns (3, 4) |

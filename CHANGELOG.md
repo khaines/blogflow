@@ -4,7 +4,12 @@
 
 ### Security
 
+* [BUGFIX] Config: `sync.repo` (`BLOGFLOW_SYNC_REPO`, `--content-repo`) is now checked against a transport allowlist. Only encrypted transports are accepted by default — `https://`, `ssh://` and the scheme-less scp-style `user@host:path` — so a token can no longer be sent over plaintext `http://` and `file://`/bare local paths are no longer silently accepted (contradicting the "SSH or HTTPS, never plaintext" rule). Plaintext and local sources require the new development opt-in `sync.allow_insecure_repo` (`BLOGFLOW_SYNC_ALLOW_INSECURE_REPO`, default `false`), which logs a warning when active; it does **not** permit credentials — an `http://` URL with embedded userinfo is always refused, and so is any plaintext URL when `BLOGFLOW_GIT_TOKEN` is configured, with a last-line refusal in the bootstrap clone. Validation errors name only the scheme and never echo the URL. #322
 * [BUGFIX] Go: require Go 1.27.5 (`go 1.27.5` in go.mod) and `golang.org/x/net` v0.64.0. Clears the reachable standard-library and x/net vulnerabilities flagged by `govulncheck` (GO-2026-7037, GO-2026-7038 and friends, GO-2026-7051, GO-2026-7052). The builder image is re-pinned to `golang:1.27.5-bookworm` by digest. #358
+
+### Configuration
+
+* [ENHANCEMENT] Config: new `sync.allow_insecure_repo` (`BLOGFLOW_SYNC_ALLOW_INSECURE_REPO`, default `false`) opts into plaintext (`http://`, `git://`) and local (`file://`, bare path) content-repo sources for local development only. Deployments using `http://` or a local path for `sync.repo` must set it (or switch to `https://`/`ssh://`). #322
 
 ## 0.5.1 / 2026-10-31
 

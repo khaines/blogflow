@@ -35,6 +35,12 @@ cache:
 
 sync:
   strategy: "watch"
+  # Content repo. Only encrypted transports are accepted: https://, ssh:// or
+  # the scheme-less scp-style user@host:path. Plaintext (http://, git://) and
+  # local (file://, bare filesystem path) sources are refused unless
+  # allow_insecure_repo is set below — development only, never production.
+  # Set the repo via BLOGFLOW_SYNC_REPO rather than in this file.
+  # allow_insecure_repo: false  # env BLOGFLOW_SYNC_ALLOW_INSECURE_REPO
   webhook:
     path: "/api/webhook"
     allowed_events:

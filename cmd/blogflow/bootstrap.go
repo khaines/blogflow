@@ -42,6 +42,16 @@ func bootstrapContent(cfg *config.Config, contentPath string, logger *slog.Logge
 		return nil, branch, dest
 	}
 
+	// Defence in depth (issue #322): config validation already refuses a
+	// plaintext URL when BLOGFLOW_GIT_TOKEN is set, but the flag and the
+	// environment can both change after load — never hand a bearer token to a
+	// cleartext connection.
+	if authCfg.Method == gitops.AuthToken && config.IsPlaintextHTTPRepoURL(repoURL) {
+		logger.Error("content bootstrap: refusing to send a git token over a plaintext http:// URL — use https:// or ssh://",
+			"repo", safeRepoURL(repoURL))
+		return nil, branch, dest
+	}
+
 	puller, err = gitops.NewPuller(authCfg, logger, gitops.WithCloneDepth(cfg.Sync.CloneDepth))
 	if err != nil {
 		logger.Error("content bootstrap: failed to create git puller", "error", err)

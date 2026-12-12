@@ -199,6 +199,12 @@ func (l *Loader) Load() (*Config, error) {
 		return nil, err
 	}
 
+	// The escape hatch weakens a transport guarantee, so make the exception
+	// explicit in the logs whenever it is actually in use.
+	if cfg.Sync.AllowInsecureRepo && cfg.Sync.Repo != "" {
+		l.logger.Warn("sync.allow_insecure_repo is enabled: plaintext (http://, git://) and local content-repo sources are permitted — development only")
+	}
+
 	l.logger.Info("config validation passed",
 		"duration", time.Since(start),
 	)
@@ -352,6 +358,14 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 	},
 	"BLOGFLOW_SYNC_BRANCH": func(c *Config, v string, _ *slog.Logger) error {
 		c.Sync.Branch = v
+		return nil
+	},
+	"BLOGFLOW_SYNC_ALLOW_INSECURE_REPO": func(c *Config, v string, _ *slog.Logger) error {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("cannot parse env var BLOGFLOW_SYNC_ALLOW_INSECURE_REPO as bool: %w", err)
+		}
+		c.Sync.AllowInsecureRepo = b
 		return nil
 	},
 	"BLOGFLOW_WEBHOOK_SECRET": func(c *Config, v string, _ *slog.Logger) error {
@@ -760,6 +774,23 @@ func Validate(cfg *Config) error {
 			Value:   cfg.Sync.PollInterval,
 			Message: "must be set when strategy is \"poll\"",
 		})
+	}
+
+	// Sync.Repo: only encrypted transports (https://, ssh://, scp-style
+	// user@host:path) unless sync.allow_insecure_repo opts into plaintext or
+	// local sources for development. Credentials are never allowed over
+	// plaintext http://, even with the opt-in (issue #322).
+	if repoErr := ValidateRepoURL("sync.repo", cfg.Sync.Repo, cfg.Sync.AllowInsecureRepo); repoErr != nil {
+		var fe *FieldError
+		if errors.As(repoErr, &fe) {
+			errs = append(errs, *fe)
+		} else {
+			errs = append(errs, FieldError{
+				Field:   "sync.repo",
+				Value:   "[REDACTED]",
+				Message: repoErr.Error(),
+			})
+		}
 	}
 
 	// Sync.CloneDepth: must be >= 1
