@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"encoding/xml"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
@@ -49,7 +48,7 @@ func (h *SitemapHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	for _, p := range idx.Posts {
 		u := URL{
-			Loc:        fmt.Sprintf("%s/posts/%s", baseURL, p.Slug),
+			Loc:        baseURL + PostPath(p.Slug),
 			ChangeFreq: "weekly",
 			Priority:   "0.8",
 		}
@@ -61,7 +60,7 @@ func (h *SitemapHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	for _, p := range idx.Pages {
 		u := URL{
-			Loc:        fmt.Sprintf("%s/%s", baseURL, p.Slug),
+			Loc:        baseURL + PagePath(p.Slug),
 			ChangeFreq: "monthly",
 			Priority:   "0.6",
 		}

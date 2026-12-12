@@ -195,3 +195,76 @@ func TestFeedHandler_LimitItems(t *testing.T) {
 		t.Fatalf("entries = %d, want 2", len(feed.Entries))
 	}
 }
+
+// TestFeedHandler_EscapesSlugs covers slugs that pass front-matter validation
+// (a plain path segment) but are illegal in a raw URL path. Every generated
+// link must be percent-encoded so feed readers get a parseable URL.
+func TestFeedHandler_EscapesSlugs(t *testing.T) {
+	slugs := []string{"hello?world", "a b", "c#d", "<angle>"}
+	wantLinks := []string{
+		"https://example.com/posts/hello%3Fworld",
+		"https://example.com/posts/a%20b",
+		"https://example.com/posts/c%23d",
+		"https://example.com/posts/%3Cangle%3E",
+	}
+
+	newIndex := func() *content.Index {
+		idx := testIndex(0)
+		base := time.Date(2025, 1, 15, 12, 0, 0, 0, time.UTC)
+		for i, slug := range slugs {
+			p := &content.Post{Slug: slug, Summary: "summary"}
+			p.Title = "Post " + slug
+			p.Date = base.AddDate(0, 0, -i)
+			idx.Posts = append(idx.Posts, p)
+			idx.BySlug[slug] = p
+		}
+		return idx
+	}
+
+	t.Run("atom", func(t *testing.T) {
+		cfg := testConfig()
+		h := handlers.NewFeedHandler(handlers.NewDeps(cfg, newIndex(), nil))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/feed.xml", nil))
+
+		var feed handlers.AtomFeed
+		if err := xml.Unmarshal(rec.Body.Bytes(), &feed); err != nil {
+			t.Fatalf("invalid Atom XML: %v", err)
+		}
+		if len(feed.Entries) != len(wantLinks) {
+			t.Fatalf("entries = %d, want %d", len(feed.Entries), len(wantLinks))
+		}
+		for i, want := range wantLinks {
+			if got := feed.Entries[i].Link.Href; got != want {
+				t.Errorf("entry[%d] href = %q, want %q", i, got, want)
+			}
+			if got := feed.Entries[i].ID; got != want {
+				t.Errorf("entry[%d] id = %q, want %q", i, got, want)
+			}
+		}
+	})
+
+	t.Run("rss", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.Feed.Type = "rss"
+		h := handlers.NewFeedHandler(handlers.NewDeps(cfg, newIndex(), nil))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/feed.xml", nil))
+
+		var feed handlers.RSSFeed
+		if err := xml.Unmarshal(rec.Body.Bytes(), &feed); err != nil {
+			t.Fatalf("invalid RSS XML: %v", err)
+		}
+		if len(feed.Channel.Items) != len(wantLinks) {
+			t.Fatalf("items = %d, want %d", len(feed.Channel.Items), len(wantLinks))
+		}
+		for i, want := range wantLinks {
+			if got := feed.Channel.Items[i].Link; got != want {
+				t.Errorf("item[%d] link = %q, want %q", i, got, want)
+			}
+			if got := feed.Channel.Items[i].GUID; got != want {
+				t.Errorf("item[%d] guid = %q, want %q", i, got, want)
+			}
+		}
+	})
+}
