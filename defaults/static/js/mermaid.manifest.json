@@ -1,0 +1,22 @@
+{
+  "name": "mermaid",
+  "package": "mermaid",
+  "version": "11.13.0",
+  "source": "https://registry.npmjs.org/mermaid/-/mermaid-11.13.0.tgz (dist/mermaid.min.js, byte-identical to https://cdn.jsdelivr.net/npm/mermaid@11.13.0/dist/mermaid.min.js)",
+  "upstream": "https://github.com/mermaid-js/mermaid",
+  "license": "MIT",
+  "updateProcedure": "docs/engineering/vendored-assets.md",
+  "notes": [
+    "Loaded lazily by mermaid-init.js only on pages that contain a mermaid code block.",
+    "Mermaid must be initialised with securityLevel \"strict\"; both initialise calls in mermaid-init.js set it and a unit test enforces it.",
+    "Replacing this bundle without updating version/sha256/size fails `go test ./...` via internal/vendored.",
+    "Bump procedure: docs/engineering/vendored-assets.md."
+  ],
+  "files": [
+    {
+      "path": "mermaid.min.js",
+      "sha256": "3e2002bf333907fae7c1d6860bbc78f5da417bc70b64f3d2268581ba0ba8b96a",
+      "size": 2963890
+    }
+  ]
+}

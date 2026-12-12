@@ -1,0 +1,66 @@
+# Tracks the vendored Mermaid bundle (defaults/static/js/mermaid.min.js) against
+# upstream. See docs/engineering/vendored-assets.md and issue #328.
+#
+# This workflow is deliberately NOT part of ci.yml:
+#   - the blocking half of the check (manifest checksums, bundle-vs-manifest
+#     version, securityLevel "strict") runs in the existing Test job via
+#     `go test ./...`, so it needs no workflow changes at all;
+#   - the registry lookup here only needs to report drift, so it must not sit in
+#     ci.yml's needs: graph that gates the Docker build and E2E jobs.
+#
+# Blocking policy: an integrity mismatch fails the job. A newer upstream release
+# is reported as a warning annotation and the job stays green, because failing on
+# drift would turn unrelated pull requests red the day upstream ships, and an
+# upgrade needs a deliberate review of Mermaid's changelog and securityLevel
+# behaviour.
+
+name: Vendored Mermaid
+
+on:
+  schedule:
+    # Weekly, Monday 06:00 UTC.
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'defaults/static/js/**'
+      - 'internal/vendored/**'
+      - 'tools/vendorcheck/**'
+      - 'docs/engineering/vendored-assets.md'
+      - '.github/workflows/mermaid-vendor-check.yml'
+
+concurrency:
+  group: mermaid-vendor-check-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  version-check:
+    name: Version Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Verify vendored bundle against manifest and report upstream drift
+        run: go run ./tools/vendorcheck -annotations
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Vendored Mermaid"
+            echo ""
+            echo "Manifest: \`defaults/static/js/mermaid.manifest.json\`"
+            echo ""
+            echo "Checksums are enforced on every pull request by \`go test ./...\`;"
+            echo "this workflow adds the upstream drift report."
+            echo ""
+            echo "Update procedure: docs/engineering/vendored-assets.md"
+          } >> "$GITHUB_STEP_SUMMARY"

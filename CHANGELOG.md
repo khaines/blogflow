@@ -5,6 +5,7 @@
 ### Security
 
 * [BUGFIX] Go: require Go 1.27.5 (`go 1.27.5` in go.mod) and `golang.org/x/net` v0.64.0. Clears the reachable standard-library and x/net vulnerabilities flagged by `govulncheck` (GO-2026-7037, GO-2026-7038 and friends, GO-2026-7051, GO-2026-7052). The builder image is re-pinned to `golang:1.27.5-bookworm` by digest. #358
+* [ENHANCEMENT] Theme: track the vendored Mermaid bundle. `defaults/static/js/mermaid.manifest.json` records the upstream version, provenance and the SHA-256/size of `mermaid.min.js`; a mismatch, or a bundle whose embedded version disagrees with the manifest, now fails `go test ./...` (runs `internal/vendored` and the root package test against the embedded bytes). `mermaid-init.js`'s `securityLevel: "strict"` setting and its same-origin bundle URL are asserted by tests rather than left to review. A new weekly `Vendored Mermaid` workflow runs `go run ./tools/vendorcheck` to report when upstream has published a newer release: a warning annotation only, never a gate, so drift cannot turn unrelated pull requests red. Update procedure in `docs/engineering/vendored-assets.md`. #328
 
 ## 0.5.1 / 2026-10-31
 
