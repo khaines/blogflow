@@ -4,6 +4,7 @@ package handlers
 import (
 	"encoding/xml"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -76,8 +77,15 @@ type RSSItem struct {
 }
 
 // FeedHandler serves an Atom or RSS 2.0 feed from the content index.
+//
+// Feed documents are rebuilt only when the content snapshot generation or the
+// published config changes; within a generation the serialized body and its
+// ETag are reused, so anonymous feed requests cannot force repeated XML
+// encoding and hashing of the whole post list.
 type FeedHandler struct {
 	deps *Deps
+	atom xmlCache
+	rss  xmlCache
 }
 
 // NewFeedHandler creates a FeedHandler backed by the shared Deps.
@@ -87,28 +95,51 @@ func NewFeedHandler(deps *Deps) *FeedHandler {
 
 func (h *FeedHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	cfg := h.deps.LoadConfig()
-	posts := h.limitedPosts(cfg)
+	snap := h.deps.LoadSnapshot()
+	gen := snapshotGeneration(snap)
+	posts := limitedPosts(cfg, snap)
 
 	if cfg.Feed.Type == "rss" {
-		h.serveRSS(w, r, cfg, posts)
+		h.serveRSS(w, r, cfg, gen, posts)
 		return
 	}
-	h.serveAtom(w, r, cfg, posts)
+	h.serveAtom(w, r, cfg, gen, posts)
 }
 
-func (h *FeedHandler) limitedPosts(cfg *config.Config) []*content.Post {
+// limitedPosts returns the newest posts admitted to the feed, capped by
+// feed.items. The slice is a view of the snapshot's immutable post list.
+func limitedPosts(cfg *config.Config, snap *SiteSnapshot) []*content.Post {
 	limit := cfg.Feed.Items
 	if limit <= 0 {
 		limit = 20
 	}
-	posts := h.deps.LoadIndex().Posts
+	if snap == nil || snap.Content == nil {
+		return nil
+	}
+	posts := snap.Content.Posts
 	if len(posts) > limit {
 		posts = posts[:limit]
 	}
 	return posts
 }
 
-func (h *FeedHandler) serveAtom(w http.ResponseWriter, r *http.Request, cfg *config.Config, posts []*content.Post) {
+func (h *FeedHandler) serveAtom(w http.ResponseWriter, r *http.Request, cfg *config.Config, gen uint64, posts []*content.Post) {
+	// The document is built at most once per (generation, config) and reused
+	// across requests. The empty-index "updated" fallback therefore stays
+	// fixed for the generation instead of changing on every request, which
+	// keeps the ETag stable as well.
+	doc, err := h.atom.get(gen, cfg, func() ([]byte, time.Time, error) {
+		return buildAtom(cfg, posts)
+	})
+	if err != nil {
+		slog.Error("XML encode failed", "format", "atom", "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+	writeCachedXML(w, r, "application/atom+xml; charset=utf-8", doc)
+}
+
+func buildAtom(cfg *config.Config, posts []*content.Post) ([]byte, time.Time, error) {
 	baseURL := cfg.Site.BaseURL
 
 	var lastMod time.Time
@@ -148,10 +179,23 @@ func (h *FeedHandler) serveAtom(w http.ResponseWriter, r *http.Request, cfg *con
 		Entries: entries,
 	}
 
-	writeXMLCached(w, r, "application/atom+xml; charset=utf-8", feed, lastMod)
+	body, err := encodeXML(feed)
+	return body, lastMod, err
 }
 
-func (h *FeedHandler) serveRSS(w http.ResponseWriter, r *http.Request, cfg *config.Config, posts []*content.Post) {
+func (h *FeedHandler) serveRSS(w http.ResponseWriter, r *http.Request, cfg *config.Config, gen uint64, posts []*content.Post) {
+	doc, err := h.rss.get(gen, cfg, func() ([]byte, time.Time, error) {
+		return buildRSS(cfg, posts)
+	})
+	if err != nil {
+		slog.Error("XML encode failed", "format", "rss", "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+	writeCachedXML(w, r, "application/rss+xml; charset=utf-8", doc)
+}
+
+func buildRSS(cfg *config.Config, posts []*content.Post) ([]byte, time.Time, error) {
 	baseURL := cfg.Site.BaseURL
 
 	var lastMod time.Time
@@ -184,5 +228,6 @@ func (h *FeedHandler) serveRSS(w http.ResponseWriter, r *http.Request, cfg *conf
 		},
 	}
 
-	writeXMLCached(w, r, "application/rss+xml; charset=utf-8", feed, lastMod)
+	body, err := encodeXML(feed)
+	return body, lastMod, err
 }

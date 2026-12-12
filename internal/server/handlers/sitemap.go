@@ -6,6 +6,9 @@ import (
 	"log/slog"
 	"net/http"
 	"time"
+
+	"github.com/khaines/blogflow/internal/config"
+	"github.com/khaines/blogflow/internal/content"
 )
 
 // Sitemap XML structures per sitemaps.org protocol.
@@ -26,8 +29,14 @@ type URL struct {
 }
 
 // SitemapHandler serves a sitemap.xml from the content index.
+//
+// The sitemap is rebuilt only when the content snapshot generation or the
+// published config changes; within a generation the serialized body and its
+// ETag are reused, so anonymous requests cannot force repeated XML encoding
+// and hashing of up to 50k URLs.
 type SitemapHandler struct {
-	deps *Deps
+	deps  *Deps
+	cache xmlCache
 }
 
 // NewSitemapHandler creates a SitemapHandler backed by the shared Deps.
@@ -36,8 +45,29 @@ func NewSitemapHandler(deps *Deps) *SitemapHandler {
 }
 
 func (h *SitemapHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Load the snapshot and config once so the cached body and the cache key
+	// always describe the same inputs, even if a reload lands mid-request.
 	cfg := h.deps.LoadConfig()
-	idx := h.deps.LoadIndex()
+	snap := h.deps.LoadSnapshot()
+	doc, err := h.cache.get(snapshotGeneration(snap), cfg, func() ([]byte, time.Time, error) {
+		return buildSitemap(cfg, snap)
+	})
+	if err != nil {
+		slog.Error("XML encode failed", "document", "sitemap", "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+	writeCachedXML(w, r, "application/xml; charset=utf-8", doc)
+}
+
+func buildSitemap(cfg *config.Config, snap *SiteSnapshot) ([]byte, time.Time, error) {
+	var idx *content.Index
+	if snap != nil {
+		idx = snap.Content
+	}
+	if idx == nil {
+		idx = &content.Index{}
+	}
 	baseURL := cfg.Site.BaseURL
 
 	// Derive homepage lastmod from the most recent post.
@@ -94,5 +124,6 @@ func (h *SitemapHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	writeXMLCached(w, r, "application/xml; charset=utf-8", sitemap, lastMod.UTC())
+	body, err := encodeXML(sitemap)
+	return body, lastMod.UTC(), err
 }
