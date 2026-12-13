@@ -278,7 +278,12 @@ func TestCloneOrPull_PullWithNewCommit(t *testing.T) {
 	}
 }
 
-func TestCloneOrPull_PullFallbackReclone(t *testing.T) {
+// A damaged local object store is repaired in place by the ordinary fetch, not
+// by a re-clone: the fetch re-downloads the objects, the worktree is hard-reset
+// from the remote, and the checkout is never deleted. The marker written into
+// .git only survives that path — a delete-then-re-clone (the #311 regression)
+// or a re-clone swap would replace .git and lose it.
+func TestCloneOrPull_CorruptObjectsRepairedInPlace(t *testing.T) {
 	bareRepo := newBareRepoWithCommit(t)
 
 	p, err := NewPuller(&AuthConfig{Method: AuthNone}, nil)
@@ -286,37 +291,48 @@ func TestCloneOrPull_PullFallbackReclone(t *testing.T) {
 		t.Fatalf("new puller: %v", err)
 	}
 
-	destDir := filepath.Join(t.TempDir(), "fallback-dest")
+	destDir := filepath.Join(t.TempDir(), "corrupt-dest")
 
 	// Initial clone.
 	if _, err := p.CloneOrPull(context.Background(), bareRepo, "master", destDir); err != nil {
 		t.Fatalf("initial clone: %v", err)
 	}
+	writeTestFile(t, filepath.Join(destDir, ".git", "blogflow-marker"), "kept\n")
 
-	// Corrupt the repo to force a pull failure.
+	// Damage the object store, then push a new commit to the bare repo.
 	if err := os.RemoveAll(filepath.Join(destDir, ".git", "objects")); err != nil {
 		t.Fatalf("corrupt repo: %v", err)
 	}
-
-	// Push a new commit to the bare repo.
 	addCommitToBareRepo(t, bareRepo, "new.txt", "content")
 
-	// CloneOrPull should detect pull failure and fall back to re-clone.
+	// Deterministic outcome on go-git 5.19.3: the fetch repairs the object store
+	// and the new upstream content lands.
 	changed, err := p.CloneOrPull(context.Background(), bareRepo, "master", destDir)
 	if err != nil {
-		t.Fatalf("fallback re-clone failed: %v", err)
+		t.Fatalf("a damaged object store is repaired by the fetch, not by a re-clone: %v", err)
 	}
 	if !changed {
-		t.Fatal("expected changed=true after re-clone")
+		t.Fatal("expected changed=true after the upstream commit")
 	}
 
-	// Verify the new file is present after re-clone.
-	data, err := os.ReadFile(filepath.Join(destDir, "new.txt")) //nolint:gosec // G304: test reads known path
-	if err != nil {
-		t.Fatalf("read file after re-clone: %v", err)
+	for name, want := range map[string]string{
+		"README.md": "# test\n",
+		"new.txt":   "content",
+	} {
+		data, readErr := os.ReadFile(filepath.Join(destDir, name)) //nolint:gosec // G304: test reads known path
+		if readErr != nil {
+			t.Fatalf("read %s: %v", name, readErr)
+		}
+		if string(data) != want {
+			t.Fatalf("%s = %q, want %q", name, data, want)
+		}
 	}
-	if string(data) != "content" {
-		t.Fatalf("unexpected content: %q", data)
+
+	if _, statErr := os.Stat(filepath.Join(destDir, ".git", "blogflow-marker")); statErr != nil {
+		t.Fatalf("checkout was replaced instead of repaired in place (.git marker gone): %v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(destDir, ".git")); statErr != nil {
+		t.Fatalf("checkout lost its .git dir: %v", statErr)
 	}
 }
 

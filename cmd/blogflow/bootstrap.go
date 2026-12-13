@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/khaines/blogflow/internal/config"
@@ -54,8 +56,16 @@ func bootstrapContent(cfg *config.Config, contentPath string, logger *slog.Logge
 
 	changed, err := puller.CloneOrPull(ctx, repoURL, branch, dest)
 	if err != nil {
-		logger.Error("content bootstrap: clone/pull failed — continuing with defaults",
-			"repo", safeRepoURL(repoURL), "error", err)
+		// The two outcomes this reports are opposite, so say which one happened:
+		// a failed pull keeps the previous checkout (and the site keeps serving
+		// it), a failed first clone leaves only the embedded defaults.
+		if _, statErr := os.Stat(filepath.Join(dest, ".git")); statErr == nil {
+			logger.Error("content bootstrap: pull failed — serving the existing checkout",
+				"repo", safeRepoURL(repoURL), "error", err)
+		} else {
+			logger.Error("content bootstrap: clone failed — no checkout available, serving embedded defaults",
+				"repo", safeRepoURL(repoURL), "error", err)
+		}
 		return puller, branch, dest
 	}
 

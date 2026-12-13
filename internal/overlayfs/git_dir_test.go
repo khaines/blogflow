@@ -137,8 +137,8 @@ func TestHasGitComponent(t *testing.T) {
 		"posts/git.md":    false,
 		"a/b/c":           false,
 	} {
-		if got := hasGitComponent(name); got != want {
-			t.Errorf("hasGitComponent(%q) = %v, want %v", name, got, want)
+		if got := hasDeniedComponent(name); got != want {
+			t.Errorf("hasDeniedComponent(%q) = %v, want %v", name, got, want)
 		}
 	}
 }

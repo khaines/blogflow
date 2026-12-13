@@ -238,9 +238,10 @@ func (o *OverlayFS) Open(name string) (fs.File, error) {
 		}
 		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
 	}
-	// Refuse VCS metadata by name before any layer lookup, so every
-	// operation answers ErrPermission whatever the layer's case sensitivity.
-	if hasGitComponent(name) {
+	// Refuse VCS metadata and the reserved namespace by name before any layer
+	// lookup, so every operation answers ErrPermission whatever the layer's
+	// case sensitivity.
+	if hasDeniedComponent(name) {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrPermission}
 	}
 
@@ -289,7 +290,7 @@ func (o *OverlayFS) Open(name string) (fs.File, error) {
 				o.metrics.layerHitTotal.WithLabelValues(o.layerName(i)).Inc()
 			}
 			if i < len(o.layerMeta) && o.layerMeta[i].isDisk {
-				return hideGitInDir(f), nil
+				return hideDeniedInDir(f), nil
 			}
 			return f, nil
 		}
@@ -314,9 +315,10 @@ func (o *OverlayFS) ReadFile(name string) ([]byte, error) {
 		}
 		return nil, &fs.PathError{Op: "readfile", Path: name, Err: fs.ErrInvalid}
 	}
-	// Refuse VCS metadata by name before any layer lookup, so every
-	// operation answers ErrPermission whatever the layer's case sensitivity.
-	if hasGitComponent(name) {
+	// Refuse VCS metadata and the reserved namespace by name before any layer
+	// lookup, so every operation answers ErrPermission whatever the layer's
+	// case sensitivity.
+	if hasDeniedComponent(name) {
 		return nil, &fs.PathError{Op: "readfile", Path: name, Err: fs.ErrPermission}
 	}
 
@@ -398,9 +400,10 @@ func (o *OverlayFS) ReadDir(name string) ([]fs.DirEntry, error) {
 		}
 		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrInvalid}
 	}
-	// Refuse VCS metadata by name before any layer lookup, so every
-	// operation answers ErrPermission whatever the layer's case sensitivity.
-	if hasGitComponent(name) {
+	// Refuse VCS metadata and the reserved namespace by name before any layer
+	// lookup, so every operation answers ErrPermission whatever the layer's
+	// case sensitivity.
+	if hasDeniedComponent(name) {
 		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrPermission}
 	}
 
@@ -434,8 +437,8 @@ func (o *OverlayFS) ReadDir(name string) ([]fs.DirEntry, error) {
 		}
 		found = true
 		for _, e := range entries {
-			if strings.EqualFold(e.Name(), ".git") {
-				continue // never advertise VCS metadata in listings
+			if isDeniedName(e.Name()) {
+				continue // never advertise VCS metadata or the reserved namespace
 			}
 			merged[e.Name()] = e // higher-priority layers overwrite
 		}
@@ -472,9 +475,10 @@ func (o *OverlayFS) Stat(name string) (fs.FileInfo, error) {
 		}
 		return nil, &fs.PathError{Op: "stat", Path: name, Err: fs.ErrInvalid}
 	}
-	// Refuse VCS metadata by name before any layer lookup, so every
-	// operation answers ErrPermission whatever the layer's case sensitivity.
-	if hasGitComponent(name) {
+	// Refuse VCS metadata and the reserved namespace by name before any layer
+	// lookup, so every operation answers ErrPermission whatever the layer's
+	// case sensitivity.
+	if hasDeniedComponent(name) {
 		return nil, &fs.PathError{Op: "stat", Path: name, Err: fs.ErrPermission}
 	}
 
@@ -819,7 +823,7 @@ func (o *OverlayFS) resolveInfo(name string) (*Resolution, error) {
 	if !fs.ValidPath(name) {
 		return nil, &fs.PathError{Op: "resolve", Path: name, Err: fs.ErrInvalid}
 	}
-	if hasGitComponent(name) {
+	if hasDeniedComponent(name) {
 		return nil, &fs.PathError{Op: "resolve", Path: name, Err: fs.ErrPermission}
 	}
 
@@ -900,7 +904,7 @@ func checkSymlinkSafe(root, name string) error {
 	if root == "" {
 		return nil // non-disk layer, skip check
 	}
-	if hasGitComponent(name) {
+	if hasDeniedComponent(name) {
 		return &fs.PathError{Op: "open", Path: name, Err: fs.ErrPermission}
 	}
 	fullPath := filepath.Join(root, filepath.FromSlash(name))
@@ -916,17 +920,18 @@ func checkSymlinkSafe(root, name string) error {
 	if !strings.HasPrefix(resolved, root+string(filepath.Separator)) && resolved != root {
 		return &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
 	}
-	if rel, relErr := filepath.Rel(root, resolved); relErr == nil && hasGitComponent(filepath.ToSlash(rel)) {
+	if rel, relErr := filepath.Rel(root, resolved); relErr == nil && hasDeniedComponent(filepath.ToSlash(rel)) {
 		return &fs.PathError{Op: "open", Path: name, Err: fs.ErrPermission}
 	}
 	return nil
 }
 
-// hideGitInDir wraps an opened directory so its ReadDir omits .git, as
+// hideDeniedInDir wraps an opened directory so its ReadDir omits the names the
+// overlay never publishes (.git and the reserved namespace), as
 // OverlayFS.ReadDir does. Callers such as http.FileServerFS list a directory
 // through the handle Open returns, not through ReadDir. Regular files are
 // returned unchanged so they keep io.Seeker and friends.
-func hideGitInDir(f fs.File) fs.File {
+func hideDeniedInDir(f fs.File) fs.File {
 	d, ok := f.(fs.ReadDirFile)
 	if !ok {
 		return f
@@ -934,17 +939,17 @@ func hideGitInDir(f fs.File) fs.File {
 	if info, err := f.Stat(); err != nil || !info.IsDir() {
 		return f
 	}
-	return gitHidingDir{d}
+	return deniedHidingDir{d}
 }
 
-type gitHidingDir struct{ fs.ReadDirFile }
+type deniedHidingDir struct{ fs.ReadDirFile }
 
-func (d gitHidingDir) ReadDir(n int) ([]fs.DirEntry, error) {
+func (d deniedHidingDir) ReadDir(n int) ([]fs.DirEntry, error) {
 	for {
 		entries, err := d.ReadDirFile.ReadDir(n)
 		kept := entries[:0]
 		for _, e := range entries {
-			if !strings.EqualFold(e.Name(), ".git") {
+			if !isDeniedName(e.Name()) {
 				kept = append(kept, e)
 			}
 		}
@@ -956,15 +961,37 @@ func (d gitHidingDir) ReadDir(n int) ([]fs.DirEntry, error) {
 	}
 }
 
-// hasGitComponent reports whether any element of the slash-separated path is
-// ".git" (case-insensitive, for case-insensitive filesystems).
-func hasGitComponent(name string) bool {
+// ReservedPrefix is the namespace the engine reserves inside every layer for its
+// own files and directories. Nothing under it is served, listed, stat'ed or
+// resolved, on any layer, exactly like .git: gitops keeps its re-clone staging
+// and holding directories here, and those can hold content the repository no
+// longer contains (a parked checkout of files deleted upstream for a takedown or
+// an erasure). A content repo must not commit paths under this prefix.
+const ReservedPrefix = ".blogflow-"
+
+// hasDeniedComponent reports whether any element of the slash-separated path is
+// one the overlay never publishes: ".git" (case-insensitive, for
+// case-insensitive filesystems) or an element inside the reserved namespace.
+// Widening this one predicate is what applies the reserved namespace at every
+// site that already refuses .git.
+func hasDeniedComponent(name string) bool {
 	for _, elem := range strings.Split(name, "/") {
-		if strings.EqualFold(elem, ".git") {
+		if isDeniedName(elem) {
 			return true
 		}
 	}
 	return false
+}
+
+// isDeniedName reports whether a single path element must not be published.
+func isDeniedName(name string) bool {
+	if strings.EqualFold(name, ".git") {
+		return true
+	}
+	if len(name) < len(ReservedPrefix) {
+		return false
+	}
+	return strings.EqualFold(name[:len(ReservedPrefix)], ReservedPrefix)
 }
 
 // goVersionAtLeast checks if the runtime Go version is at least major.minor.
