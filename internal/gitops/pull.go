@@ -2,16 +2,20 @@
 package gitops
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
@@ -30,9 +34,24 @@ type Puller struct {
 	SparseDirs []string // if non-empty, only these directories are checked out
 	depth      int      // git clone/fetch depth; 1 = shallowest
 
+	// mu serialises CloneOrPull. One sync at a time is a correctness
+	// requirement, not just tidiness: reclaimScaffolding deletes staging and
+	// holding directories it does not own, and SparseDirs is normalised in
+	// place. Deployments must therefore run exactly one pulling writer per
+	// content volume; see docs/deployment-guide.md.
+	mu sync.Mutex
+
+	// remoteOverrideWarned deduplicates the "sync.repo changed" warning per URL
+	// pair. Guarded by mu.
+	remoteOverrideWarned map[string]bool
+
 	embeddedCredsWarn  sync.Once // warn once about ignored URL credentials
 	scrubWarn          sync.Once // warn once about an unwritable .git/config
 	persistedCredsWarn sync.Once // warn once about credentials kept in .git/config
+	recloneNoSpaceWarn sync.Once // warn once when a re-clone runs out of space
+	// foreignScaffoldingWarn warns once that the content repo commits reserved
+	// paths, which the engine never serves and never removes.
+	foreignScaffoldingWarn sync.Once
 }
 
 // PullerOption configures optional Puller behaviour.
@@ -86,11 +105,27 @@ func NewPuller(authCfg *AuthConfig, logger *slog.Logger, opts ...PullerOption) (
 // CloneOrPull clones a repo to destPath if it doesn't exist, or pulls if it does.
 // Returns true if content changed, false if already up-to-date.
 //
-// repoURL must match the originally-cloned remote URL. Because pulls operate on
-// the existing remote configuration, a changed URL only takes effect when the
-// fallback re-clone path is triggered (e.g. shallow-clone corruption). To
-// intentionally switch URLs, delete destPath first and let CloneOrPull re-clone.
+// The configured repoURL is always the source of the content: when it differs
+// from the URL persisted in .git/config (a repository that was moved, renamed or
+// re-pointed), the fetch is issued against repoURL, so a corrected sync.repo is
+// adopted on the next sync without deleting the checkout. Credentials saved in
+// .git/config are never redisplayed or forwarded to a different URL; configure
+// BLOGFLOW_GIT_TOKEN or an SSH key for the new remote.
+//
+// A failed pull does not cost the caller its checkout. Every failure is
+// classified once, here: only local repository state that a fresh clone repairs
+// (see pullFailureNeedsReclone) triggers a re-clone, and that re-clone installs
+// the new checkout over the old one without ever removing destPath. Transport,
+// authentication, remote-side and post-fetch failures are returned with the
+// existing checkout untouched, so the site keeps serving its current content.
+//
+// CloneOrPull is serialised per Puller: callers must not sync the same content
+// volume concurrently, and every sync path (bootstrap, poll, webhook) must go
+// through this method so the interrupted-re-clone sweep sees one writer.
 func (p *Puller) CloneOrPull(ctx context.Context, repoURL, branch, destPath string) (changed bool, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
 	tracer := otel.Tracer("github.com/khaines/blogflow/gitops")
 	ctx, span := tracer.Start(ctx, "gitops.CloneOrPull")
 	defer span.End()
@@ -116,15 +151,55 @@ func (p *Puller) CloneOrPull(ctx context.Context, repoURL, branch, destPath stri
 		p.SparseDirs = cleaned
 	}
 
+	// Reclaim scaffolding left by an interrupted re-clone before deciding
+	// clone-vs-pull: a swap installs the new .git last, so the decision to pull
+	// depends on a checkout that may currently be parked in a holding dir.
+	toleratedOrphanRecord, reclaimErr := p.reclaimScaffolding(destPath)
+	if reclaimErr != nil {
+		reclaimErr = redactError(reclaimErr)
+		span.SetStatus(codes.Error, reclaimErr.Error())
+		span.RecordError(reclaimErr)
+		return false, reclaimErr
+	}
+	if toleratedOrphanRecord {
+		// A swap record named a holding dir that is gone: dropped loudly, no live
+		// name deleted, and the pull below brings the tracked tree back.
+		span.SetAttributes(attribute.Bool("gitops.tolerated_orphan_record", true))
+	}
+
 	if _, err := os.Stat(filepath.Join(destPath, ".git")); err == nil {
 		span.SetAttributes(attribute.String("gitops.operation", "pull"))
 		changed, pullErr := p.pull(ctx, repoURL, branch, destPath)
-		pullErr = redactError(pullErr)
-		if pullErr != nil {
-			span.SetStatus(codes.Error, pullErr.Error())
-			span.RecordError(pullErr)
+		if pullErr == nil {
+			return changed, nil
 		}
-		return changed, pullErr
+		// pullErr is already redacted: pull()'s deferred redactError is the single
+		// redaction point for everything a pull returns, including the fetch error
+		// this branch wraps into the keep-checkout error and records on the span.
+
+		// The single repair decision point: every pull failure is classified
+		// here, not inside pull(), because local repository state can fail at
+		// open, HEAD, fetch and ref resolution alike.
+		if !pullFailureNeedsReclone(pullErr) {
+			// Every unrepairable failure reports the same thing to the caller:
+			// the checkout was kept and is still being served.
+			keepErr := newKeepCheckoutError(destPath, pullErr)
+			span.SetAttributes(attribute.Bool("gitops.checkout_kept", true))
+			span.SetStatus(codes.Error, keepErr.Error())
+			span.RecordError(keepErr)
+			return false, keepErr
+		}
+
+		span.SetAttributes(attribute.Bool("gitops.recloned", true))
+		p.logger.Warn("pull failed with a local repository error, re-cloning",
+			"dest", destPath, "error", pullErr)
+		recloneErr := redactError(p.reclone(ctx, repoURL, branch, destPath))
+		if recloneErr != nil {
+			span.SetStatus(codes.Error, recloneErr.Error())
+			span.RecordError(recloneErr)
+			return false, recloneErr
+		}
+		return true, nil
 	}
 
 	span.SetAttributes(attribute.String("gitops.operation", "clone"))
@@ -160,6 +235,14 @@ func validateSparseDirs(dirs []string) ([]string, error) {
 // scrubRemote is scrubRemoteCredentials; tests replace it to exercise the
 // non-fatal failure path.
 var scrubRemote = scrubRemoteCredentials
+
+// pullFetch runs one fetch. It is a seam: replacing it lets a test inject an
+// error that carries a credential, which is how the single redaction point at
+// the top of pull()'s deferred function is pinned. Tests using it must not run
+// in parallel (it is package state).
+var pullFetch = func(repo *git.Repository, ctx context.Context, opts *git.FetchOptions) error {
+	return repo.FetchContext(ctx, opts)
+}
 
 // SanitizeURL strips embedded credentials from a URL for safe logging.
 // A "scheme://" string whose userinfo cannot be located reliably is replaced
@@ -310,6 +393,10 @@ func (p *Puller) pull(ctx context.Context, repoURL, branch, destPath string) (_ 
 	tracer := otel.Tracer("github.com/khaines/blogflow/gitops")
 	ctx, span := tracer.Start(ctx, "gitops.pull")
 	defer func() {
+		// The single redaction point for the pull path: every error this returns
+		// reaches CloneOrPull, the Warn log, the keep-checkout error and both
+		// spans' error recording from here, so nothing else may build a message
+		// from a URL or a go-git error.
 		retErr = redactError(retErr)
 		if retErr != nil {
 			span.SetStatus(codes.Error, retErr.Error())
@@ -322,21 +409,23 @@ func (p *Puller) pull(ctx context.Context, repoURL, branch, destPath string) (_ 
 
 	repo, err := git.PlainOpen(destPath)
 	if err != nil {
-		return false, fmt.Errorf("gitops: open repo %s: %w", destPath, err)
+		// Local repository state that only a fresh clone repairs.
+		return false, fmt.Errorf("gitops: open repo %s: %w: %w", destPath, errLocalRepoUnusable, err)
 	}
 
 	// Record HEAD before fetch so we can detect actual content changes.
 	headBefore, err := repo.Head()
 	if err != nil {
-		return false, fmt.Errorf("gitops: head %s: %w", destPath, err)
+		return false, fmt.Errorf("gitops: head %s: %w: %w", destPath, errLocalRepoUnusable, err)
 	}
 
 	// Clones made by older versions (or by another process) may have
 	// credentials persisted in the remote URL. Scrub them only when other
 	// credentials are configured: otherwise they are the only way to fetch,
-	// and removing them would break every later pull (and, via the re-clone
-	// fallback, delete the checkout). go-git errors are redacted either way.
-	_, auth := p.resolveRemote(repoURL)
+	// and removing them would leave every later pull failing on authentication
+	// while the existing checkout keeps serving stale content. go-git errors
+	// are redacted either way.
+	cleanURL, auth := p.resolveRemote(repoURL)
 	if auth == nil {
 		if hasPersistedCredentials(repo) {
 			p.persistedCredsWarn.Do(func() {
@@ -359,13 +448,26 @@ func (p *Puller) pull(ctx context.Context, repoURL, branch, destPath string) (_ 
 		p.logger.Info("removed credentials persisted in .git/config remote URL", "dest", destPath)
 	}
 
+	// The configured URL always wins: when it differs from the URL the checkout
+	// was cloned from, fetch from it so a moved repository is adopted on the
+	// next sync instead of pulling from a remote that no longer exists. The
+	// override carries the configured (cleaned) URL and the configured auth
+	// only — credentials left in .git/config are never forwarded elsewhere.
+	var overrideURL string
+	if persisted, ok := persistedOriginURL(repo); ok && remoteURLDiffers(persisted, cleanURL) {
+		overrideURL = cleanURL
+		span.SetAttributes(attribute.Bool("gitops.remote_override", true))
+		p.warnRemoteOverride(destPath, persisted, cleanURL, auth == nil && hasPersistedCredentials(repo))
+	}
+
 	// Use FetchContext + hard reset instead of PullContext so we can set
 	// Tags: NoTags — PullOptions does not expose a Tags field.
-	fetchErr := repo.FetchContext(ctx, &git.FetchOptions{
-		Auth:  auth,
-		Depth: p.depth,
-		Tags:  git.NoTags,
-		Force: true,
+	fetchErr := pullFetch(repo, ctx, &git.FetchOptions{
+		RemoteURL: overrideURL,
+		Auth:      auth,
+		Depth:     p.depth,
+		Tags:      git.NoTags,
+		Force:     true,
 	})
 
 	switch {
@@ -375,17 +477,15 @@ func (p *Puller) pull(ctx context.Context, repoURL, branch, destPath string) (_ 
 		p.logger.Debug("already up to date", "dest", destPath)
 		return false, nil
 	default:
-		// Shallow clone + fetch is a known go-git limitation.
-		// Fall back to delete and re-clone.
-		p.logger.Warn("pull failed, falling back to re-clone",
-			"dest", destPath, "error", redactError(fetchErr))
-		if removeErr := os.RemoveAll(destPath); removeErr != nil {
-			return false, fmt.Errorf("gitops: failed to clear for re-clone %s: %w", destPath, removeErr)
-		}
-		if cloneErr := p.clone(ctx, repoURL, branch, destPath); cloneErr != nil {
-			return false, cloneErr
-		}
-		return true, nil
+		// A fetch only fails because of the local checkout (unreadable refs or
+		// objects, a lost remote configuration) in a few cases; the classification
+		// happens once in CloneOrPull. Everything else — network, DNS, revoked
+		// token, remote outage, or a branch that no longer exists upstream —
+		// returns with the existing checkout in place: templates, static files and
+		// media are read from it on every request, so removing it would take the
+		// site's content offline until a later clone succeeded, and with the poll
+		// strategy that would repeat on every tick.
+		return false, fetchErr
 	}
 
 	// Resolve the remote tracking ref and hard-reset the worktree.
@@ -393,24 +493,28 @@ func (p *Puller) pull(ctx context.Context, repoURL, branch, destPath string) (_ 
 		plumbing.NewRemoteReferenceName("origin", branch), true,
 	)
 	if err != nil {
-		return false, fmt.Errorf("gitops: resolve remote ref %s: %w", destPath, err)
+		// The fetch succeeded, so the local repository is readable: a fresh
+		// clone cannot repair this (it fails the same way), and retrying one on
+		// every tick would only double the footprint. Loud, but not repaired.
+		return false, fmt.Errorf("gitops: remote branch %q not found in %s after fetching (check sync.branch): %w",
+			branch, destPath, afterFetch(err))
 	}
 
 	wt, err := repo.Worktree()
 	if err != nil {
-		return false, fmt.Errorf("gitops: worktree %s: %w", destPath, err)
+		return false, fmt.Errorf("gitops: worktree %s: %w", destPath, afterFetch(err))
 	}
 
 	if err := wt.Reset(&git.ResetOptions{
 		Commit: remoteRef.Hash(),
 		Mode:   git.HardReset,
 	}); err != nil {
-		return false, fmt.Errorf("gitops: reset %s: %w", destPath, err)
+		return false, fmt.Errorf("gitops: reset %s: %w", destPath, afterFetch(err))
 	}
 
 	headAfter, err := repo.Head()
 	if err != nil {
-		return false, fmt.Errorf("gitops: head after pull %s: %w", destPath, err)
+		return false, fmt.Errorf("gitops: head after pull %s: %w", destPath, afterFetch(err))
 	}
 
 	changed := headBefore.Hash() != headAfter.Hash()
@@ -431,6 +535,991 @@ func (p *Puller) pull(ctx context.Context, repoURL, branch, destPath string) (_ 
 		p.logger.Debug("already up to date", "dest", destPath)
 	}
 	return changed, nil
+}
+
+// Prefixes for the directories a re-clone creates inside destPath. They live in
+// the overlay's reserved namespace (overlayfs.ReservedPrefix), which refuses and
+// hides every path under it, so scaffolding is never scanned or served even if a
+// route ever serves the content root. The random suffix from the temp-dir call keeps
+// occurrences unique, so leftovers from an interrupted swap can never be
+// mistaken for the checkout.
+const (
+	recloneStagingPrefix = ".blogflow-reclone-"
+	recloneHoldPrefix    = ".blogflow-old-"
+
+	// reservedNamespacePrefix is overlayfs.ReservedPrefix: the namespace the
+	// overlay refuses and hides. It is duplicated here so gitops does not import
+	// the overlay package; TestReclonePrefixesAreReserved keeps the two equal.
+	reservedNamespacePrefix = ".blogflow-"
+
+	// swapRecordName is the swap record, written inside the staged clone's .git.
+	// Git refuses ".git" path components, so a content repo cannot commit it, and
+	// the record moves into the live .git in the same rename that commits the
+	// swap. It is the only durable statement of what the swap was doing.
+	swapRecordName  = "blogflow-swap"
+	swapRecordMagic = "blogflow-swap v1"
+	swapRecordEnd   = "END"
+
+	// maxSwapRecordSize bounds the record read: it holds a handful of names.
+	maxSwapRecordSize = 64 << 10
+)
+
+// swapRecord describes a re-clone swap that is in flight: the holding directory
+// the previous checkout was parked in, the staging directory the new clone was
+// built in, and the top-level names the staged clone adds that the live
+// checkout does not have.
+type swapRecord struct {
+	hold    string
+	staging string
+	newOnly []string
+}
+
+// errInvalidSwapRecord reports a record that exists but cannot be trusted. The
+// sweep turns it into a loud error and touches nothing.
+var errInvalidSwapRecord = errors.New("invalid swap record")
+
+// encodeSwapRecord serialises a record: a version magic line, then every field
+// NUL-terminated, then an end sentinel. NUL cannot appear in a file name and the
+// fields are read as bytes, so a name that is not valid UTF-8 round-trips, which
+// is why this is not JSON. The trailing sentinel makes a truncated record
+// detectable.
+func encodeSwapRecord(rec swapRecord) []byte {
+	var buf bytes.Buffer
+	buf.WriteString(swapRecordMagic)
+	buf.WriteByte('\n')
+	fields := make([]string, 0, len(rec.newOnly)+3)
+	fields = append(fields, rec.hold, rec.staging)
+	fields = append(fields, rec.newOnly...)
+	fields = append(fields, swapRecordEnd)
+	for _, field := range fields {
+		buf.WriteString(field)
+		buf.WriteByte(0)
+	}
+	return buf.Bytes()
+}
+
+// decodeSwapRecord parses a record written by encodeSwapRecord.
+func decodeSwapRecord(data []byte) (swapRecord, error) {
+	magic, rest, ok := bytes.Cut(data, []byte("\n"))
+	if !ok || string(magic) != swapRecordMagic {
+		return swapRecord{}, fmt.Errorf("%w: bad magic line", errInvalidSwapRecord)
+	}
+	if len(rest) == 0 || rest[len(rest)-1] != 0 {
+		return swapRecord{}, fmt.Errorf("%w: truncated (no terminating NUL)", errInvalidSwapRecord)
+	}
+	fields := strings.Split(string(rest[:len(rest)-1]), "\x00")
+	if len(fields) < 3 || fields[len(fields)-1] != swapRecordEnd {
+		return swapRecord{}, fmt.Errorf("%w: missing end sentinel", errInvalidSwapRecord)
+	}
+	fields = fields[:len(fields)-1]
+
+	return swapRecord{hold: fields[0], staging: fields[1], newOnly: fields[2:]}, nil
+}
+
+// validateSwapRecord rejects a record whose fields could make recovery act on a
+// path the engine never created: every name must be a single element, the two
+// directory names must be in the re-clone's own namespace, and no name may be
+// ".git" or inside the reserved namespace.
+func validateSwapRecord(rec swapRecord) error {
+	if err := validateScaffoldingDirName(rec.hold); err != nil {
+		return fmt.Errorf("%w: holding dir: %w", errInvalidSwapRecord, err)
+	}
+	if err := validateScaffoldingDirName(rec.staging); err != nil {
+		return fmt.Errorf("%w: staging dir: %w", errInvalidSwapRecord, err)
+	}
+	for _, name := range rec.newOnly {
+		if err := validateCheckoutName(name); err != nil {
+			return fmt.Errorf("%w: new-only name: %w", errInvalidSwapRecord, err)
+		}
+	}
+
+	return nil
+}
+
+func validateScaffoldingDirName(name string) error {
+	if err := validateSingleElement(name); err != nil {
+		return err
+	}
+	if !isScaffoldingName(name) {
+		return fmt.Errorf("%q is not a re-clone directory name", name)
+	}
+
+	return nil
+}
+
+func validateCheckoutName(name string) error {
+	if err := validateSingleElement(name); err != nil {
+		return err
+	}
+	if strings.EqualFold(name, ".git") {
+		return fmt.Errorf("%q is not a checkout entry name", name)
+	}
+	if hasReservedPrefix(name) {
+		return fmt.Errorf("%q is inside the reserved namespace", name)
+	}
+
+	return nil
+}
+
+// validateSingleElement rejects a name that is not one directory entry: empty,
+// ".", "..", or containing a path separator. A backslash is a legal file-name
+// character on the platforms that ship (Linux, macOS), so it is only rejected
+// where filepath.Separator says it is a separator; rejecting it everywhere would
+// make a repo that contains one impossible to re-clone.
+func validateSingleElement(name string) error {
+	if name == "" || name == "." || name == ".." {
+		return fmt.Errorf("%q is not a checkout entry name", name)
+	}
+	if strings.ContainsRune(name, '/') || strings.ContainsRune(name, filepath.Separator) {
+		return fmt.Errorf("%q is not a single path element", name)
+	}
+	if !filepath.IsLocal(name) {
+		return fmt.Errorf("%q is not a local path element", name)
+	}
+
+	return nil
+}
+
+// hasReservedPrefix reports whether name starts with the reserved namespace
+// prefix, compared case-insensitively like the overlay's own policy.
+func hasReservedPrefix(name string) bool {
+	if len(name) < len(reservedNamespacePrefix) {
+		return false
+	}
+
+	return strings.EqualFold(name[:len(reservedNamespacePrefix)], reservedNamespacePrefix)
+}
+
+// writeSwapRecord writes rec into the staging clone's .git atomically: the file
+// is written and fsynced, renamed into place, and the containing directory is
+// fsynced so the rename survives a power loss. It must run after the clone and
+// before the first rename of the swap, and it validates the record through the
+// same validator the reader uses: a record the reader would reject must never be
+// written, or an interruption would stop sync with no way forward.
+func writeSwapRecord(stagingDir string, rec swapRecord) error {
+	if err := validateSwapRecord(rec); err != nil {
+		return err
+	}
+	gitDir := filepath.Join(stagingDir, ".git")
+	if !hasRealDir(gitDir) {
+		return fmt.Errorf("staged clone has no .git directory")
+	}
+	final := filepath.Join(gitDir, swapRecordName)
+	tmpPath := final + ".tmp"
+
+	if writeErr := vfs.writeFile(tmpPath, encodeSwapRecord(rec), 0o600); writeErr != nil {
+		_ = vfs.remove(tmpPath)
+
+		return writeErr
+	}
+	if renameErr := vfs.rename(tmpPath, final); renameErr != nil {
+		_ = vfs.remove(tmpPath)
+
+		return renameErr
+	}
+
+	return vfs.syncDir(gitDir)
+}
+
+// removeSwapRecord unlinks the record inside gitDir and fsyncs the directory, so
+// the removal is durable before any directory it describes is removed. A record
+// that is already gone is not an error.
+func removeSwapRecord(gitDir string) error {
+	path := filepath.Join(gitDir, swapRecordName)
+	if rmErr := vfs.remove(path); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+		return rmErr
+	}
+
+	if syncErr := vfs.syncDir(gitDir); syncErr != nil && !errors.Is(syncErr, fs.ErrNotExist) {
+		return syncErr
+	}
+
+	return nil
+}
+
+// readSwapRecord reads and validates the swap record inside gitDir. ok is false
+// when there is no record at all; an error means a record exists but is
+// unusable, which callers must treat as a loud stop.
+func readSwapRecord(gitDir string) (swapRecord, bool, error) {
+	path := filepath.Join(gitDir, swapRecordName)
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return swapRecord{}, false, nil
+		}
+
+		return swapRecord{}, false, err
+	}
+	if !info.Mode().IsRegular() {
+		return swapRecord{}, false, fmt.Errorf("%w: %s is not a regular file", errInvalidSwapRecord, path)
+	}
+	if info.Size() > maxSwapRecordSize {
+		return swapRecord{}, false, fmt.Errorf("%w: %s is %d bytes", errInvalidSwapRecord, path, info.Size())
+	}
+	data, err := os.ReadFile(path) //nolint:gosec // path is inside destPath's own .git
+	if err != nil {
+		return swapRecord{}, false, err
+	}
+	rec, err := decodeSwapRecord(data)
+	if err != nil {
+		return swapRecord{}, false, err
+	}
+	if err := validateSwapRecord(rec); err != nil {
+		return swapRecord{}, false, err
+	}
+
+	return rec, true, nil
+}
+
+// errLocalRepoUnusable marks a pull failure caused by local repository state —
+// a .git that cannot be opened, or a HEAD that cannot be read — which a fresh
+// clone repairs.
+var errLocalRepoUnusable = errors.New("local repository state unusable")
+
+// errAfterFetch marks a pull failure raised after the fetch succeeded. A
+// successful fetch proves the local repository is readable, so the cause (a
+// sync.branch that does not exist on the remote, or a worktree/reset failure)
+// is not something a second clone repairs, and re-cloning on every poll tick
+// would only double the footprint.
+var errAfterFetch = errors.New("pull failed after a successful fetch")
+
+// afterFetchError marks a pull error as raised after the fetch succeeded
+// without adding its own text to the operator-facing message.
+type afterFetchError struct{ err error }
+
+func (e *afterFetchError) Error() string { return e.err.Error() }
+
+func (e *afterFetchError) Unwrap() error { return e.err }
+
+func (e *afterFetchError) Is(target error) bool { return target == errAfterFetch }
+
+func afterFetch(err error) error { return &afterFetchError{err: err} }
+
+// errCheckoutKept is wrapped into the error returned when a sync failed and the
+// previous checkout was kept and is still being served. Tests assert it with
+// errors.Is, so a broadened re-clone classifier cannot pass them.
+var errCheckoutKept = errors.New("checkout kept")
+
+// keepCheckoutError reports a failed sync whose existing checkout was kept.
+//
+// On go-git 5.19.3 the fetch is also what fails when the tracked branch no
+// longer exists upstream ("couldn't find remote ref"); that is deliberate: the
+// checkout is still valid and is what the site serves.
+type keepCheckoutError struct {
+	dest string
+	err  error
+}
+
+func newKeepCheckoutError(dest string, err error) error {
+	return &keepCheckoutError{dest: dest, err: err}
+}
+
+func (e *keepCheckoutError) Error() string {
+	return fmt.Sprintf("gitops: sync of %s failed, keeping the existing checkout: %v", e.dest, e.err)
+}
+
+func (e *keepCheckoutError) Unwrap() error { return e.err }
+
+func (e *keepCheckoutError) Is(target error) bool { return target == errCheckoutKept }
+
+// pullFailureNeedsReclone reports whether a failed pull was caused by local
+// repository state that only a fresh clone repairs. Everything else is a
+// transport, authentication, remote-side or post-fetch failure: the checkout is
+// still valid and must be kept, since the site serves its content from it.
+//
+// Every arm is reachable from a pull failure (see reclone_test.go): open and
+// HEAD failures arrive wrapped in errLocalRepoUnusable, fetch failures arrive
+// as go-git errors, and post-fetch failures are excluded by errAfterFetch.
+func pullFailureNeedsReclone(err error) bool {
+	switch {
+	case err == nil:
+		return false
+	case errors.Is(err, errAfterFetch):
+		// The fetch succeeded: the repository was readable, so a clone would
+		// fail the same way and looping on it would only double the footprint.
+		return false
+	case errors.Is(err, errLocalRepoUnusable), // .git unopenable or HEAD unreadable
+		errors.Is(err, plumbing.ErrReferenceNotFound), // local refs unreadable
+		errors.Is(err, git.ErrRemoteNotFound),         // .git/config lost its remote
+		errors.Is(err, git.ErrRepositoryNotExists),    // .git no longer a repository
+		errors.Is(err, plumbing.ErrObjectNotFound):    // defensive; not observed on go-git 5.19.3
+		return true
+	}
+	return false
+}
+
+// persistedOriginURL returns the URL recorded for the "origin" remote in
+// .git/config, if there is one.
+func persistedOriginURL(repo *git.Repository) (string, bool) {
+	remote, err := repo.Remote("origin")
+	if err != nil || remote == nil {
+		return "", false
+	}
+	urls := remote.Config().URLs
+	if len(urls) == 0 {
+		return "", false
+	}
+	return urls[0], true
+}
+
+// remoteURLDiffers reports whether a pull must fetch from the configured URL
+// rather than the one persisted at clone time. The two are compared without
+// credentials so a scrub or an embedded token is not mistaken for a moved
+// repository; a persisted URL that cannot be parsed (for example an scp-style
+// "git@host:org/repo") counts as different, and the configured URL wins.
+func remoteURLDiffers(persisted, configured string) bool {
+	if persisted == configured {
+		return false
+	}
+	pu, err := url.Parse(persisted)
+	if err != nil {
+		return true
+	}
+	cu, err := url.Parse(configured)
+	if err != nil {
+		return true
+	}
+	pu.User, cu.User = nil, nil
+	return pu.String() != cu.String()
+}
+
+// warnRemoteOverride logs once per URL pair that the configured URL is being
+// fetched instead of the persisted one. Callers hold p.mu.
+func (p *Puller) warnRemoteOverride(destPath, persisted, configured string, persistedCredsUnused bool) {
+	key := SanitizeURL(persisted) + "\x00" + SanitizeURL(configured)
+	if p.remoteOverrideWarned[key] {
+		return
+	}
+	if p.remoteOverrideWarned == nil {
+		p.remoteOverrideWarned = make(map[string]bool)
+	}
+	p.remoteOverrideWarned[key] = true
+
+	args := []any{
+		"dest", destPath,
+		"configured", SanitizeURL(configured),
+		"persisted", SanitizeURL(persisted),
+	}
+	if persistedCredsUnused {
+		p.logger.Warn("sync.repo no longer matches the URL this checkout was cloned from; fetching from the configured URL. "+
+			"Credentials stored only in .git/config are NOT sent to it — set BLOGFLOW_GIT_TOKEN or an SSH key for the new remote", args...)
+		return
+	}
+	p.logger.Warn("sync.repo no longer matches the URL this checkout was cloned from; fetching from the configured URL", args...)
+}
+
+// isNoSpace reports whether err is a wrapped ENOSPC from the filesystem.
+func isNoSpace(err error) bool { return errors.Is(err, syscall.ENOSPC) }
+
+// warnIfRecloneNoSpace warns once when a re-clone cannot stage because the
+// content volume is full: a re-clone needs room for two checkouts.
+func (p *Puller) warnIfRecloneNoSpace(destPath string, err error) {
+	if !isNoSpace(err) {
+		return
+	}
+	p.recloneNoSpaceWarn.Do(func() {
+		p.logger.Warn("no space left on the content volume while staging a re-clone; a re-clone needs room for two checkouts — "+
+			"size the claim backing the content volume (or resources.requests.ephemeral-storage for the default emptyDir) for at least twice the checkout",
+			"dest", destPath, "error", err)
+	})
+}
+
+// reclone replaces the checkout at destPath with a fresh clone, without ever
+// removing the existing checkout first. The clone is built in a staging
+// directory inside destPath and swapped in only once it is complete, so on any
+// failure the previous content is still there to serve.
+func (p *Puller) reclone(ctx context.Context, repoURL, branch, destPath string) (retErr error) {
+	tracer := otel.Tracer("github.com/khaines/blogflow/gitops")
+	ctx, span := tracer.Start(ctx, "gitops.reclone")
+	defer func() {
+		retErr = redactError(retErr)
+		if retErr != nil {
+			span.SetStatus(codes.Error, retErr.Error())
+			span.RecordError(retErr)
+		}
+		span.End()
+	}()
+	span.SetAttributes(
+		attribute.String("gitops.repo_url", SanitizeURL(repoURL)),
+		attribute.String("gitops.dest", destPath),
+	)
+
+	p.logger.Info("re-cloning repository", "url", SanitizeURL(repoURL), "branch", branch, "dest", destPath)
+
+	// Stage inside destPath: the parent directory is often a read-only root
+	// filesystem (the content directory is a volume mounted under it), and
+	// destPath itself cannot be renamed either when it is a mount point.
+	stagingDir, err := vfs.mkdirTemp(destPath, recloneStagingPrefix)
+	if err != nil {
+		p.warnIfRecloneNoSpace(destPath, err)
+		return fmt.Errorf("gitops: prepare re-clone staging dir in %s: %w", destPath, err)
+	}
+	// Until swapCheckout runs, a failure leaves nothing worth keeping: the staged
+	// clone is incomplete. From then on the swap owns the staging dir, because a
+	// retained previous checkout is only recoverable while its record inside the
+	// staged .git exists.
+	swapStarted := false
+	defer func() {
+		if retErr != nil && !swapStarted {
+			if rmErr := vfs.removeAll(stagingDir); rmErr != nil {
+				p.logger.Warn("could not remove the abandoned re-clone staging dir; the next sync reclaims it",
+					"dest", destPath, "dir", stagingDir, "error", rmErr)
+			}
+		}
+	}()
+
+	if cloneErr := p.clone(ctx, repoURL, branch, stagingDir); cloneErr != nil {
+		p.warnIfRecloneNoSpace(destPath, cloneErr)
+		return fmt.Errorf("gitops: re-clone %s for %s: %w", SanitizeURL(repoURL), destPath, cloneErr)
+	}
+
+	swapStarted = true
+	if swapErr := p.swapCheckout(destPath, stagingDir); swapErr != nil {
+		return fmt.Errorf("gitops: swap re-cloned checkout into %s: %w", destPath, swapErr)
+	}
+
+	p.logger.Info("re-clone complete", "dest", destPath)
+	return nil
+}
+
+// swapCheckout moves the clone in stagingDir (a directory inside destPath) into
+// destPath, replacing its contents. Each name is parked in a holding directory
+// inside destPath and immediately replaced by its staged counterpart, so the
+// window in which a served name is missing is two adjacent local renames rather
+// than the whole swap. The old .git is parked and the new one installed last:
+// that install is the commit point, and a checkout whose .git is still in the
+// staging directory was never replaced.
+//
+// Before the first rename it writes a swap record into the staged clone's .git
+// (see swapRecord): recovery needs to know which names the swap was adding,
+// because a live name that is in neither the holding dir nor staging is
+// otherwise indistinguishable from an old-only name. Same-namespace entries are
+// never parked or installed: they are not part of the checkout.
+//
+// On error the previous checkout is put back. A rollback that fails keeps the
+// holding directory and the swap record so the next sync can finish the restore;
+// both are reported, never swallowed.
+func (p *Puller) swapCheckout(destPath, stagingDir string) (retErr error) {
+	holdDir, err := vfs.mkdirTemp(destPath, recloneHoldPrefix)
+	if err != nil {
+		return fmt.Errorf("prepare holding dir: %w", err)
+	}
+
+	staging := filepath.Base(stagingDir)
+	holding := filepath.Base(holdDir)
+
+	parked := make([]string, 0, 8)
+	installed := make([]string, 0, 8)
+
+	// putBack restores every parked entry. It is idempotent and reports what it
+	// could not restore instead of discarding the failure.
+	putBack := func() error {
+		var errs []error
+		stuck := make([]string, 0, len(parked))
+		for _, name := range parked {
+			if mvErr := vfs.rename(filepath.Join(holdDir, name), filepath.Join(destPath, name)); mvErr != nil {
+				stuck = append(stuck, name)
+				errs = append(errs, fmt.Errorf("restore %q: %w", name, mvErr))
+			}
+		}
+		if len(errs) > 0 {
+			p.logger.Error("could not restore the previous checkout after a failed re-clone swap",
+				"dest", destPath, "dir", holdDir, "entries", stuck, "error", errors.Join(errs...))
+			return fmt.Errorf("restore the previous checkout kept in %s (not restored: %s): %w",
+				holdDir, strings.Join(stuck, ", "), errors.Join(errs...))
+		}
+		return nil
+	}
+
+	// removeInstalled undoes a partial install of new entries.
+	removeInstalled := func() error {
+		var errs []error
+		for _, name := range installed {
+			if rmErr := vfs.removeAll(filepath.Join(destPath, name)); rmErr != nil {
+				p.logger.Warn("could not undo a partially installed re-clone entry",
+					"dest", destPath, "entry", name, "error", rmErr)
+				errs = append(errs, fmt.Errorf("undo install %q: %w", name, rmErr))
+			}
+		}
+		return errors.Join(errs...)
+	}
+
+	defer func() {
+		if retErr != nil {
+			// A retained parked checkout is only recoverable while its record
+			// exists, so the staging dir is kept with it. When the rollback
+			// emptied the holding dir there is nothing to recover: remove the
+			// transition scaffolding, then the holding dir.
+			if holdDirEmpty(holdDir) {
+				if rmErr := vfs.removeAll(stagingDir); rmErr != nil {
+					// Keep the empty holding dir: the record still names it, so
+					// the next sync finds a restore it can finish instead of
+					// seeing a record without its holding dir — a shape the
+					// engine must never produce.
+					p.logger.Warn("could not remove the abandoned re-clone staging dir; keeping its record and holding dir for the next sync",
+						"dest", destPath, "dir", stagingDir, "holding", holdDir, "error", rmErr)
+
+					return
+				}
+				if rmErr := vfs.remove(holdDir); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+					p.logger.Warn("could not remove the emptied holding dir",
+						"dest", destPath, "dir", holdDir, "error", rmErr)
+				}
+				return
+			}
+			p.logger.Warn("keeping the previous checkout and its swap record after a failed re-clone swap; the next sync retries the restore",
+				"dest", destPath, "dir", holdDir, "staging", stagingDir)
+			return
+		}
+		// Success cleanup order: the holding dir, then the staging dir, then the
+		// record (which the .git install carried into the live checkout). The
+		// staging dir is removed with RemoveAll: it still holds any name the
+		// swap skipped (a committed reserved-path entry), and a single unlink
+		// would fail with "directory not empty" and leave it behind for good.
+		holdErr := vfs.removeAll(holdDir)
+		if holdErr != nil {
+			p.logger.Warn("could not remove the previous checkout after re-clone",
+				"dest", destPath, "dir", holdDir, "error", holdErr)
+		}
+		stagingErr := vfs.removeAll(stagingDir)
+		if stagingErr != nil {
+			p.logger.Warn("could not remove the emptied re-clone staging dir",
+				"dest", destPath, "dir", stagingDir, "error", stagingErr)
+		}
+		if holdErr != nil || stagingErr != nil {
+			// Keep the record — it moved into the live .git with the new
+			// checkout — so the next sync retries the removal instead of leaving
+			// the directory to be classed as foreign for good.
+			p.logger.Warn("keeping the swap record after a failed cleanup; the next sync retries it",
+				"dest", destPath, "record", filepath.Join(destPath, ".git", swapRecordName))
+
+			return
+		}
+		if rmErr := removeSwapRecord(filepath.Join(destPath, ".git")); rmErr != nil {
+			p.logger.Warn("could not remove the swap record; the next sync removes it",
+				"dest", destPath, "record", filepath.Join(destPath, ".git", swapRecordName), "error", rmErr)
+		}
+	}()
+
+	existing, err := os.ReadDir(destPath)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", destPath, err)
+	}
+	staged, err := os.ReadDir(stagingDir)
+	if err != nil {
+		return fmt.Errorf("read staging dir: %w", err)
+	}
+
+	// Names in the reserved namespace are never parked or installed: a
+	// content repo can commit such a path, and it is never served, so the swap
+	// leaves it alone. That also keeps this swap's own scaffolding out of the
+	// name union.
+	oldSet := make(map[string]bool, len(existing))
+	for _, entry := range existing {
+		name := entry.Name()
+		if name == staging || name == holding || hasReservedPrefix(name) {
+			continue
+		}
+		oldSet[name] = true
+	}
+	newSet := make(map[string]bool, len(staged))
+	for _, entry := range staged {
+		name := entry.Name()
+		if hasReservedPrefix(name) {
+			continue
+		}
+		newSet[name] = true
+	}
+
+	newOnly := make([]string, 0, len(newSet))
+	for name := range newSet {
+		if !oldSet[name] {
+			newOnly = append(newOnly, name)
+		}
+	}
+	sort.Strings(newOnly)
+
+	// The record must be durable before the first rename: after that point the
+	// live tree no longer describes the previous checkout.
+	if recErr := writeSwapRecord(stagingDir, swapRecord{hold: holding, staging: staging, newOnly: newOnly}); recErr != nil {
+		return fmt.Errorf("write swap record: %w", recErr)
+	}
+
+	// Park-then-install per name, in sorted order, with .git last: it is the
+	// commit point, so it is the last thing that can go wrong.
+	names := make([]string, 0, len(oldSet)+len(newSet))
+	seen := make(map[string]bool, len(oldSet)+len(newSet))
+	for name := range oldSet {
+		if name != ".git" {
+			names = append(names, name)
+		}
+		seen[name] = true
+	}
+	for name := range newSet {
+		if name != ".git" && !seen[name] {
+			names = append(names, name)
+		}
+		seen[name] = true
+	}
+	sort.Strings(names)
+	if seen[".git"] {
+		names = append(names, ".git")
+	}
+
+	for _, name := range names {
+		if oldSet[name] {
+			if parkErr := vfs.rename(filepath.Join(destPath, name), filepath.Join(holdDir, name)); parkErr != nil {
+				// Undo the partial install first: restoring the parked entries
+				// onto a name that is still installed fails with "file exists"
+				// and would leave a mixed tree for a sync interval.
+				err := fmt.Errorf("park existing entry %q: %w", name, parkErr)
+				return errors.Join(err, removeInstalled(), putBack())
+			}
+			parked = append(parked, name)
+		}
+		if !newSet[name] {
+			continue
+		}
+		if installErr := vfs.rename(filepath.Join(stagingDir, name), filepath.Join(destPath, name)); installErr != nil {
+			err := fmt.Errorf("install new entry %q: %w", name, installErr)
+			return errors.Join(err, removeInstalled(), putBack())
+		}
+		installed = append(installed, name)
+	}
+
+	return nil
+}
+
+// holdDirEmpty reports whether holdDir holds no entries, which after a failed
+// swap means the rollback restored everything.
+func holdDirEmpty(holdDir string) bool {
+	entries, err := os.ReadDir(holdDir)
+	return err != nil || len(entries) == 0
+}
+
+// reclaimScaffolding reclaims what an interrupted re-clone leaves inside
+// destPath, using only facts a content repo cannot forge.
+//
+// Invariants. The exhaustive crash harness (swap_harness_test.go) asserts each:
+//
+//   - I1, no loss: while any previous-checkout entry exists only in a holding
+//     dir, a valid record naming that holding dir exists.
+//   - I2, no wedge: a crash at any mutation of the swap or the sweep leaves a
+//     final state or one the sweep makes progress from. It converges within two
+//     calls and a later CloneOrPull against a reachable remote succeeds. Only
+//     tamper and ambiguity stop it: more than one record, an invalid record, or
+//     — tolerated loudly — a record whose holding dir is gone.
+//   - I3, exact tree: once the sweep finishes, the served tree is exactly the old
+//     checkout or exactly the new one, with no engine scaffolding and no record.
+//   - I4, accepted leak: a crash *inside* one RemoveAll can leave a partly
+//     deleted directory that is then foreign: reported at Warn, never a wedge and
+//     never a loss. The model treats a removal as one atomic operation, so this
+//     is an explicit non-goal rather than a case to repair.
+//
+// Ownership is decided by the swap record (see swapRecord), which lives inside a
+// real .git:
+//
+//   - a staging dir is owned when it holds a real .git or is empty;
+//   - a holding dir is owned only when a record names it, or when it is empty;
+//   - an empty reserved-namespace dir is owned;
+//   - anything else in the namespace (non-empty dirs with no .git and no record,
+//     files, symlinks) is foreign: never deleted, never restored from, never
+//     counted, and reported once at Warn.
+//
+// A record inside a staging .git means the swap did not commit, so the parked
+// checkout is restored from the holding dir the record names and then both named
+// dirs are removed. A record inside the live .git means the swap committed, so
+// only the named dirs are removed and the record goes with them. A staging dir
+// with a real .git and no record means nothing was parked: it is deleted. More
+// than one record, or a record that fails validation, is a loud error that
+// touches nothing and starts no clone.
+//
+// The sweep assumes one writer per destPath, which CloneOrPull guarantees with
+// p.mu: it deletes directories it does not own.
+func (p *Puller) reclaimScaffolding(destPath string) (tolerated bool, err error) {
+	entries, err := os.ReadDir(destPath)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("gitops: read content dir %s: %w", destPath, err)
+	}
+
+	liveGitDir := filepath.Join(destPath, ".git")
+
+	type foundRecord struct {
+		rec swapRecord
+		// fromStaging is set when the record was read from a staging dir's .git.
+		fromStaging bool
+	}
+	var records []foundRecord
+	var stagingDirs []string
+	var emptyDirs []string
+	var foreign []string
+
+	// Classify the namespace first so an invalid record's error can name the
+	// foreign dirs: reading the live record before the scan left that list empty.
+	for _, entry := range entries {
+		name := entry.Name()
+		if !isScaffoldingName(name) {
+			continue
+		}
+		full := filepath.Join(destPath, name)
+		info, statErr := os.Lstat(full)
+		if statErr != nil {
+			return false, fmt.Errorf("gitops: inspect %s: %w", full, statErr)
+		}
+		if !info.IsDir() {
+			// A file or symlink in the namespace was not created by the engine.
+			foreign = append(foreign, name)
+			continue
+		}
+		children, readErr := os.ReadDir(full)
+		if readErr != nil {
+			return false, fmt.Errorf("gitops: read %s: %w", full, readErr)
+		}
+		if len(children) == 0 {
+			// Git cannot track an empty directory, so this is engine scaffolding.
+			emptyDirs = append(emptyDirs, name)
+			continue
+		}
+		if !strings.HasPrefix(name, recloneStagingPrefix) || !hasRealDir(filepath.Join(full, ".git")) {
+			foreign = append(foreign, name)
+			continue
+		}
+		stagingDirs = append(stagingDirs, name)
+		rec, ok, recErr := readSwapRecord(filepath.Join(full, ".git"))
+		if recErr != nil {
+			return false, p.invalidSwapRecordError(destPath, filepath.Join(full, ".git", swapRecordName), recErr, foreign)
+		}
+		if ok {
+			records = append(records, foundRecord{rec: rec, fromStaging: true})
+		}
+	}
+
+	liveRec, haveLive, liveErr := readSwapRecord(liveGitDir)
+	if liveErr != nil {
+		return false, p.invalidSwapRecordError(destPath, filepath.Join(liveGitDir, swapRecordName), liveErr, foreign)
+	}
+	if haveLive {
+		records = append(records, foundRecord{rec: liveRec})
+	}
+
+	if len(records) > 1 {
+		names := make([]string, 0, len(records))
+		for _, r := range records {
+			names = append(names, r.rec.staging)
+		}
+		return false, fmt.Errorf("gitops: %s holds %d swap records (%s); refusing to guess which re-clone is current — see the deployment guide's recovery procedure",
+			destPath, len(records), strings.Join(names, ", "))
+	}
+
+	if len(records) == 1 {
+		// The tolerated "record present, hold dir missing" state is a tamper
+		// signal, not a crash state: the harness asserts no crash or error point
+		// ever reaches it.
+		tolerated, err = p.completeInterruptedSwap(destPath, records[0].rec, records[0].fromStaging)
+		if err != nil {
+			return tolerated, err
+		}
+	}
+
+	// Everything owned and not named by a record is a failed attempt with
+	// nothing parked, or a leftover empty dir: both are disposable.
+	remaining := append(append([]string{}, stagingDirs...), emptyDirs...)
+	if len(remaining) > 0 {
+		if err := p.removeScaffolding(destPath, remaining); err != nil {
+			return tolerated, err
+		}
+	}
+	p.warnForeignScaffolding(destPath, foreign)
+
+	return tolerated, nil
+}
+
+// completeInterruptedSwap finishes (or rolls back) the swap the record
+// describes, then removes what the record names and the record itself.
+//
+// The two routes use one cleanup order, and the record is the marker that makes
+// the order safe:
+//
+//   - restore route: restore the parked entries, unlink and fsync the staging
+//     record, then remove the staging dir and the holding dir. Once the record is
+//     gone the leftovers are states the disposable rules already cover (a staging
+//     .git with no record, an empty dir), so a crash at any later step is
+//     finished by the next sweep without another record.
+//   - committed route: remove the holding dir, then the staging dir, then unlink
+//     and fsync the live record. Unlinking the record first would leave a
+//     non-empty holding dir with no record naming it, i.e. a full previous
+//     checkout classed as foreign and leaked.
+//
+// A named directory that is already gone is tolerated: cleanup can be resumed
+// after a crash partway through it.
+func (p *Puller) completeInterruptedSwap(destPath string, rec swapRecord, fromStaging bool) (bool, error) {
+	holdPath := filepath.Join(destPath, rec.hold)
+	stagingPath := filepath.Join(destPath, rec.staging)
+
+	if !fromStaging {
+		// Committed: the new .git is live, so only the named dirs are removed.
+		if err := p.removeScaffolding(destPath, []string{rec.hold, rec.staging}); err != nil {
+			// Keep the record: it is the only evidence that these directories are
+			// the engine's, so the next sync retries the removal instead of
+			// leaking a full previous checkout as a foreign dir.
+			p.logger.Warn("keeping the swap record after a failed cleanup; the next sync retries it",
+				"dest", destPath, "error", err)
+
+			return false, nil
+		}
+
+		return false, removeSwapRecord(filepath.Join(destPath, ".git"))
+	}
+
+	stagingGitDir := filepath.Join(stagingPath, ".git")
+
+	if !hasRealDir(holdPath) {
+		// "Record present, hold dir missing." The engine cannot produce this: the
+		// record is unlinked and fsynced before either directory is removed on
+		// this route, and the swap's failure cleanup keeps the (empty) holding dir
+		// whenever it could not remove the staging dir that holds the record.
+		// Since the record lives in
+		// a real .git that content cannot write, only tamper (or a power loss on
+		// an fs without ordered metadata) reaches here, and refusing would stop
+		// sync — takedowns included — until someone worked on the volume by hand.
+		// So tolerate it loudly: restore nothing, delete no live name, drop the
+		// record and the staging dir it was found in, and let the pull bring the
+		// tracked tree back to upstream.
+		p.logger.Error("swap record names a holding dir that is not there; no live name is deleted, the record is dropped and the sync continues",
+			"dest", destPath, "staging", stagingPath, "missing_hold", rec.hold)
+		if rmErr := removeSwapRecord(stagingGitDir); rmErr != nil {
+			return false, fmt.Errorf("gitops: drop the orphaned swap record in %s: %w", stagingPath, rmErr)
+		}
+		if err := p.removeScaffolding(destPath, []string{rec.staging}); err != nil {
+			return false, err
+		}
+
+		return true, nil
+	}
+
+	if restoreErr := restoreParkedCheckout(destPath, holdPath, rec.newOnly); restoreErr != nil {
+		p.logger.Error("could not restore the previous checkout parked by an interrupted re-clone; keeping it and attempting no clone",
+			"dest", destPath, "dir", holdPath, "error", restoreErr)
+		return false, fmt.Errorf("gitops: restore the previous checkout parked in %s by an interrupted re-clone in %s: %w",
+			holdPath, destPath, restoreErr)
+	}
+	p.logger.Warn("restored the previous checkout parked by an interrupted re-clone",
+		"dest", destPath, "dir", holdPath)
+
+	// The restore is done: drop the record (and fsync it) before either
+	// directory goes, so no crash can leave a record naming a directory that is
+	// already gone.
+	if rmErr := removeSwapRecord(stagingGitDir); rmErr != nil {
+		return false, fmt.Errorf("gitops: remove the swap record in %s after restoring it: %w", stagingPath, rmErr)
+	}
+	if err := p.removeScaffolding(destPath, []string{rec.staging, rec.hold}); err != nil {
+		return false, err
+	}
+
+	return false, nil
+}
+
+// invalidSwapRecordError reports a record the sweep will not act on. Its message
+// names the record and the error; the log line also lists the foreign dirs seen
+// so far so an operator can tell an invalid record from a committed reserved path.
+func (p *Puller) invalidSwapRecordError(destPath, path string, err error, foreign []string) error {
+	p.logger.Error("refusing to use an invalid swap record; touching nothing and starting no clone",
+		"dest", destPath, "record", path, "foreign", foreign, "error", err)
+
+	return fmt.Errorf("gitops: invalid swap record in %s (%s): %w", destPath, path, err)
+}
+
+// warnForeignScaffolding reports reserved-namespace entries the engine did not
+// create, once per process: they are never served, and they are left alone.
+func (p *Puller) warnForeignScaffolding(destPath string, foreign []string) {
+	if len(foreign) == 0 {
+		return
+	}
+	p.foreignScaffoldingWarn.Do(func() {
+		p.logger.Warn("content repo commits reserved paths; they are never served and are left in place",
+			"dest", destPath, "dirs", foreign)
+	})
+}
+
+// restoreParkedCheckout undoes a swap that did not commit. Every entry parked in
+// holdDir is moved back over its live counterpart, and only the names the record
+// lists as new-only are removed: a live name that is neither held nor listed in
+// the record was never touched by the swap, so it is old content and stays. It is
+// idempotent, so a crash during recovery is recovered on the next attempt.
+func restoreParkedCheckout(destPath, holdDir string, newOnly []string) error {
+	held, err := os.ReadDir(holdDir)
+	if err != nil {
+		return fmt.Errorf("read holding dir %s: %w", holdDir, err)
+	}
+
+	heldSet := make(map[string]bool, len(held))
+	var errs []error
+	for _, entry := range held {
+		name := entry.Name()
+		heldSet[name] = true
+		live := filepath.Join(destPath, name)
+		if rmErr := vfs.removeAll(live); rmErr != nil {
+			errs = append(errs, fmt.Errorf("remove partially installed %q: %w", name, rmErr))
+			continue
+		}
+		if mvErr := vfs.rename(filepath.Join(holdDir, name), live); mvErr != nil {
+			errs = append(errs, fmt.Errorf("restore %q: %w", name, mvErr))
+		}
+	}
+
+	for _, name := range newOnly {
+		if heldSet[name] {
+			continue
+		}
+		if rmErr := vfs.removeAll(filepath.Join(destPath, name)); rmErr != nil {
+			errs = append(errs, fmt.Errorf("remove newly installed %q: %w", name, rmErr))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// removeScaffolding deletes the named scaffolding entries inside destPath,
+// logging each removal at Info and each failure at Warn. A name that is no longer
+// there is not an error: cleanup can be interrupted and resumed.
+func (p *Puller) removeScaffolding(destPath string, names []string) error {
+	var errs []error
+	for _, name := range names {
+		full := filepath.Join(destPath, name)
+		if _, statErr := os.Lstat(full); errors.Is(statErr, fs.ErrNotExist) {
+			continue
+		}
+		if rmErr := vfs.removeAll(full); rmErr != nil {
+			p.logger.Warn("could not remove re-clone scaffolding",
+				"dest", destPath, "dir", full, "error", rmErr)
+			errs = append(errs, fmt.Errorf("remove %s: %w", full, rmErr))
+			continue
+		}
+		p.logger.Info("removed re-clone scaffolding", "dest", destPath, "dir", full)
+	}
+
+	return errors.Join(errs...)
+}
+
+// isScaffoldingName reports whether a top-level entry inside destPath carries one
+// of the re-clone's own prefixes. It is case-sensitive on purpose: the engine
+// creates lower-case names, and a differently-cased name is not something it
+// wrote, so it is treated as foreign. Do not "fix" this to match
+// hasReservedPrefix, which is case-insensitive because it mirrors the overlay's
+// publishing policy.
+func isScaffoldingName(name string) bool {
+	return strings.HasPrefix(name, recloneStagingPrefix) || strings.HasPrefix(name, recloneHoldPrefix)
+}
+
+// hasRealDir reports whether path is a real directory (not a symlink), so a
+// committed symlink can never be used as a restore source or as evidence that a
+// swap committed.
+func hasRealDir(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.IsDir()
 }
 
 // cleanNonSparsePaths removes top-level files and directories from destPath
@@ -455,7 +1544,7 @@ func (p *Puller) cleanNonSparsePaths(destPath string) error {
 		if name == ".git" || allowed[name] {
 			continue
 		}
-		if err := os.RemoveAll(filepath.Join(destPath, name)); err != nil {
+		if err := vfs.removeAll(filepath.Join(destPath, name)); err != nil {
 			return fmt.Errorf("remove %s: %w", name, err)
 		}
 	}

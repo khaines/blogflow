@@ -95,6 +95,15 @@ func buildSearchIndexSafe(ctx context.Context, idx *content.Index, cfg config.Se
 	return search.Build(ctx, idx, cfg, gen)
 }
 
+// contentInvalidator is implemented by overlayfs.OverlayFS. A sync can replace
+// or remove any file the overlay resolved, including files that were missing
+// while the checkout was being swapped, so cached "not in this layer" answers
+// recorded against the previous checkout must not outlive it: a cached miss pins
+// the path to the embedded defaults for the life of the process.
+type contentInvalidator interface {
+	InvalidateAll()
+}
+
 // newContentReloader builds a ContentReloader that reloads config, theme
 // templates, and content (in that order), then flushes the render cache.
 // Config and theme reload failures are logged but do not prevent content
@@ -108,7 +117,24 @@ func newContentReloader(
 	themeEngine *theme.Engine,
 	logger *slog.Logger,
 ) gitops.ContentReloader {
+	// Production passes the *overlayfs.OverlayFS itself (see main.go). Warn at
+	// build time if that ever stops being true: a silent type-assertion miss
+	// would leave the invalidation below unwired with nothing to show for it.
+	invalidator, ok := fsys.(contentInvalidator)
+	if !ok {
+		logger.Warn("content filesystem does not support cache invalidation; " +
+			"a path that missed during a sync may keep resolving to the embedded defaults until restart")
+	}
+
 	return func() error {
+		// 0. Drop cached layer misses before anything resolves through fsys: the
+		// theme reload and the content scan below both read the new checkout, and
+		// a miss observed while the checkout was being swapped would otherwise
+		// pin the path to a lower layer.
+		if invalidator != nil {
+			invalidator.InvalidateAll()
+		}
+
 		// 1. Config reload — may affect content scanning behaviour.
 		if cfgLoader != nil {
 			if _, err := cfgLoader.Reload(); err != nil {

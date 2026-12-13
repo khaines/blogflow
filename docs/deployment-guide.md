@@ -490,8 +490,153 @@ curl -s -X POST \
 
 The content volume uses a PVC (not `emptyDir`) so that cloned content survives
 pod restarts. On startup, go-git detects the existing `.git` directory and
-pulls instead of re-cloning. If the pull fails (e.g., shallow clone corruption),
-it falls back to a full re-clone automatically.
+pulls instead of re-cloning.
+
+A failed pull never takes the site's content offline: the checkout keeps
+serving templates, static files and media while sync retries. The configured
+`sync.repo` URL is always the source of content, so a repository that moves or
+is renamed is adopted on the next fetch. Credentials saved in `.git/config` by
+an older clone are not sent to a different URL: set `BLOGFLOW_GIT_TOKEN` or an
+SSH key for the new remote. If a sync still does not converge (for example the
+new remote has an unrelated history that the configured `sync.branch` cannot
+resolve), fall back to the manual step below.
+
+Sync failures are classified exactly once. An automatic re-clone runs only for
+local repository state that a fresh clone actually repairs:
+
+* a `.git` directory that cannot be opened, or a `HEAD` that cannot be read;
+* a local repository that has lost its remote configuration (`.git/config`);
+* local refs or objects that the fetch itself cannot read.
+
+Everything else is reported and left alone: transport, DNS and authentication
+failures, a remote that is down, a `sync.branch` that does not exist on the
+remote (the error text says "check `sync.branch`"), and any failure after the
+fetch (a worktree or reset error). Those leave the checkout serving its current
+content, which means content deleted upstream keeps being served until a sync
+succeeds. A **corrupt or missing object store is not repaired by a re-clone**:
+the next successful fetch re-downloads the objects and the worktree is hard-reset
+from the remote.
+
+The replacement checkout is built in a staging directory inside the content
+volume and swapped in per top-level name. The previous checkout stays in place
+until the new `.git` is installed, which is the commit point of the swap, so the
+window in which a served name is briefly absent is two adjacent local renames
+rather than the whole swap. Only one process may pull into a content volume:
+replicas must never share a read-write content volume, and every sync path
+(including the webhook) goes through the same serialised pull.
+
+**Size the content volume for two checkouts.** A re-clone stores the new
+checkout beside the old one before swapping, so the volume needs at least twice
+the clone size:
+
+* **PVC** — size the claim that backs the content volume to at least 2× the
+  clone. If you supply your own claim (`persistence.content.existingClaim`),
+  resize it before upgrading; expanding a bound claim requires
+  `allowVolumeExpansion` on the StorageClass. Without the headroom a re-clone
+  fails with `ENOSPC` while staging: the checkout is kept and still served, but
+  it stays stale and the full clone is retried on every sync (the log carries a
+  "no space left on the content volume" warning).
+* **`emptyDir` (the chart default when `persistence.content.enabled` is false)** —
+  the doubling is charged to node ephemeral storage, which has no separate
+  knob in that shape. Set `resources.requests.ephemeral-storage` to at least 2×
+  the clone so the scheduler accounts for it, and enable the content PVC for
+  repos above a few hundred MiB. Do not use an `emptyDir` `sizeLimit`: going
+  over it evicts the pod, possibly in the middle of a swap.
+
+One residual to know about: a swap that fails and is rolled back returns an
+error, so no content reload runs for it. A page that was cached as "missing"
+during that window keeps resolving to the embedded defaults until the next sync
+that changes content, or a restart. Restarting the pod is the quickest fix.
+
+#### Recovering from an interrupted re-clone
+
+`<content>/.blogflow-reclone-*` is a staged clone; `<content>/.blogflow-old-*` is
+the previous checkout parked for the swap. Both are in the reserved namespace:
+the overlay refuses and hides every path under `.blogflow-`, so neither is ever
+scanned or served.
+
+The engine marks its own scaffolding. Before the first rename a swap writes a
+record into the staged clone's `.git` (`blogflow-swap`) naming the holding
+directory, the staging directory and the names the swap adds; the record commits
+with the checkout, because the new `.git` is installed last. The next sync uses
+it to finish an interrupted swap: with the record in a staging `.git` the swap did
+not commit, so the parked checkout is restored and only the names the record
+lists as new are removed; with the record in the live `.git` the swap committed,
+so only the named directories are removed. On a committed swap the record is
+dropped only after its directories are gone, so a cleanup that fails is retried
+on the next sync; on a restore it is dropped once the parked checkout is back,
+and the leftovers are removed on the next sync. Each removal is logged at Info
+and a restore at Warn.
+
+Directories the engine did not create are left alone. A record can only be
+written inside a real `.git`, which a content repository cannot commit, so a
+repo-tracked `.blogflow-*` path is never treated as scaffolding: it is not
+deleted, not restored from, and not counted, and it is never served either. The
+engine logs one warning per process ("content repo commits reserved paths") and
+carries on syncing. A warning that names a `.blogflow-*` directory the content
+repo does **not** contain is leftover engine state from a crash inside a removal:
+it is never served, and the procedure below reclaims it at a convenient time.
+
+This recovery covers a **process crash only**. The record file is fsynced; the
+renames and directory entries are not.
+
+**Never delete scaffolding directories by hand.** The engine recovers by itself on
+the next sync, restart included. If sync stops with a refusal error, use the one
+procedure that is safe in every state:
+
+1. Copy the whole content directory aside (on a PVC; an `emptyDir` is discarded
+   with the pod — see the steps per deployment shape below).
+2. Delete the content directory.
+3. Restart, and let BlogFlow clone it fresh. The remote must be reachable; until
+   it is, the site serves the embedded defaults and the copy you set aside is the
+   fallback.
+4. Once the fresh clone is serving correctly, delete the copy you set aside. It
+   can hold content removed upstream — for example under a takedown — and git
+   objects for it, so treat it as you would any backup of that content.
+
+| Symptom | Meaning | Action |
+|---|---|---|
+| `ls -a <content>/` shows `.blogflow-old-*` or `.blogflow-reclone-*` | The swap did not finish, or its cleanup was interrupted | Nothing: the next sync finishes it. Do not delete it by hand; use the procedure above only if sync actually stops |
+| Sync stops with `invalid swap record` | The `blogflow-swap` record is damaged (truncated, bad magic, or names outside the checkout) | The engine refuses to guess and touches nothing. Use the procedure above |
+| Sync stops with `holds N swap records` | More than one record exists (two interrupted re-clones, or manual interference) | Use the procedure above |
+| A warning names a `.blogflow-*` directory that is not in the content repo | Leftover engine state from a crash inside a removal | Never served. The procedure above reclaims it when convenient; nothing is wrong with the running site |
+| `.blogflow-*` directories keep coming back | Re-clone fails repeatedly (remote down, auth, `ENOSPC`) | Fix the underlying sync failure; check the `gitops.reclone` span and the log lines named above |
+| The repo itself contains `.blogflow-*` paths | Content repos must not commit reserved paths; they are hidden and left alone, and the sync continues | Remove them upstream if they are unexpected. Nothing is served from them |
+| Sync errors mention `check sync.branch` | The configured branch is not in the fetched repository | Correct `sync.branch`, then let the next sync pull; no volume work needed |
+| Auth failures after changing `sync.repo` | Credentials stored only in `.git/config` are not forwarded to the new URL (the "sync.repo no longer matches" warning says so) | Configure `BLOGFLOW_GIT_TOKEN` or an SSH key for the new remote; deleting the content directory is the last resort |
+
+Steps for that procedure, per shipped deployment shape (the BlogFlow image has no
+shell):
+
+* `emptyDir`: the volume is discarded with the pod, so there is nothing to put a
+  copy back into. Make sure the remote is reachable, then delete the pod; the next
+  pod starts with an empty volume and clones fresh. The image has no shell and no
+  `tar`, so `kubectl cp` from the BlogFlow container does not work.
+
+* PVC, in this order:
+
+  1. Scale the BlogFlow Deployment to 0 and wait for the pod to terminate before
+     touching the claim. The claim is `ReadWriteOnce`, so a second pod would
+     otherwise get stuck on Multi-Attach, or race a running sync.
+  2. Mount the claim in a temporary helper pod. Its image must have a shell and
+     `tar`, and it must run as the same uid/fsGroup (65532).
+  3. Copy the data out.
+  4. Delete the **contents** of the content directory, including dot entries. The
+     directory itself is the mount root and cannot be removed.
+  5. Delete the helper pod.
+  6. Scale the Deployment back up. BlogFlow clones fresh.
+
+Deleting the content directory removes the parked working-tree copy of content
+that must no longer be served, **not** the content itself: removed files can
+still exist as git objects in the old `.git` (never served, since the overlay
+refuses `.git`) and in any volume snapshot or backup taken while it existed. For
+a true erasure, rewrite history upstream, then use this procedure so the next
+sync does a fresh clone from the rewritten history, and handle snapshots and
+backups separately.
+
+Manual switch of remote or branch follows the same procedure: copy the content
+directory aside, delete it, and let the next sync clone from the corrected
+`sync.repo` or `sync.branch`.
 
 ### Authentication setup
 

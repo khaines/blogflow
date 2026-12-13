@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -190,3 +191,83 @@ func TestBootstrapContent_PullExisting(t *testing.T) {
 		t.Fatalf("expected post file after pull: %v", err)
 	}
 }
+
+// The bootstrap failure log must say which of the two opposite outcomes
+// happened: a failed pull keeps the previous checkout and the site keeps
+// serving it, while a failed first clone leaves only the embedded defaults.
+func TestBootstrapContent_LogDistinguishesKeptCheckout(t *testing.T) {
+	t.Parallel()
+
+	srcDir := t.TempDir()
+	repo, err := git.PlainInit(srcDir, false)
+	if err != nil {
+		t.Fatalf("init source repo: %v", err)
+	}
+	postContent := "---\ntitle: Bootstrap Test\ndate: 2024-01-01T00:00:00Z\n---\nBootstrap content\n"
+	if mkErr := os.MkdirAll(filepath.Join(srcDir, "posts"), 0o750); mkErr != nil {
+		t.Fatalf("mkdir posts: %v", mkErr)
+	}
+	if writeErr := os.WriteFile(filepath.Join(srcDir, "posts", "test.md"), []byte(postContent), 0o600); writeErr != nil {
+		t.Fatalf("write post: %v", writeErr)
+	}
+	wt, err := repo.Worktree()
+	if err != nil {
+		t.Fatalf("worktree: %v", err)
+	}
+	if _, err := wt.Add("posts/test.md"); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	if _, err := wt.Commit("initial commit", &git.CommitOptions{
+		Author: &object.Signature{Name: "test", Email: "test@test.com", When: time.Now()},
+	}); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	bareRepo := filepath.Join(t.TempDir(), "bare")
+	if _, err := git.PlainClone(bareRepo, true, &git.CloneOptions{URL: srcDir}); err != nil {
+		t.Fatalf("bare clone: %v", err)
+	}
+
+	destDir := filepath.Join(t.TempDir(), "content")
+
+	logs := &bufferLogger{}
+	cfg := config.Default()
+	cfg.Sync.Repo = bareRepo
+	cfg.Sync.Branch = "master"
+
+	// Seed the checkout, then break the remote so the next pull fails.
+	bootstrapContent(cfg, destDir, logs.logger())
+	if !strings.Contains(logs.String(), "repository cloned successfully") {
+		t.Fatalf("expected the seeding clone to succeed, got: %s", logs.String())
+	}
+	logs.Reset()
+	if err := os.RemoveAll(bareRepo); err != nil {
+		t.Fatalf("remove remote: %v", err)
+	}
+
+	bootstrapContent(cfg, destDir, logs.logger())
+	if got := logs.String(); !strings.Contains(got, "serving the existing checkout") {
+		t.Fatalf("expected the failed pull to report the existing checkout, got: %s", got)
+	} else if strings.Contains(got, "serving embedded defaults") {
+		t.Fatalf("a failed pull must not claim the defaults are being served: %s", got)
+	}
+
+	// A first clone that fails has no checkout to fall back to.
+	freshLogs := &bufferLogger{}
+	bootstrapContent(cfg, filepath.Join(t.TempDir(), "fresh"), freshLogs.logger())
+	if got := freshLogs.String(); !strings.Contains(got, "serving embedded defaults") {
+		t.Fatalf("expected a failed first clone to report the embedded defaults, got: %s", got)
+	}
+}
+
+// bufferLogger collects log output for assertions.
+type bufferLogger struct {
+	buf strings.Builder
+}
+
+func (b *bufferLogger) logger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(&b.buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+}
+
+func (b *bufferLogger) String() string { return b.buf.String() }
+
+func (b *bufferLogger) Reset() { b.buf.Reset() }
