@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/khaines/blogflow/internal/content"
 	"golang.org/x/text/unicode/norm"
@@ -114,8 +116,16 @@ func (si *SearchIndex) Search(ctx context.Context, src *content.Index, query str
 		Duration:  0,
 	}
 
-	ranked := si.rank(terms)
-	resp.Total = len(ranked)
+	// Only the documents up to the end of the requested page need to be in
+	// ranked order. Compute the window size defensively so offset+limit cannot
+	// overflow; a non-positive or oversized window falls back to a full sort.
+	window := offset + limit
+	if window < offset {
+		window = 0
+	}
+
+	ranked, total := si.rank(terms, window)
+	resp.Total = total
 	resp.TotalPages = totalPages(resp.Total, limit)
 	resp.Page = offset/limit + 1
 
@@ -123,6 +133,9 @@ func (si *SearchIndex) Search(ctx context.Context, src *content.Index, query str
 		end := offset + limit
 		if end > resp.Total {
 			end = resp.Total
+		}
+		if end > len(ranked) {
+			end = len(ranked)
 		}
 		termSet := toSet(terms)
 		page := ranked[offset:end]
@@ -137,11 +150,19 @@ func (si *SearchIndex) Search(ctx context.Context, src *content.Index, query str
 	return resp, nil
 }
 
-// rank scores all documents matching any query term and returns them sorted by
-// quantized score descending, then Date descending, then Slug ascending.
-func (si *SearchIndex) rank(terms []string) []scored {
+// rank scores all documents matching any query term and returns the best
+// `window` of them (or all of them when window <= 0 or window >= the number of
+// matches) in ranked order: quantized score descending, then Date descending,
+// then Slug ascending. It also returns the total number of matches so paging
+// metadata stays exact.
+//
+// Selection is partial: a bounded heap keeps only the best `window` candidates,
+// so a query that matches every document no longer sorts the whole corpus. Only
+// the window that can actually be paged through is ordered. When the window
+// covers every match the ordering is identical to a full sort.
+func (si *SearchIndex) rank(terms []string, window int) ([]scored, int) {
 	if len(terms) == 0 {
-		return nil
+		return nil, 0
 	}
 	n := len(si.docs)
 	scores := make(map[uint32]float64)
@@ -158,22 +179,94 @@ func (si *SearchIndex) rank(terms []string) []scored {
 		}
 	}
 
-	ranked := make([]scored, 0, len(scores))
-	for id, sc := range scores {
-		ranked = append(ranked, scored{docID: id, quantized: quantize(sc)})
+	total := len(scores)
+	if total == 0 {
+		return nil, 0
 	}
+
+	// Full-sort path: everything that matched fits in the paging window.
+	if window <= 0 || window >= total {
+		ranked := make([]scored, 0, total)
+		for id, sc := range scores {
+			ranked = append(ranked, scored{docID: id, quantized: quantize(sc)})
+		}
+		si.sortRanked(ranked)
+		return ranked, total
+	}
+
+	// Partial-selection path: keep the best `window` in a heap whose root is
+	// the worst kept candidate, so a better candidate displaces it in O(log k).
+	heap := make(worstFirstHeap, 0, window)
+	for id, sc := range scores {
+		cand := scored{docID: id, quantized: quantize(sc)}
+		if len(heap) < window {
+			heap = append(heap, cand)
+			if len(heap) == window {
+				heapify(heap, si)
+			}
+			continue
+		}
+		if si.betterThan(cand, heap[0]) {
+			heap[0] = cand
+			siftDown(heap, 0, si)
+		}
+	}
+
+	ranked := heap
+	si.sortRanked(ranked)
+	return ranked, total
+}
+
+// sortRanked orders ranked in place, best first.
+func (si *SearchIndex) sortRanked(ranked []scored) {
 	sort.Slice(ranked, func(i, j int) bool {
-		a, b := ranked[i], ranked[j]
-		if a.quantized != b.quantized {
-			return a.quantized > b.quantized
-		}
-		da, db := si.docs[a.docID].Date, si.docs[b.docID].Date
-		if !da.Equal(db) {
-			return da.After(db)
-		}
-		return si.docs[a.docID].Slug < si.docs[b.docID].Slug
+		return si.betterThan(ranked[i], ranked[j])
 	})
-	return ranked
+}
+
+// betterThan reports whether a ranks ahead of b: higher quantized score, then
+// more recent date, then lexicographically smaller slug (slugs are unique, so
+// this is a total order and the ranking is reproducible).
+func (si *SearchIndex) betterThan(a, b scored) bool {
+	if a.quantized != b.quantized {
+		return a.quantized > b.quantized
+	}
+	da, db := si.docs[a.docID].Date, si.docs[b.docID].Date
+	if !da.Equal(db) {
+		return da.After(db)
+	}
+	return si.docs[a.docID].Slug < si.docs[b.docID].Slug
+}
+
+// worstFirstHeap is a bounded max-heap on "worstness": element 0 is the worst
+// kept candidate, which is the one a better candidate replaces.
+type worstFirstHeap []scored
+
+func heapify(h worstFirstHeap, si *SearchIndex) {
+	for i := len(h)/2 - 1; i >= 0; i-- {
+		siftDown(h, i, si)
+	}
+}
+
+func siftDown(h worstFirstHeap, root int, si *SearchIndex) {
+	n := len(h)
+	for {
+		worst := root
+		left := 2*root + 1
+		right := left + 1
+		// "Worse" means the smaller candidate by the ranking order.
+		if left < n && si.betterThan(h[worst], h[left]) {
+			worst = left
+		}
+		if right < n && si.betterThan(h[worst], h[right]) {
+			worst = right
+		}
+		if worst == root {
+			return
+		}
+		h[root], h[worst] = h[worst], h[root]
+		root = worst
+	}
 }
 
 // idf computes the inverse document frequency for a term:
@@ -213,14 +306,23 @@ func makeExcerpt(plain string, termSet map[string]struct{}, length int) string {
 	if length <= 0 {
 		return ""
 	}
-	display := collapseWhitespace(norm.NFC.String(plain))
+	// Skip normalization and whitespace collapse when they would be no-ops:
+	// the plain text cached on the post is usually already NFC and has no
+	// whitespace runs to fold.
+	display := plain
+	if !norm.NFC.IsNormalString(display) {
+		display = norm.NFC.String(display)
+	}
+	display = collapseWhitespace(display)
 	if display == "" {
 		return ""
 	}
-	runes := []rune(display)
-	total := len(runes)
+	// Rune indices are used for the excerpt window, but the whole body is never
+	// converted to []rune: windows are sliced out by rune index in place, so
+	// excerpt cost does not grow an allocation with the post body length.
+	total := utf8.RuneCountInString(display)
 
-	matchRune := firstMatchRuneIndex(runes, termSet)
+	matchRune := firstMatchRuneIndex(display, termSet)
 	var startRune int
 	if matchRune < 0 {
 		startRune = 0
@@ -242,10 +344,11 @@ func makeExcerpt(plain string, termSet map[string]struct{}, length int) string {
 	}
 
 	var b strings.Builder
+	b.Grow(length*utf8.UTFMax + 2*len("…"))
 	if startRune > 0 {
 		b.WriteString("…")
 	}
-	b.WriteString(string(runes[startRune:endRune]))
+	b.WriteString(runeSlice(display, startRune, endRune))
 	if endRune < total {
 		b.WriteString("…")
 	}
@@ -254,38 +357,96 @@ func makeExcerpt(plain string, termSet map[string]struct{}, length int) string {
 
 // firstMatchRuneIndex returns the rune index at which the first token that
 // matches any query term begins, or -1 if none match. Matching is
-// case-insensitive; runes are compared against the normalized term set.
-func firstMatchRuneIndex(runes []rune, termSet map[string]struct{}) int {
+// case-insensitive; tokens are compared against the normalized term set. It
+// walks the string once without allocating a rune slice.
+func firstMatchRuneIndex(s string, termSet map[string]struct{}) int {
 	if len(termSet) == 0 {
 		return -1
 	}
-	start := -1
-	for i, r := range runes {
+	startByte := -1
+	startRune := -1
+	runeIdx := 0
+	for i, r := range s {
 		if isTokenRune(r) {
-			if start < 0 {
-				start = i
+			if startByte < 0 {
+				startByte = i
+				startRune = runeIdx
 			}
-			continue
-		}
-		if start >= 0 {
-			if _, ok := termSet[strings.ToLower(string(runes[start:i]))]; ok {
-				return start
+		} else if startByte >= 0 {
+			if _, ok := termSet[strings.ToLower(s[startByte:i])]; ok {
+				return startRune
 			}
-			start = -1
+			startByte = -1
+			startRune = -1
 		}
+		runeIdx++
 	}
-	if start >= 0 {
-		if _, ok := termSet[strings.ToLower(string(runes[start:]))]; ok {
-			return start
+	if startByte >= 0 {
+		if _, ok := termSet[strings.ToLower(s[startByte:])]; ok {
+			return startRune
 		}
 	}
 	return -1
 }
 
+// runeSlice returns the substring of s covering rune indices [start, end),
+// clamped to the string's rune length, without allocating a rune slice for the
+// whole string. Indices past the end yield an empty string.
+func runeSlice(s string, start, end int) string {
+	if start < 0 {
+		start = 0
+	}
+	if end < start {
+		end = start
+	}
+	startByte := -1
+	endByte := len(s)
+	runeIdx := 0
+	for i := range s {
+		if runeIdx == start && startByte < 0 {
+			startByte = i
+		}
+		if runeIdx == end {
+			endByte = i
+			break
+		}
+		runeIdx++
+	}
+	if startByte < 0 {
+		return ""
+	}
+	if endByte < startByte {
+		endByte = startByte
+	}
+	return s[startByte:endByte]
+}
+
 // collapseWhitespace replaces runs of Unicode whitespace with single spaces and
-// trims the ends.
+// trims the ends. It returns s unchanged when no folding is needed, which is the
+// common case for text already produced by the HTML stripper.
 func collapseWhitespace(s string) string {
+	if !needsWhitespaceFolding(s) {
+		return s
+	}
 	return strings.Join(strings.Fields(s), " ")
+}
+
+// needsWhitespaceFolding reports whether collapseWhitespace would change s:
+// leading or trailing whitespace, repeated spaces, or any non-space whitespace
+// character.
+func needsWhitespaceFolding(s string) bool {
+	inSpace := false
+	for i, r := range s {
+		if !unicode.IsSpace(r) {
+			inSpace = false
+			continue
+		}
+		if i == 0 || inSpace || r != ' ' {
+			return true
+		}
+		inSpace = true
+	}
+	return inSpace
 }
 
 // quantize rounds a score to the fixed ranking granularity.

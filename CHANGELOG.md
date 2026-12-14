@@ -20,6 +20,14 @@
 ### Security
 
 * [BUGFIX] Go: require Go 1.27.5 (`go 1.27.5` in go.mod) and `golang.org/x/net` v0.64.0. Clears the reachable standard-library and x/net vulnerabilities flagged by `govulncheck` (GO-2026-7037, GO-2026-7038 and friends, GO-2026-7051, GO-2026-7052). The builder image is re-pinned to `golang:1.27.5-bookworm` by digest. #358
+* [BUGFIX] Search: an over-length `?q=` value is now rejected on its raw byte length before it is NFC-normalized, lower-cased, or tokenized, so a request carrying up to ~1 MB of query no longer costs a full normalization and tokenization pass before the length check rejects it; the term-count span attribute is also computed only for queries that pass validation. A rejected query is echoed back truncated to 64 runes instead of being re-rendered in full. #313
+* [BUGFIX] Server: `/feed.xml` (Atom and RSS) and `/sitemap.xml` responses are built once per content snapshot generation and served from cache, keeping the same `ETag`, `Last-Modified` and conditional-request semantics. Anonymous requests can no longer make the server re-build, XML-encode and SHA-256 hash up to 50k URLs on every hit. A content reload (new snapshot generation) or config reload (new published config) invalidates the cache. #313
+
+### Performance
+
+* [ENHANCEMENT] Theme: page templates are cloned onto the base template set once at load time instead of cloned and parsed on every render, and a page template that does not parse is now rejected at load/reload time rather than failing each request. #313
+* [ENHANCEMENT] Search: ranking uses partial selection (a bounded heap) for the paging window instead of sorting every matching document on every query; results and pagination are unchanged. #313
+* [ENHANCEMENT] Search: a post's plain text is derived once (cached on the post, first computed when the search index is built) instead of re-stripping the rendered HTML for every result, and excerpts no longer convert whole post bodies to `[]rune` or re-normalize already-NFC text. #313
 
 ## 0.5.1 / 2026-10-31
 

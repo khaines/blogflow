@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -52,7 +53,6 @@ func SearchHandler(deps *Deps) http.HandlerFunc {
 		sc := cfg.Search
 
 		rawQuery := r.URL.Query().Get("q")
-		normalized := search.NormalizeQuery(rawQuery)
 
 		data := &SearchData{
 			Enabled: true,
@@ -60,6 +60,25 @@ func SearchHandler(deps *Deps) http.HandlerFunc {
 			Page:    1,
 		}
 		span.SetAttributes(attribute.Bool("search.enabled", true))
+
+		// Reject an over-long query on its raw byte length BEFORE normalizing it.
+		// A UTF-8 encoded rune is at most 4 bytes and NFC normalization never
+		// increases the rune count, so a query longer than 4*max_query_length
+		// bytes cannot fit within the configured rune limit. Checking the byte
+		// length first means a multi-megabyte ?q= value is discarded without
+		// NFC-normalizing, lower-casing, or tokenizing it at all.
+		//
+		// The check is deliberately conservative: a query made almost entirely
+		// of combining marks could in principle compose into fewer runes and be
+		// rejected here slightly earlier than the rune limit requires. That is
+		// an acceptable trade for bounding work on unauthenticated input.
+		if maxLen := sc.MaxQueryLength; maxLen > 0 && maxLen <= math.MaxInt/4 && len(rawQuery) > 4*maxLen {
+			setQueryTooLong(span, data)
+			deps.finishSearch(w, r, span, data, http.StatusBadRequest, search.StatusInvalid, start)
+			return
+		}
+
+		normalized := search.NormalizeQuery(rawQuery)
 
 		// Empty or whitespace-only query: render the landing form (200). This is
 		// normal navigation rather than a search, so it is not counted in the
@@ -70,12 +89,10 @@ func SearchHandler(deps *Deps) http.HandlerFunc {
 			return
 		}
 
+		// Over max length: reject before tokenizing (400).
 		queryLen := search.RuneLen(normalized)
-		span.SetAttributes(attribute.Int("search.query_terms_count", search.CountQueryTerms(normalized)))
-
-		// Over max length: reject before tokenization (400).
 		if queryLen > sc.MaxQueryLength {
-			data.Error = "Search query is too long. Please shorten it and try again."
+			setQueryTooLong(span, data)
 			deps.finishSearch(w, r, span, data, http.StatusBadRequest, search.StatusInvalid, start)
 			return
 		}
@@ -96,7 +113,13 @@ func SearchHandler(deps *Deps) http.HandlerFunc {
 		if limit < 1 {
 			limit = 20
 		}
-		span.SetAttributes(attribute.Int("search.page", page), attribute.Int("search.limit", limit))
+		// Count terms only for queries that passed length validation, so an
+		// over-long query is never tokenized (item: no work before validation).
+		span.SetAttributes(
+			attribute.Int("search.page", page),
+			attribute.Int("search.limit", limit),
+			attribute.Int("search.query_terms_count", search.CountQueryTerms(normalized)),
+		)
 
 		snap := deps.LoadSnapshot()
 		var si *search.SearchIndex
@@ -148,6 +171,33 @@ func SearchHandler(deps *Deps) http.HandlerFunc {
 			search.RecordResults(resp.Total)
 		}
 	}
+}
+
+// maxEchoedQueryRunes bounds how much of a rejected, over-length query is
+// echoed back into the validation page. Without it a single multi-megabyte
+// ?q= value would still be HTML-escaped and rendered on every rejected
+// request, which is the per-request work this validation exists to avoid.
+const maxEchoedQueryRunes = 64
+
+// setQueryTooLong marks the span and the template data for an over-length
+// query validation failure, echoing only a bounded prefix of the query.
+func setQueryTooLong(span trace.Span, data *SearchData) {
+	span.SetAttributes(attribute.Bool("search.query_too_long", true))
+	data.Error = "Search query is too long. Please shorten it and try again."
+	data.Query = truncateQueryEcho(data.Query)
+}
+
+// truncateQueryEcho returns at most maxEchoedQueryRunes runes of q, marked with
+// an ellipsis when shortened.
+func truncateQueryEcho(q string) string {
+	n := 0
+	for i := range q {
+		if n == maxEchoedQueryRunes {
+			return q[:i] + "…"
+		}
+		n++
+	}
+	return q
 }
 
 // finishSearch renders the search page and records the query metric based on
