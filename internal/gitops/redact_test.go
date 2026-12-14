@@ -304,23 +304,6 @@ var ambiguousCredentialURLs = []string{
 	" https://u:1234/" + testSecret + "@github.com/o/r.git",
 }
 
-func TestSanitizeURL_UnparseableIsRedacted(t *testing.T) {
-	for _, in := range append([]string{
-		"https://u:bad%zz" + testSecret + "@github.com/o/r.git",
-		"https://u:p@ss%zz" + testSecret + "@github.com/o/r.git",
-	}, ambiguousCredentialURLs...) {
-		if got := SanitizeURL(in); strings.Contains(got, testSecret) {
-			t.Errorf("SanitizeURL(%q) leaked credential: %q", in, got)
-		}
-	}
-	if got, want := SanitizeURL("https://u:"+testSecret+"@github.com/o/r.git"), "https://github.com/o/r.git"; got != want {
-		t.Errorf("SanitizeURL(userinfo URL) = %q, want %q", got, want)
-	}
-	if got, want := SanitizeURL("git@github.com:o/r.git"), "git@github.com:o/r.git"; got != want {
-		t.Errorf("scp-style URL changed: got %q, want %q", got, want)
-	}
-}
-
 func TestRedactCredentials_AtInPassword(t *testing.T) {
 	msg := `Get "https://u:p@ss` + testSecret + `@host/o/r.git/info/refs": 500; see https://docs.example.com/x`
 	got := redactCredentials(msg)

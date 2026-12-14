@@ -506,11 +506,11 @@ Environment variables use a `BLOGFLOW_` prefix with underscore-separated paths f
 | `server.metrics_port` (deprecated alias) | `BLOGFLOW_SERVER_METRICS_PORT` | `BLOGFLOW_SERVER_METRICS_PORT=9091` |
 | `cache.enabled` | `BLOGFLOW_CACHE_ENABLED` | `BLOGFLOW_CACHE_ENABLED=false` |
 | `sync.strategy` | `BLOGFLOW_SYNC_STRATEGY` | `BLOGFLOW_SYNC_STRATEGY=webhook` |
-| `sync.repo` | `BLOGFLOW_SYNC_REPO` | `BLOGFLOW_SYNC_REPO="git@github.com:org/content.git"` |
-| `sync.branch` | `BLOGFLOW_SYNC_BRANCH` | `BLOGFLOW_SYNC_BRANCH=main` |
+| `sync.repo` (restart-scoped) | `BLOGFLOW_SYNC_REPO` | `BLOGFLOW_SYNC_REPO="git@github.com:org/content.git"` |
+| `sync.branch` (restart-scoped) | `BLOGFLOW_SYNC_BRANCH` | `BLOGFLOW_SYNC_BRANCH=main` |
 | `sync.webhook.rate_limit` | `BLOGFLOW_SYNC_WEBHOOK_RATE_LIMIT` | `BLOGFLOW_SYNC_WEBHOOK_RATE_LIMIT=20` |
 | `sync.webhook.allowed_ips` | `BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS` | `BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS="203.0.113.10,198.51.100.0/24"` |
-| `sync.poll_interval` | `BLOGFLOW_SYNC_POLL_INTERVAL` | `BLOGFLOW_SYNC_POLL_INTERVAL=5m` |
+| `sync.poll_interval` (only read when `sync.strategy: poll`; ignored otherwise, and a startup WARN says so) | `BLOGFLOW_SYNC_POLL_INTERVAL` | `BLOGFLOW_SYNC_POLL_INTERVAL=5m` |
 | `sync.sparse_dirs` | `BLOGFLOW_SYNC_SPARSE_DIRS` | `BLOGFLOW_SYNC_SPARSE_DIRS="posts,pages"` |
 | `sync.clone_depth` | `BLOGFLOW_SYNC_CLONE_DEPTH` | `BLOGFLOW_SYNC_CLONE_DEPTH=10` |
 | `feed.type` | `BLOGFLOW_FEED_TYPE` | `BLOGFLOW_FEED_TYPE=rss` |
@@ -532,6 +532,8 @@ Git authentication environment variables used directly by `internal/gitops` are 
 | `internal/gitops` | Internal | Callback (reload trigger) | If watcher unavailable, reload disabled; log WARN |
 
 > **Go version**: Go 1.22+ required (inherited from `internal/overlayfs` — see REQ-OFS-008).
+
+> **Restart-scoped sync fields.** `sync.repo` and `sync.branch` are readable through the ordinary reload path, and the handlers do pick up new values, but the sync path captures both at startup: the bootstrap clone in `cmd/blogflow/bootstrap.go` and the strategy's pull target are fixed for the life of the process. A reload that changes either logs `sync.repo change ignored until restart` (or the `sync.branch` twin) once per distinct configured value. Treat both as restart-scoped, like `search.enabled` (`001-full-text-search.md`), and never document a restart as optional for them. Tracking: #379.
 
 > **Reload debounce contract**: `internal/gitops` must debounce file-change events to ≤ 1/second. Additionally, the config loader enforces a minimum reload interval of 100ms as self-protection. Reload requests within this window are coalesced — only the last one takes effect. This prevents reload flooding from rapid fsnotify events or misconfigured watchers.
 

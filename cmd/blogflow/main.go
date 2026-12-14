@@ -150,7 +150,7 @@ func main() {
 
 	// 2b. Content bootstrap: clone repo before scanning
 	var (
-		bootstrapPuller *gitops.Puller
+		bootstrapPuller gitops.PullExecutor
 		repoBranch      string
 		repoDest        string
 	)
@@ -200,37 +200,37 @@ func main() {
 		logger.Info("search enabled", "route", "GET /search")
 	}
 
-	// Wire config reload → handlers: when config changes, update deps atomically
+	// Wire config reload → handlers: when config changes, update deps atomically.
+	//
+	// sync.repo and sync.branch are restart-scoped for the sync path: the pull
+	// target and the bootstrap clone are fixed at startup. A reload that changes
+	// them is applied to the handlers but not to the puller, so say so instead of
+	// letting an operator believe deliveries now fetch the new repository.
+	runningBranch := repoBranch
+	if runningBranch == "" {
+		runningBranch = cfg.Sync.Branch
+	}
+	warnSyncDrift := syncTargetDriftWarner(cfg.Sync.Repo, runningBranch, logger)
 	cfgLoader.OnChange(func(newCfg *config.Config) {
 		deps.SetConfig(newCfg)
 		logger.Info("handlers config updated after reload",
 			"site_title", newCfg.Site.Title,
 			"base_url", newCfg.Site.BaseURL,
 		)
+		warnSyncDrift(newCfg)
 	})
 
-	// 8. Content reloader for sync strategies
+	// 8. Content reloader for sync strategies. A pull, when the strategy has one,
+	// runs on the strategy's own worker (gitops.WebhookStrategy / PollStrategy),
+	// never on the request path.
 	reloader := newContentReloader(scanner, contentOverlay, deps, renderCache, cfgLoader, themeEngine, logger)
 
-	// 9. Initialize sync strategy
-	syncStrategy, err := gitops.NewStrategy(&cfg.Sync, reloader, logger, srv.IPResolver())
+	// 9. Initialize and wire the sync strategy. One unconditional call keeps every
+	// wiring decision inside buildSyncStrategy, where it is testable.
+	syncStrategy, err := buildSyncStrategy(cfg, reloader, bootstrapPuller, repoBranch, repoDest, *contentPath, srv.IPResolver(), logger)
 	if err != nil {
 		logger.Error("failed to create sync strategy", "error", err)
 		os.Exit(1)
-	}
-
-	// Wire up content directory for file-watching sync
-	if ws, ok := syncStrategy.(*gitops.WatchStrategy); ok && *contentPath != "" {
-		ws.SetDirs(*contentPath)
-	}
-
-	// Wire up puller for poll sync (reuse bootstrap's Puller to avoid duplicate auth)
-	if ps, ok := syncStrategy.(*gitops.PollStrategy); ok && cfg.Sync.Repo != "" {
-		if bootstrapPuller != nil {
-			ps.SetPuller(bootstrapPuller, cfg.Sync.Repo, repoBranch, repoDest)
-		} else {
-			logger.Warn("poll sync not activated — git puller unavailable (check auth config)")
-		}
 	}
 
 	// 10. Register routes

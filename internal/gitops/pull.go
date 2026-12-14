@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -244,25 +245,80 @@ var pullFetch = func(repo *git.Repository, ctx context.Context, opts *git.FetchO
 	return repo.FetchContext(ctx, opts)
 }
 
-// SanitizeURL strips embedded credentials from a URL for safe logging.
-// A "scheme://" string whose userinfo cannot be located reliably is replaced
-// by a placeholder, so no part of it is echoed: see ambiguousSchemeURL. Other
-// unparseable strings (such as scp-style "git@host:org/repo") are passed
-// through redactCredentials.
+// SanitizeURL returns a repository URL safe to put in a log line, a span
+// attribute or an error message.
+//
+// The guarantee is fail-closed: the returned string never contains any part of the
+// input's credential (a URL userinfo password or an SSH password), its query, or its
+// fragment. When a part of the input cannot be proven safe it is redacted, and
+// over-redacting an unusual local path is a deliberate cost of that guarantee. The
+// function is display-only: it is never used to fetch, clone or parse a repository,
+// so redacting more than necessary cannot break a sync.
+//
+// Three branches, in order:
+//
+//  1. A "scheme://" string whose userinfo cannot be located reliably becomes
+//     "scheme://[unparseable URL redacted]" (see ambiguousSchemeURL).
+//  2. A hierarchical URL (it parses, has a scheme, no opaque part, a host, and
+//     either userinfo or no "@" anywhere) is returned unchanged only when it has
+//     no "@", "?" or "#" at all. Otherwise its userinfo, query, empty-query
+//     marker and fragment are cleared.
+//  3. Everything else. A password-less scp-style remote
+//     ("git@host:org/repo.git") is returned unchanged: its user is an SSH login
+//     name, not a credential. Any other non-hierarchical string containing an
+//     "@", "?" or "#" becomes exactly "[unparseable URL redacted]", with nothing
+//     of the input kept. A plain string with none of those characters (a local
+//     path, "host:path", or the empty string) is returned unchanged.
 func SanitizeURL(raw string) string {
 	if scheme, ok := ambiguousSchemeURL(raw); ok {
 		return scheme + "://" + unparseableURLPlaceholder
 	}
+
 	u, err := url.Parse(raw)
-	if err != nil {
-		return redactCredentials(raw)
+	if hierarchicalURL(raw, u, err) {
+		if !strings.ContainsAny(raw, "@?#") {
+			return raw
+		}
+		// ForceQuery and RawFragment have to go too: "https://h/r?" parses with an
+		// empty RawQuery and only a marker, and "https://h/r#" keeps an empty
+		// Fragment, so clearing RawQuery and Fragment alone would echo the marker.
+		u.User = nil
+		u.RawQuery = ""
+		u.ForceQuery = false
+		u.Fragment = ""
+		u.RawFragment = ""
+		return u.String()
 	}
-	if u.User == nil {
+
+	if scpRemote.MatchString(raw) {
 		return raw
 	}
-	u.User = nil
-	return u.String()
+	if strings.ContainsAny(raw, "@?#") {
+		return unparseableURLPlaceholder
+	}
+
+	return raw
 }
+
+// hierarchicalURL reports whether raw is a URL with an authority: it parses, has a
+// scheme, no opaque part and a host. It also requires either real userinfo or no "@"
+// anywhere in the string: "https://user:12#w@host" parses with the host "user:12" and
+// no userinfo, so without that condition the "@" would be treated as part of the
+// path and echoed. In practice ambiguousSchemeURL already catches that shape; this is
+// the second line of defence, and it is what keeps the branch honest if the guard is
+// ever narrowed.
+func hierarchicalURL(raw string, u *url.URL, parseErr error) bool {
+	return parseErr == nil && u.Scheme != "" && u.Opaque == "" && u.Host != "" &&
+		(u.User != nil || !strings.Contains(raw, "@"))
+}
+
+// scpRemote matches a password-less scp-style remote: an SSH login name, a host,
+// then a path with no "@", "?", "#", so no part of it can be a password, a query
+// or a fragment. The user in this form is an SSH login name (git, deploy, hg), not
+// a credential, which is why this one shape is allowed back out unchanged. The
+// pattern is deliberately not loosened to allow ":" in the user or "@?#" in the path:
+// either would let a password through.
+var scpRemote = regexp.MustCompile(`^[A-Za-z0-9._~-]+@[A-Za-z0-9.-]+:[^@?#]*$`)
 
 const unparseableURLPlaceholder = "[unparseable URL redacted]"
 
@@ -329,7 +385,7 @@ func (p *Puller) resolveRemote(repoURL string) (string, transport.AuthMethod) {
 	if urlAuth != nil && p.auth != nil {
 		p.embeddedCredsWarn.Do(func() {
 			p.logger.Warn("ignoring credentials embedded in repo URL; explicit git auth is configured",
-				"url", cleanURL)
+				"url", SanitizeURL(cleanURL))
 		})
 	}
 	if p.auth != nil || urlAuth == nil {
@@ -886,7 +942,11 @@ func remoteURLDiffers(persisted, configured string) bool {
 // warnRemoteOverride logs once per URL pair that the configured URL is being
 // fetched instead of the persisted one. Callers hold p.mu.
 func (p *Puller) warnRemoteOverride(destPath, persisted, configured string, persistedCredsUnused bool) {
-	key := SanitizeURL(persisted) + "\x00" + SanitizeURL(configured)
+	// The key is built from the raw URLs, held in memory and never logged. It has
+	// to tell two credentialed remotes apart: routing it through SanitizeURL would
+	// collapse "https://a:pw1@h/r" and "https://a:pw2@h/r" into one key, and the
+	// second switch would go unreported.
+	key := persisted + "\x00" + configured
 	if p.remoteOverrideWarned[key] {
 		return
 	}

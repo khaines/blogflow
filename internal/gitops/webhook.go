@@ -31,12 +31,39 @@ type IPResolver interface {
 
 // WebhookStrategy listens for HTTP webhook callbacks to trigger content reload.
 // Validates HMAC-SHA256 signatures, filters by branch, and rate-limits.
+//
+// When a puller is wired with SetPuller, a delivery only enqueues a coalescing
+// trigger and answers immediately; one worker goroutine performs the pull and the
+// rescan off the request path. Without a puller, a delivery rescans synchronously,
+// which is what this strategy did before webhook pulls existed.
 type WebhookStrategy struct {
 	config     config.WebhookConfig
 	reloader   ContentReloader
 	logger     *slog.Logger
 	handler    http.HandlerFunc
 	ipResolver IPResolver
+
+	// Pull target. Written by SetPuller before Start and read afterwards; the
+	// handler reads puller to decide between enqueueing and reloading inline.
+	puller   PullExecutor
+	repoURL  string
+	branch   string
+	destPath string
+
+	trigger chan struct{} // capacity 1: coalesces, never queues
+	done    chan struct{} // closed when the worker returns
+
+	mu       sync.Mutex
+	started  bool
+	cancel   context.CancelFunc
+	stopErr  error
+	stopOnce sync.Once
+
+	// reloadPending means the disk may already be ahead of what is published: a
+	// rescan failed or panicked, or a pull failed after its hard reset had moved
+	// the working tree. The next run reloads even when the pull reports no change,
+	// and a successful rescan clears it. Owned by the worker goroutine.
+	reloadPending bool
 }
 
 // SetIPResolver updates the IP resolver after construction. Since NewWebhookStrategy
@@ -64,6 +91,8 @@ func NewWebhookStrategy(cfg config.WebhookConfig, reloader ContentReloader, logg
 		config:   cfg,
 		reloader: reloader,
 		logger:   logger,
+		trigger:  make(chan struct{}, 1),
+		done:     make(chan struct{}),
 	}
 
 	// F3: IP resolver is mandatory — no fallback to blind X-Forwarded-For trust.
@@ -77,20 +106,76 @@ func NewWebhookStrategy(cfg config.WebhookConfig, reloader ContentReloader, logg
 	return w, nil
 }
 
+// SetPuller wires the git puller and the pull target. When a puller is set, a
+// delivery enqueues a pull instead of rescanning synchronously. Must be called
+// before Start.
+func (w *WebhookStrategy) SetPuller(puller PullExecutor, repoURL, branch, destPath string) {
+	w.puller = puller
+	w.repoURL = repoURL
+	w.branch = branch
+	w.destPath = destPath
+}
+
 // Handler returns the HTTP handler for registration with the server.
 func (w *WebhookStrategy) Handler() http.HandlerFunc { return w.handler }
 
 // Start activates the webhook strategy. The HTTP handler is registered
-// externally with the server, so no background goroutine is needed.
+// externally with the server. A worker goroutine is started only when a puller
+// was wired; without one there is nothing to run in the background.
 func (w *WebhookStrategy) Start(ctx context.Context) error {
-	w.logger.Info("webhook strategy active", "path", w.config.Path)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.started {
+		return fmt.Errorf("gitops: webhook strategy already started")
+	}
+	w.started = true
+
+	if w.puller == nil {
+		w.logger.Info("webhook strategy active", "path", w.config.Path)
+
+		return nil
+	}
+
+	ctx, w.cancel = context.WithCancel(ctx) //nolint:gosec // G118: cancel is stored and called in Stop()
+	w.logger.Info("webhook strategy active", "path", w.config.Path, "pull", true,
+		"repo", SanitizeURL(w.repoURL), "branch", w.branch)
+	go w.workerLoop(ctx)
+
 	return nil
 }
 
-// Stop gracefully shuts down the webhook strategy.
+// Stop cancels the worker and waits for it, bounded by the caller's context —
+// main passes its existing 5s stop budget, so there is no second budget here.
+// Idempotent via sync.Once; a second call returns the first call's result.
 func (w *WebhookStrategy) Stop(ctx context.Context) error {
-	w.logger.Info("webhook strategy stopped")
-	return nil
+	w.stopOnce.Do(func() {
+		w.mu.Lock()
+		started := w.started
+		cancel := w.cancel
+		w.mu.Unlock()
+
+		if cancel != nil {
+			cancel()
+		}
+
+		if started && cancel != nil {
+			select {
+			case <-w.done:
+			case <-ctx.Done():
+				w.stopErr = ctx.Err()
+				w.logger.Warn("webhook sync: the in-flight pull did not finish inside the stop budget",
+					"action", "webhook_pull_abandoned",
+					"repo", SanitizeURL(w.repoURL),
+					"error", ctx.Err(),
+				)
+			}
+		}
+
+		w.logger.Info("webhook strategy stopped")
+	})
+
+	return w.stopErr
 }
 
 // Name returns the strategy name.
@@ -116,6 +201,16 @@ func newWebhookLimits(limit int) webhookLimits {
 
 // maxEchoedRefLen bounds the payload ref echoed back for a skipped branch.
 const maxEchoedRefLen = 256
+
+// truncatedDeliveryID bounds the X-GitHub-Delivery value written to the log. It
+// is an unsigned header, so it is only ever echoed, never trusted.
+func truncatedDeliveryID(id string) string {
+	if len(id) > maxEchoedRefLen {
+		return id[:maxEchoedRefLen]
+	}
+
+	return id
+}
 
 func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
 	return func(rw http.ResponseWriter, r *http.Request) {
@@ -256,16 +351,35 @@ func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
 			return
 		}
 
+		// With a puller wired, the pull and rescan run on the strategy's worker:
+		// this delivery only enqueues a coalescing trigger, and the answer does not
+		// depend on how the pull goes. Without one, rescan inline as before.
+		if w.puller != nil {
+			w.enqueuePull()
+
+			webhookRequestsTotal.WithLabelValues(outcomeOK).Inc()
+			w.logger.Info("webhook delivery accepted",
+				"delivery_id", truncatedDeliveryID(r.Header.Get("X-GitHub-Delivery")),
+			)
+			rw.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(rw, "ok")
+
+			return
+		}
+
 		// Trigger content reload.
 		if err := w.reloader(); err != nil {
 			webhookRequestsTotal.WithLabelValues(outcomeReloadFailed).Inc()
 			w.logger.Error("content reload failed", "error", err)
 			http.Error(rw, "reload failed", http.StatusInternalServerError)
+
 			return
 		}
 
 		webhookRequestsTotal.WithLabelValues(outcomeOK).Inc()
-		w.logger.Info("content reloaded via webhook")
+		w.logger.Info("webhook delivery accepted",
+			"delivery_id", truncatedDeliveryID(r.Header.Get("X-GitHub-Delivery")),
+		)
 		rw.WriteHeader(http.StatusOK)
 		_, _ = fmt.Fprint(rw, "ok")
 	}

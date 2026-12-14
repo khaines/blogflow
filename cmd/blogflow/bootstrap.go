@@ -19,12 +19,16 @@ func safeRepoURL(raw string) string { return gitops.SanitizeURL(raw) }
 // cold-start problem for webhook deployments where no content exists until
 // the first push event.
 //
-// Returns the configured Puller (nil on auth/creation failure) plus the
-// resolved branch and dest so callers can reuse them (e.g. poll wiring).
+// Returns the configured puller plus the resolved branch and dest so callers can
+// reuse them (the webhook worker and the poll strategy). The return type is the
+// interface, not *gitops.Puller, on purpose: every failure path must hand back an
+// **untyped** nil. A nil *gitops.Puller returned as gitops.PullExecutor is a
+// non-nil interface holding a nil pointer, so every downstream `== nil` check
+// says "there is a puller" and the first pull dereferences nil.
 //
 // Clone failures are logged but non-fatal — the server continues with
 // embedded defaults for graceful degradation.
-func bootstrapContent(cfg *config.Config, contentPath string, logger *slog.Logger) (puller *gitops.Puller, branch, dest string) {
+func bootstrapContent(cfg *config.Config, contentPath string, logger *slog.Logger) (puller gitops.PullExecutor, branch, dest string) {
 	repoURL := cfg.Sync.Repo
 	branch = cfg.Sync.Branch
 	if branch == "" {
@@ -44,17 +48,18 @@ func bootstrapContent(cfg *config.Config, contentPath string, logger *slog.Logge
 		return nil, branch, dest
 	}
 
-	puller, err = gitops.NewPuller(authCfg, logger, gitops.WithCloneDepth(cfg.Sync.CloneDepth))
-	if err != nil {
-		logger.Error("content bootstrap: failed to create git puller", "error", err)
+	p, pullerErr := gitops.NewPuller(authCfg, logger, gitops.WithCloneDepth(cfg.Sync.CloneDepth))
+	if pullerErr != nil {
+		logger.Error("content bootstrap: failed to create git puller", "error", pullerErr)
 		return nil, branch, dest
 	}
-	puller.SparseDirs = cfg.Sync.SparseDirs
+	p.SparseDirs = cfg.Sync.SparseDirs
+	puller = p
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	changed, err := puller.CloneOrPull(ctx, repoURL, branch, dest)
+	changed, err := p.CloneOrPull(ctx, repoURL, branch, dest)
 	if err != nil {
 		// The two outcomes this reports are opposite, so say which one happened:
 		// a failed pull keeps the previous checkout (and the site keeps serving

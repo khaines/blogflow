@@ -41,6 +41,19 @@ spec:
               containerPort: 8080
               protocol: TCP
 
+          # --content names the served content layer. Without it the overlay has
+          # no content layer, so a pulled checkout would never be served; since
+          # #318 webhook sync logs an ERROR at startup and refuses to pull in
+          # that shape.
+          #
+          # --config is what makes the mounted ConfigMap take effect: without it
+          # BlogFlow reads only the embedded defaults, whose sync.strategy is
+          # "watch". The webhook route is then never registered, nothing pulls,
+          # and the pod looks healthy while ignoring every push.
+          args:
+            - --content=/data/content
+            - --config=/data/config
+
           # Container-level security hardening.
           securityContext:
             readOnlyRootFilesystem: true
@@ -79,6 +92,14 @@ spec:
             periodSeconds: 10
 
           # Traffic is only routed to ready pods.
+          #
+          # Plain /readyz, deliberately NOT /readyz?strict=true: a single
+          # webhook pod fills only when it receives a delivery. Strict readiness
+          # would take an empty pod out of the Service, so the delivery that
+          # would fill it never arrives and the pod stays unready forever.
+          # /readyz reports "ready (no content)" instead, which is the honest
+          # state. Use /readyz?strict=true only with the poll or sidecar
+          # strategy, where the pod pulls for itself.
           readinessProbe:
             httpGet:
               path: /readyz

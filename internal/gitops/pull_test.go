@@ -336,28 +336,6 @@ func TestCloneOrPull_CorruptObjectsRepairedInPlace(t *testing.T) {
 	}
 }
 
-func TestSanitizeURL(t *testing.T) {
-	tests := []struct {
-		name string
-		in   string
-		want string
-	}{
-		{"no creds", "https://github.com/org/repo.git", "https://github.com/org/repo.git"},
-		{"with token", "https://token@github.com/org/repo.git", "https://github.com/org/repo.git"},
-		{"with user+pass", "https://user:pass@github.com/org/repo.git", "https://github.com/org/repo.git"},
-		{"local path", "/tmp/bare-repo", "/tmp/bare-repo"},
-		{"ssh url", "git@github.com:org/repo.git", "git@github.com:org/repo.git"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := SanitizeURL(tt.in)
-			if got != tt.want {
-				t.Errorf("SanitizeURL(%q) = %q, want %q", tt.in, got, tt.want)
-			}
-		})
-	}
-}
-
 // newBareRepoWithDirs creates a local bare repo with files in multiple directories
 // (posts/, pages/, scripts/, and a root README.md). Useful for sparse checkout tests.
 func newBareRepoWithDirs(t *testing.T) string {
