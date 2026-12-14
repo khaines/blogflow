@@ -1,0 +1,508 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/khaines/blogflow/internal/config"
+	"github.com/khaines/blogflow/internal/gitops"
+)
+
+// builderSecret is a test-only HMAC secret (the constructor needs >= 32 bytes).
+const builderSecret = "builder-test-secret-min-32-bytes!" //nolint:gosec // G101: test-only value, not a credential
+
+// reloadCounter records how many times a ContentReloader ran.
+type reloadCounter struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (r *reloadCounter) reload() error {
+	r.mu.Lock()
+	r.calls++
+	r.mu.Unlock()
+
+	return nil
+}
+
+func (r *reloadCounter) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return r.calls
+}
+
+// builderPuller records the pulls the strategy's worker performs.
+type builderPuller struct {
+	mu      sync.Mutex
+	calls   int
+	repos   []string
+	entered chan struct{}
+}
+
+func newBuilderPuller() *builderPuller {
+	return &builderPuller{entered: make(chan struct{}, 8)}
+}
+
+func (b *builderPuller) CloneOrPull(_ context.Context, repoURL, _, _ string) (bool, error) {
+	b.mu.Lock()
+	b.calls++
+	b.repos = append(b.repos, repoURL)
+	b.mu.Unlock()
+	b.entered <- struct{}{}
+
+	return false, nil
+}
+
+func (b *builderPuller) callCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.calls
+}
+
+// builderIP resolves the client IP from RemoteAddr only.
+type builderIP struct{}
+
+func (builderIP) ClientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil || host == "" {
+		return r.RemoteAddr
+	}
+
+	return host
+}
+
+// logBuffer is a concurrency-safe slog sink: the worker goroutine and the test
+// both write to it.
+type logBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func newLogBuffer() *logBuffer { return &logBuffer{} }
+
+func (l *logBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	return l.b.Write(p)
+}
+
+func (l *logBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	return l.b.String()
+}
+
+func builderLogger(buf io.Writer) *slog.Logger {
+	return slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+}
+
+// deliverSignedPush sends one correctly signed push delivery through the
+// webhook handler the strategy exposes.
+func deliverSignedPush(t *testing.T, strategy gitops.Strategy) int {
+	t.Helper()
+
+	ws, ok := strategy.(*gitops.WebhookStrategy)
+	if !ok {
+		t.Fatalf("strategy is %T, want *gitops.WebhookStrategy", strategy)
+	}
+
+	payload, err := json.Marshal(map[string]string{"ref": "refs/heads/main"})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	mac := hmac.New(sha256.New, []byte(builderSecret))
+	mac.Write(payload)
+
+	req := httptest.NewRequest(http.MethodPost, "/hooks/git", bytes.NewReader(payload))
+	req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+	req.Header.Set("X-GitHub-Event", "push")
+	req.RemoteAddr = "192.0.2.130:1234"
+
+	rec := httptest.NewRecorder()
+	ws.Handler().ServeHTTP(rec, req)
+
+	return rec.Code
+}
+
+func builderConfig(strategy, repo string) *config.Config {
+	cfg := config.Default()
+	cfg.Sync.Strategy = strategy
+	cfg.Sync.Repo = repo
+	cfg.Sync.Branch = "main"
+	cfg.Sync.Webhook = config.WebhookConfig{
+		Path:         "/hooks/git",
+		Secret:       builderSecret,
+		BranchFilter: "main",
+	}
+
+	return cfg
+}
+
+// TestBuildSyncStrategy_WebhookWiring pins the arm F05/F12 care about: with a
+// repo, a puller and --content, a delivery drives the wired puller.
+func TestBuildSyncStrategy_WebhookWiring(t *testing.T) {
+	puller := newBuilderPuller()
+	logs := newLogBuffer()
+
+	strategy, err := buildSyncStrategy(
+		builderConfig("webhook", "https://example.com/repo.git"),
+		func() error { return nil },
+		puller, "main", "/data/content", "/data/content", builderIP{}, builderLogger(logs),
+	)
+	if err != nil {
+		t.Fatalf("buildSyncStrategy: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if startErr := strategy.Start(ctx); startErr != nil {
+		t.Fatalf("Start: %v", startErr)
+	}
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stopCancel()
+		_ = strategy.Stop(stopCtx)
+	})
+
+	if code := deliverSignedPush(t, strategy); code != http.StatusOK {
+		t.Fatalf("delivery status = %d, want 200", code)
+	}
+
+	select {
+	case <-puller.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the wired puller was never called: the delivery did not reach the worker")
+	}
+
+	if got := puller.callCount(); got != 1 {
+		t.Fatalf("pulls = %d, want 1", got)
+	}
+	puller.mu.Lock()
+	defer puller.mu.Unlock()
+	if puller.repos[0] != "https://example.com/repo.git" {
+		t.Errorf("pull repo = %q, want the configured sync.repo", puller.repos[0])
+	}
+}
+
+// TestBuildSyncStrategy_ArmsTable covers every wiring arm. The behaviour under
+// test is whether a delivery reaches the puller, not which function was called.
+func TestBuildSyncStrategy_ArmsTable(t *testing.T) {
+	const repo = "https://example.com/repo.git"
+
+	tests := []struct {
+		name        string
+		strategy    string
+		repo        string
+		puller      bool
+		contentPath string
+		wantPull    bool
+		wantLog     string
+		wantLevel   string
+	}{
+		{
+			name: "webhook wired", strategy: "webhook", repo: repo, puller: true,
+			contentPath: "/data/content", wantPull: true, wantLog: "webhook sync will pull from git",
+		},
+		{
+			name: "webhook no puller warns", strategy: "webhook", repo: repo,
+			contentPath: "/data/content", wantPull: false,
+			wantLog: "git puller unavailable", wantLevel: "level=WARN",
+		},
+		{
+			name: "webhook no repo does not pull", strategy: "webhook", repo: "",
+			puller: true, contentPath: "/data/content", wantPull: false,
+		},
+		{
+			name: "webhook without --content errors", strategy: "webhook", repo: repo, puller: true,
+			contentPath: "", wantPull: false,
+			wantLog: "--content is not set, so a pulled checkout would not be served", wantLevel: "level=ERROR",
+		},
+		{
+			name: "poll without --content errors", strategy: "poll", repo: repo, puller: true,
+			contentPath: "", wantPull: false,
+			wantLog: "--content is not set, so a pulled checkout would not be served", wantLevel: "level=ERROR",
+		},
+		{
+			name: "watch does not pull", strategy: "watch", repo: repo, puller: true,
+			contentPath: "/data/content", wantPull: false,
+		},
+		{
+			name: "sidecar does not pull", strategy: "sidecar", repo: repo, puller: true,
+			contentPath: "/data/content", wantPull: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := builderConfig(tc.strategy, tc.repo)
+			if tc.strategy == "poll" {
+				cfg.Sync.PollInterval = "30s"
+			}
+			logs := newLogBuffer()
+			puller := newBuilderPuller()
+
+			var pull gitops.PullExecutor
+			if tc.puller {
+				pull = puller
+			}
+
+			strategy, err := buildSyncStrategy(cfg, func() error { return nil },
+				pull, "main", tc.contentPath, tc.contentPath, builderIP{}, builderLogger(logs))
+			if err != nil {
+				t.Fatalf("buildSyncStrategy: %v", err)
+			}
+
+			// Only the webhook arm can be driven by a delivery; the poll arm is
+			// checked on its puller wiring below instead.
+			if tc.strategy == "webhook" {
+				ctx, cancel := context.WithCancel(context.Background())
+				if startErr := strategy.Start(ctx); startErr != nil {
+					cancel()
+					t.Fatalf("Start: %v", startErr)
+				}
+				if code := deliverSignedPush(t, strategy); code != http.StatusOK {
+					cancel()
+					t.Fatalf("delivery status = %d, want 200", code)
+				}
+
+				if tc.wantPull {
+					select {
+					case <-puller.entered:
+					case <-time.After(5 * time.Second):
+						t.Fatal("expected the delivery to reach the wired puller")
+					}
+				} else {
+					if got := puller.callCount(); got != 0 {
+						t.Errorf("pulls = %d, want 0 (this arm must not pull)", got)
+					}
+				}
+
+				stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = strategy.Stop(stopCtx)
+				stopCancel()
+				cancel()
+			}
+
+			if tc.wantLog != "" {
+				out := logs.String()
+				if !strings.Contains(out, tc.wantLog) {
+					t.Errorf("expected log %q, got:\n%s", tc.wantLog, out)
+				}
+				if tc.wantLevel != "" && !strings.Contains(out, tc.wantLevel) {
+					t.Errorf("expected %s, got:\n%s", tc.wantLevel, out)
+				}
+			}
+		})
+	}
+}
+
+// TestBuildSyncStrategy_PollIntervalWarn pins the F08 arm.
+func TestBuildSyncStrategy_PollIntervalWarn(t *testing.T) {
+	cfg := builderConfig("webhook", "https://example.com/repo.git")
+	cfg.Sync.PollInterval = "5m"
+	logs := newLogBuffer()
+
+	if _, err := buildSyncStrategy(cfg, func() error { return nil }, nil, "main", "/data/content", "/data/content", builderIP{}, builderLogger(logs)); err != nil {
+		t.Fatalf("buildSyncStrategy: %v", err)
+	}
+
+	out := logs.String()
+	if !strings.Contains(out, "sync.poll_interval is ignored with this sync strategy") {
+		t.Fatalf("expected the poll_interval warning, got:\n%s", out)
+	}
+	if !strings.Contains(out, "poll_interval=5m") {
+		t.Errorf("expected the poll_interval field, got:\n%s", out)
+	}
+}
+
+// TestBuildSyncStrategy_PollIntervalForPollIsSilent pins the other half: the
+// warning must not fire for the strategy that honours the field.
+func TestBuildSyncStrategy_PollIntervalForPollIsSilent(t *testing.T) {
+	cfg := builderConfig("poll", "https://example.com/repo.git")
+	cfg.Sync.PollInterval = "5m"
+	logs := newLogBuffer()
+
+	if _, err := buildSyncStrategy(cfg, func() error { return nil }, newBuilderPuller(), "main", "/data/content", "/data/content", builderIP{}, builderLogger(logs)); err != nil {
+		t.Fatalf("buildSyncStrategy: %v", err)
+	}
+
+	if strings.Contains(logs.String(), "sync.poll_interval is ignored") {
+		t.Fatalf("the poll strategy honours poll_interval; no warning expected, got:\n%s", logs.String())
+	}
+}
+
+// TestBuildSyncStrategy_WatchSetsDirs pins the watch arm.
+func TestBuildSyncStrategy_WatchSetsDirs(t *testing.T) {
+	strategy, err := buildSyncStrategy(builderConfig("watch", ""), func() error { return nil },
+		nil, "main", "", "/data/content", builderIP{}, builderLogger(io.Discard))
+	if err != nil {
+		t.Fatalf("buildSyncStrategy: %v", err)
+	}
+	if _, ok := strategy.(*gitops.WatchStrategy); !ok {
+		t.Fatalf("strategy is %T, want *gitops.WatchStrategy", strategy)
+	}
+}
+
+// TestSyncTargetDriftWarner pins F16: a hot reload that changes a restart-scoped
+// sync field is reported once per distinct configured value.
+func TestSyncTargetDriftWarner(t *testing.T) {
+	logs := newLogBuffer()
+	warn := syncTargetDriftWarner("https://example.com/old.git", "main", builderLogger(logs))
+
+	cfg := builderConfig("webhook", "https://example.com/new.git")
+	cfg.Sync.Branch = "develop"
+	warn(cfg)
+
+	out := logs.String()
+	if !strings.Contains(out, "sync.repo change ignored until restart") {
+		t.Errorf("expected the sync.repo warning, got:\n%s", out)
+	}
+	if !strings.Contains(out, "running_repo=https://example.com/old.git") ||
+		!strings.Contains(out, "config_repo=https://example.com/new.git") {
+		t.Errorf("expected running_repo/config_repo fields, got:\n%s", out)
+	}
+	if !strings.Contains(out, "sync.branch change ignored until restart") ||
+		!strings.Contains(out, "running_branch=main") ||
+		!strings.Contains(out, "config_branch=develop") {
+		t.Errorf("expected the sync.branch warning with both fields, got:\n%s", out)
+	}
+
+	// The same configured value is not reported twice.
+	warn(cfg)
+	if got := strings.Count(logs.String(), "sync.repo change ignored until restart"); got != 1 {
+		t.Errorf("sync.repo warning emitted %d times, want 1 (once per distinct value)", got)
+	}
+
+	// A different value is reported.
+	cfg2 := builderConfig("webhook", "https://example.com/third.git")
+	warn(cfg2)
+	if got := strings.Count(logs.String(), "sync.repo change ignored until restart"); got != 2 {
+		t.Errorf("sync.repo warning emitted %d times after a new value, want 2", got)
+	}
+
+	// Credentials embedded in sync.repo are redacted.
+	logs3 := newLogBuffer()
+	warn3 := syncTargetDriftWarner("https://example.com/old.git", "main", builderLogger(logs3))
+	leaky := builderConfig("webhook", "https://x-access-token:SECRET@example.com/new.git")
+	warn3(leaky)
+	if strings.Contains(logs3.String(), "SECRET") {
+		t.Errorf("sync.repo warning leaked a credential:\n%s", logs3.String())
+	}
+}
+
+// TestBootstrapThenBuildSyncStrategy_NoPullerIsUntypedNil is the composition test
+// for R2-F01: it mirrors main's two calls in the same order with the same
+// argument order, forces bootstrapContent down its auth-failure path, and then
+// builds a strategy from the result. A typed-nil *gitops.Puller handed to
+// gitops.PullExecutor would pass every `== nil` check downstream and panic on the
+// first pull, so the nil must survive the hand-off as an untyped nil.
+func TestBootstrapThenBuildSyncStrategy_NoPullerIsUntypedNil(t *testing.T) {
+	// LoadAuthFromEnv reads BLOGFLOW_GIT_SSH_KEY first and validates the path, so
+	// a missing key takes the auth-failure branch before any network work.
+	t.Setenv("BLOGFLOW_GIT_SSH_KEY", filepath.Join(t.TempDir(), "missing-deploy-key"))
+
+	contentDir := t.TempDir()
+
+	t.Run("webhook arm does not panic and rescans locally", func(t *testing.T) {
+		cfg := builderConfig("webhook", "https://example.com/repo.git")
+		logs := newLogBuffer()
+		logger := builderLogger(logs)
+
+		pe, branch, dest := bootstrapContent(cfg, contentDir, logger)
+
+		if !strings.Contains(logs.String(), "failed to load git auth") {
+			t.Fatalf("expected the auth-failure branch, got:\n%s", logs.String())
+		}
+		if pe != nil {
+			t.Fatalf("bootstrapContent returned a non-nil puller (%T) after an auth failure; a typed nil here defeats every `== nil` check downstream", pe)
+		}
+		if branch != "main" || dest != contentDir {
+			t.Fatalf("bootstrapContent returns branch=%q dest=%q, want main and %q", branch, dest, contentDir)
+		}
+
+		reloads := &reloadCounter{}
+		strategy, err := buildSyncStrategy(cfg, reloads.reload, pe, branch, dest, contentDir, builderIP{}, logger)
+		if err != nil {
+			t.Fatalf("buildSyncStrategy: %v", err)
+		}
+
+		if !strings.Contains(logs.String(), "git puller unavailable") {
+			t.Errorf("expected the 'git puller unavailable' WARN, got:\n%s", logs.String())
+		}
+		if strings.Contains(logs.String(), "will pull from git") {
+			t.Errorf("must not claim it will pull without a puller, got:\n%s", logs.String())
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		if startErr := strategy.Start(ctx); startErr != nil {
+			t.Fatalf("Start: %v", startErr)
+		}
+
+		// The bug reproduced here: a typed nil reached SetPuller and the first
+		// pull dereferenced it in an unrecovered goroutine.
+		if code := deliverSignedPush(t, strategy); code != http.StatusOK {
+			t.Fatalf("delivery status = %d, want 200", code)
+		}
+		if got := reloads.count(); got != 1 {
+			t.Fatalf("reloads = %d, want 1 (with no puller a delivery rescans inline)", got)
+		}
+
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stopCancel()
+		if stopErr := strategy.Stop(stopCtx); stopErr != nil {
+			t.Fatalf("Stop: %v", stopErr)
+		}
+	})
+
+	t.Run("poll arm starts without a puller", func(t *testing.T) {
+		cfg := builderConfig("poll", "https://example.com/repo.git")
+		cfg.Sync.PollInterval = "30s"
+		logs := newLogBuffer()
+		logger := builderLogger(logs)
+
+		pe, branch, dest := bootstrapContent(cfg, contentDir, logger)
+		if pe != nil {
+			t.Fatalf("bootstrapContent returned a non-nil puller (%T) after an auth failure", pe)
+		}
+
+		strategy, err := buildSyncStrategy(cfg, func() error { return nil }, pe, branch, dest, contentDir, builderIP{}, logger)
+		if err != nil {
+			t.Fatalf("buildSyncStrategy: %v", err)
+		}
+
+		out := logs.String()
+		if !strings.Contains(out, "git puller unavailable") {
+			t.Errorf("expected the 'git puller unavailable' WARN, got:\n%s", out)
+		}
+		if strings.Contains(out, "will pull from git") {
+			t.Errorf("must not claim it will pull without a puller, got:\n%s", out)
+		}
+
+		// PollStrategy.Start refuses to run without a puller rather than
+		// dereferencing a typed nil on the first tick.
+		if startErr := strategy.Start(context.Background()); startErr == nil {
+			t.Fatal("PollStrategy.Start succeeded with no puller; it must refuse")
+		} else if !strings.Contains(startErr.Error(), "no puller configured") {
+			t.Fatalf("Start error = %v, want a missing-puller error", startErr)
+		}
+	})
+}

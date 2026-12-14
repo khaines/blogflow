@@ -36,7 +36,7 @@ Choose a deployment pattern based on your environment and update-latency needs:
 | Local dev | `watch` | fsnotify file events | Instant (< 1 s) | 1 | None |
 | K8s sidecar | `sidecar` | git-sync symlink swap | ≤ poll period (default 60 s) | 1+ (**recommended for HA**) | Egress to git remote |
 | K8s webhook | `webhook` | GitHub push webhook | Instant on push | 1 | Ingress (webhook) + egress (git clone) |
-| K8s webhook + poll | `webhook` | Webhook + `poll_interval` | Instant (1 pod) / up to `poll_interval` (others) | 2+ (if sidecar not possible) | Ingress (webhook) + egress (git clone) |
+| K8s webhook + poll | `webhook` | Webhook + `poll_interval` — **not supported yet, see [#381](https://github.com/khaines/blogflow/issues/381)** | Instant on the pod that receives the push only | — | Ingress (webhook) + egress (git clone) |
 | Docker prod | `webhook` | GitHub push webhook | Instant on push | 1 | Ingress (webhook) + egress (git clone) |
 
 All patterns share the same binary and container image. Only the `sync.strategy`
@@ -336,9 +336,19 @@ graph LR
 
 **How it works:** GitHub sends a push webhook to BlogFlow's `/api/webhook`
 endpoint. BlogFlow validates the HMAC-SHA256 signature, checks the branch
-filter, and then uses [go-git](https://github.com/go-git/go-git) to clone
-(first time) or pull (subsequent) the content repository to a read-write
-volume. Content is reloaded immediately after pull completes.
+filter, answers `200` — and *then* uses [go-git](https://github.com/go-git/go-git)
+to clone (first time) or pull (subsequent) the content repository to a
+read-write volume and rescans it.
+
+The delivery is acknowledged **before** the pull runs. That is what keeps a
+slow or unreachable remote from turning a push into a failed delivery, but it
+means a `200` in GitHub's delivery log says the delivery was *accepted*, not
+that the content is live. Read the `webhook sync:` log line or
+`blogflow_sync_pull_total` to find out what happened to the pull.
+
+Deliveries that arrive while a pull is running are folded into one more pull,
+and pull starts are at least **10 seconds** apart, so a push can take up to 10
+seconds longer to appear than GitHub's timestamp suggests.
 
 ```mermaid
 sequenceDiagram
@@ -350,11 +360,13 @@ sequenceDiagram
     Dev->>GH: git push (main)
     GH->>BF: POST /api/webhook<br/>(X-Hub-Signature-256)
     BF->>BF: Validate HMAC-SHA256
-    BF->>BF: Check branch filter
+    BF->>BF: Check event & branch filters, budgets
+    BF-->>GH: 200 OK (accepted, sync queued)
+    Note over BF,Repo: Asynchronous: one worker goroutine
     BF->>Repo: go-git pull (or clone)
     Repo-->>BF: Content
     BF->>BF: Re-scan & reload content
-    BF-->>GH: 200 OK
+    BF->>BF: Log "webhook sync:" + count blogflow_sync_pull_total
 ```
 
 **Why choose this pattern:**
@@ -363,6 +375,7 @@ sequenceDiagram
 - BlogFlow manages git directly via go-git (shallow clone, single-branch)
 
 **Trade-offs:**
+- A push can take up to 10 s longer to appear (minimum gap between pull starts)
 - Requires inbound webhook access (Ingress must expose `/api/webhook`)
 - Requires egress to git remote (HTTPS or SSH)
 - BlogFlow needs git credentials (unlike the sidecar pattern)
@@ -377,8 +390,10 @@ with Kustomize:
 kubectl apply -k examples/k8s/webhook/
 ```
 
-> **Tip:** Edit the repo URL in `deployment.yaml`, create secrets (see
-> [Secrets](#secrets) below), and update the Ingress host before applying.
+> **Tip:** Set `sync.repo` and `sync.branch` in `configmap.yaml` (the Deployment
+> passes `--content=/data/content` so the pulled checkout is the layer that is
+> served), create secrets (see [Secrets](#secrets) below), and update the Ingress
+> host before applying.
 
 ### Key Webhook Excerpt
 
@@ -400,6 +415,16 @@ for the full Deployment):
                 secretKeyRef:
                   name: blogflow-secrets
                   key: git-token
+
+          # --content must name the content volume: it is what makes the pulled
+          # checkout a layer of the overlay that is served. Without it BlogFlow
+          # logs an ERROR at startup and neither webhook nor poll sync pulls.
+          # --config must name the config volume: without it BlogFlow reads only
+          # the embedded defaults (sync.strategy: watch), so the webhook route is
+          # never registered and the mounted site.yaml is ignored.
+          args:
+            - --content=/data/content
+            - --config=/data/config
 
           volumeMounts:
             - name: content
@@ -441,6 +466,10 @@ server:
 
 sync:
   strategy: "webhook"
+  # repo and branch are restart-scoped: a runtime config reload applies them to
+  # the handlers but not to the pull target, and logs a WARN that says so.
+  # repo: "https://github.com/your-org/your-content.git"
+  # branch: "main"
   webhook:
     path: "/api/webhook"
     branch_filter: "main"
@@ -479,6 +508,24 @@ curl -s -X POST \
   https://blog.example.com/api/webhook
 ```
 
+A `200` means the delivery was **accepted**, not that the content is live. The
+pull runs afterwards, on BlogFlow's worker. Confirm it landed with the
+`webhook sync: content updated` log line, or with
+`blogflow_sync_pull_total{trigger="webhook",outcome="changed"}`.
+
+### Webhook status codes
+
+| Response | Meaning |
+|---|---|
+| `200 ok` | Accepted; the pull and rescan are queued. Check `webhook sync:` logs or `blogflow_sync_pull_total` for the outcome |
+| `202 <ref> (no action)` | Signature verified but the push was to another branch (see `branch_filter`) |
+| `400` | The body could not be read, or the payload is not valid JSON (so the branch filter cannot be evaluated) |
+| `401` / `403` | Missing or invalid signature, source IP not in `allowed_ips`, or event type not allowed |
+| `405` | A method other than `POST` reached the webhook path (the router normally answers this first) |
+| `413` | Body larger than `max_body_size` |
+| `429` | Per-client-IP budget exhausted (rejected or verified budget; the `outcome` label says which) |
+| `500 reload failed` | Only reachable when **no puller is wired** (no `sync.repo`, or `--content` unset); the synchronous rescan failed. With a puller wired the rescan failure is reported in the logs and in `blogflow_sync_pull_total{outcome="reload_failed"}`, never as a 5xx |
+
 ### Volume strategy
 
 | Volume | Type | Access | Purpose |
@@ -493,7 +540,13 @@ pod restarts. On startup, go-git detects the existing `.git` directory and
 pulls instead of re-cloning.
 
 A failed pull never takes the site's content offline: the checkout keeps
-serving templates, static files and media while sync retries. The configured
+serving templates, static files and media **until the next successful sync — in
+webhook mode, the next delivery**. A failed webhook sync is **not retried
+automatically**: push again, re-run the Deploy Content workflow, or use
+**Redeliver** in GitHub's webhook settings. GitHub's delivery log shows success
+even when the pull failed, because the delivery was accepted before the pull ran;
+check the `webhook sync:` log lines or
+`blogflow_sync_pull_total{outcome="pull_failed"}` instead. The configured
 `sync.repo` URL is always the source of content, so a repository that moves or
 is renamed is adopted on the next fetch. Credentials saved in `.git/config` by
 an older clone are not sent to a different URL: set `BLOGFLOW_GIT_TOKEN` or an
@@ -604,6 +657,9 @@ procedure that is safe in every state:
 | The repo itself contains `.blogflow-*` paths | Content repos must not commit reserved paths; they are hidden and left alone, and the sync continues | Remove them upstream if they are unexpected. Nothing is served from them |
 | Sync errors mention `check sync.branch` | The configured branch is not in the fetched repository | Correct `sync.branch`, then let the next sync pull; no volume work needed |
 | Auth failures after changing `sync.repo` | Credentials stored only in `.git/config` are not forwarded to the new URL (the "sync.repo no longer matches" warning says so) | Configure `BLOGFLOW_GIT_TOKEN` or an SSH key for the new remote; deleting the content directory is the last resort |
+| Webhook pod shows no new content after a push | Either the pull failed (the delivery was still acked) or `--content` is unset so pulled content is not served | Check the `webhook sync:` log lines and `blogflow_sync_pull_total{trigger="webhook"}`; if the log says `--content is not set`, add `--content` to the args |
+| Poll deployment never picks up changes | `--content` is unset, so the poll strategy logs an ERROR and does not pull at all (the checkout would land outside the served overlay) | Add `--content` to the container args; the startup log says which arm was taken |
+| A hot config reload changed `sync.repo` or `sync.branch` and nothing moved | Both fields are restart-scoped: the pull target is captured at startup, and the reload logs `sync.repo change ignored until restart` | Restart the pod to apply the new target |
 
 Steps for that procedure, per shipped deployment shape (the BlogFlow image has no
 shell):
@@ -656,7 +712,13 @@ go-git uses this as `x-access-token` basic auth (GitHub convention).
 > embedding credentials in `BLOGFLOW_SYNC_REPO`
 > (`https://user:token@host/...`). If you do embed them, BlogFlow moves them
 > out of the URL and into HTTP basic auth, so they never appear in errors,
-> logs, traces or `.git/config`. When `BLOGFLOW_GIT_TOKEN` or an SSH key is
+> logs, traces or `.git/config`. The URL shown in a log line, span or error is
+> redacted fail-closed: userinfo, query and fragment are removed, and a
+> repository URL BlogFlow cannot prove safe (an scp-style remote carrying a
+> password, or an unusual local path containing `@`) is shown as
+> `[unparseable URL redacted]`. That redaction is display-only — it never
+> changes what is fetched — so over-redacting an odd path costs readability,
+> not correctness. When `BLOGFLOW_GIT_TOKEN` or an SSH key is
 > also configured, that explicit auth wins and the URL credentials are
 > ignored; a warning is logged once. Clones made by older versions (or by
 > another process) may have the credential saved in `.git/config`:
@@ -734,10 +796,22 @@ defaults to `AuthNone`.
   `invalid_signature`, `body_too_large`, `body_read_error`,
   `failure_budget_exceeded`, `verified_budget_exceeded`, `event_rejected`,
   `invalid_payload`, `branch_skipped`, `reload_failed`).
+  `ok` means the delivery was accepted, not that the pull succeeded — the pull
+  outcome is in `blogflow_sync_pull_total`. `reload_failed` only fires when no
+  puller is wired (no `sync.repo`, or `--content` unset), because otherwise the
+  rescan runs on the worker and reports there.
   Alert on `failure_budget_exceeded` to see sustained forgery attempts that
   are no longer logged. Once a source is over its budget, its rejections
   (including `forbidden_ip`) are counted as `failure_budget_exceeded`
   instead, so `forbidden_ip` stops rising while that source floods.
+- **Deliveries are not replay-protected.** The signature covers the body only:
+  there is no `X-GitHub-Delivery` deduplication and no timestamp window, so
+  someone holding one captured signed body can replay it and cause fetches.
+  What bounds that today is the 10 s minimum gap between pull starts and the
+  verified-delivery budget, which is per client IP. Replay protection is
+  tracked in [#320](https://github.com/khaines/blogflow/issues/320) and
+  [#366](https://github.com/khaines/blogflow/pull/366). Do not describe the
+  webhook path as replay-proof.
 - Request body size is capped at 1 MB by default.
 - Behind a reverse proxy, set `server.trusted_proxy_cidrs` so per-IP
   budgets and `allowed_ips` see the real client address (see
@@ -759,7 +833,7 @@ defaults to `AuthNone`.
 |----------|---------------------|----------------|-------------------|------------|
 | 1 | **Webhook** | Instant | None | Low — single container, no sidecar |
 | 2+ | **Sidecar** ✅ | ≤ `--period` (default 60 s) | None — all pods converge | Low — git-sync is battle-tested |
-| 2+ (sidecar not possible) | Webhook + `poll_interval` | Instant (1 pod), up to `poll_interval` (others) | Up to `poll_interval` for N−1 pods | Medium — must accept staleness window |
+| 2+ (sidecar not possible) | Webhook + `poll_interval` — **not supported yet, see [#381](https://github.com/khaines/blogflow/issues/381)** | Instant on the receiving pod only | Indefinite for N−1 pods | Low, but the other replicas never converge |
 
 #### ⚠️ What does NOT work
 
@@ -840,39 +914,31 @@ for full setup instructions.
 
 ---
 
-#### Alternative: Webhook + poll (multi-replica with documented staleness)
+#### Webhook + poll is not supported yet
 
-If you **cannot use the sidecar pattern** (e.g., you need sub-second update
-latency on at least one pod and are willing to accept staleness on others),
-you can combine webhook with `poll_interval`:
+Earlier versions of this guide described "webhook + `poll_interval`" as a way
+to keep N−1 replicas converging. **That topology does not exist.**
+`gitops.NewStrategy` builds exactly one strategy from `sync.strategy`, so with
+`strategy: webhook` the poller is never wired and `poll_interval` is ignored —
+the process now logs a WARN at startup that says so. Tracking issue:
+[#381](https://github.com/khaines/blogflow/issues/381).
 
-- The pod that receives the webhook updates **instantly**.
-- All other pods poll on `poll_interval` and will catch up within that window.
-- **Staleness window = `poll_interval`** (e.g., 5 minutes).
+What that means in practice: **with `strategy: webhook` and `replicas > 1`,
+only the pod that receives the delivery pulls.** The other replicas keep
+serving whatever they last pulled, indefinitely.
 
-This is a **tradeoff, not a recommendation.** Use the sidecar pattern if
-consistent convergence across all pods matters more than instant latency on
-a single pod.
+What a multi-replica operator should do instead:
 
-**Example site.yaml (webhook + poll):**
+- **Use the sidecar strategy** (recommended). Every pod runs git-sync and
+  converges within `--period`, independent of which pod got the event.
+- **Or stay at `replicas: 1`** with the webhook strategy. One pod, one puller,
+  instant updates — see the "What does NOT work" note above.
+- **Or fan out the delivery yourself:** a CI step or CronJob can curl each
+  pod's webhook endpoint individually (pod IPs, or a headless Service), so every
+  replica receives its own accepted delivery and each pulls on its own worker.
+  This works today and costs operational complexity.
 
-```yaml
-sync:
-  strategy: webhook
-  webhook:
-    path: "/api/webhook"
-    branch_filter: "main"
-  poll_interval: "5m"           # other pods catch up within 5 minutes
-```
-
-> **Staleness guarantee:** With `poll_interval: 5m`, the worst-case staleness
-> for pods that did not receive the webhook is 5 minutes. Reduce this value
-> for tighter convergence at the cost of more git remote traffic.
-
-**Fan-out alternative:** Instead of polling, use a CI step or CronJob that
-curls each pod's webhook endpoint individually (via pod IPs or a headless
-Service) to ensure all replicas receive the event. This eliminates staleness
-but adds operational complexity.
+Do not rely on `poll_interval` alongside `strategy: webhook`; it is inert.
 
 ---
 
@@ -887,7 +953,10 @@ but adds operational complexity.
   restart). The sidecar pattern already uses `emptyDir` by default.
 - **Readiness probes** — Use the `/readyz` endpoint so traffic is not routed
   to pods that haven't completed their initial content load. The probe returns
-  `200 OK` when ready and `503 Service Unavailable` during startup.
+  `200 OK` when ready and `503 Service Unavailable` during startup. Use
+  `/readyz?strict=true` only where the pod pulls for itself (poll or sidecar);
+  a single-replica webhook pod must stay on plain `/readyz`, because a pod that
+  is removed from the Service can never receive the delivery that would fill it.
 
 ---
 
@@ -1188,12 +1257,21 @@ healthcheck:
 
 #### Kubernetes — Single Replica
 
-Use `/readyz?strict=true` — don't serve traffic until content is ready:
+Which probe to use depends on whether the pod fills itself:
+
+* **Webhook strategy** — use plain `/readyz` (this is what
+  `examples/k8s/webhook/deployment.yaml` does). A single webhook pod fills only
+  when it receives a delivery; if `/readyz?strict=true` takes it out of the
+  Service while it is empty, the delivery that would fill it never arrives and
+  the pod stays unready forever. Plain `/readyz` reports `ready (no content)`,
+  which is the honest state.
+* **Poll or sidecar strategy** — use `/readyz?strict=true`. The pod pulls on
+  its own, so holding traffic until content exists costs only the first sync.
 
 ```yaml
 readinessProbe:
   httpGet:
-    path: /readyz?strict=true
+    path: /readyz            # /readyz?strict=true for poll and sidecar
     port: 8080
   initialDelaySeconds: 5
   periodSeconds: 5
@@ -1207,7 +1285,7 @@ livenessProbe:
 
 #### Kubernetes — Multi-Replica (HA)
 
-Use `/readyz?strict=true` with the sidecar strategy — each pod independently syncs content and only receives traffic once ready:
+Use `/readyz?strict=true` with the **sidecar** or **poll** strategy — each pod independently syncs content and only receives traffic once ready. Do not use strict readiness with the webhook strategy: only the pod that receives a delivery pulls, so an unready webhook pod cannot fill itself:
 
 ```yaml
 readinessProbe:
@@ -1278,6 +1356,7 @@ Prometheus metrics are always available. No extra configuration is needed.
 | Content analytics | Views per content item: `blogflow_content_views_total{type, slug}` |
 | Overlay FS metrics | Layer hit rate, cache hit ratio, resolve duration, negative-cache size |
 | Webhook outcomes | `blogflow_webhook_requests_total{outcome}` — every webhook request by result (see [Pattern 3](#pattern-3-kubernetes--webhook--go-git-pull) security notes) |
+| Sync pulls | `blogflow_sync_pull_total{trigger,outcome}` and `blogflow_sync_pull_duration_seconds{trigger,outcome}` — the *pull* a delivery triggered, by result: `changed`, `unchanged`, `pull_failed`, `reload_failed` |
 | Go runtime | Goroutines, memory, GC pause duration, open file descriptors |
 | Grafana dashboard | [Pre-built JSON](../examples/grafana/) — import and go |
 
@@ -1290,6 +1369,32 @@ server:
 ```
 
 > `metrics_port` remains a deprecated alias for `ops_port`.
+
+#### Sync pull health
+
+A webhook delivery is acknowledged before its pull runs, so
+`blogflow_webhook_requests_total{outcome="ok"}` only says the delivery was
+accepted. The pull is reported separately:
+
+```promql
+# Any failed sync in the last 30 minutes (warning severity)
+sum(increase(blogflow_sync_pull_total{outcome=~"pull_failed|reload_failed"}[30m])) > 0
+```
+
+A firing alert means **content is stale while the site is still serving** — the
+previous snapshot is still up, so this is a warning, not a page. A pull that was
+cancelled because the process was shutting down is **not** counted: it is logged
+as `action=pull_cancelled` and leaves both failure outcomes untouched, so a
+rolling restart does not look like a content problem. A pull that hit its
+2-minute budget is a failure and is counted. After a `pull_failed` the next sync
+republishes once there is content to publish: a pull can fail after it has already
+checked out new content, and that content would otherwise stay on disk and off the
+site. Note that
+`increase()` over a window resolves itself on the next successful pull, so a
+firing alert that has already gone quiet can still describe a site that has not
+caught up: read the `webhook sync:` log lines to see the current state, and
+`blogflow_sync_pull_total{outcome="changed"}` to see whether a pull has
+succeeded since.
 
 #### Content analytics
 

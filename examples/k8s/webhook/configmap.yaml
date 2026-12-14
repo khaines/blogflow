@@ -28,10 +28,11 @@ data:
       date_format: "January 2, 2006"
       summary_length: 200
 
-    # Theme
+    # Theme. A custom theme directory is passed with --theme (for example
+    # --theme=/data/theme); theme.path must stay a relative path and is not how
+    # the theme directory is chosen, so it is left out here.
     theme:
       name: default
-      path: /data/theme
 
     # HTTP server
     server:
@@ -46,9 +47,16 @@ data:
       ttl: 1h
       max_entries: 1000
 
-    # Sync — webhook pattern (BlogFlow pulls on push events)
+    # Sync — webhook pattern (BlogFlow pulls on push events).
+    #
+    # repo and branch are required for the webhook strategy to pull anything:
+    # without repo the strategy only rescans the local disk. Both are
+    # restart-scoped — editing them and waiting for a config reload logs a WARN
+    # and does not re-point the puller.
     sync:
       strategy: webhook
+      repo: "https://github.com/CHANGE-ME/CHANGE-ME.git"
+      branch: main
       webhook:
         path: /api/webhook
         allowed_events:
