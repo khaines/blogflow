@@ -4,6 +4,7 @@ package content
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -77,8 +78,11 @@ func ParseFrontMatter(data []byte) (*FrontMatter, []byte, error) {
 		return nil, nil, fmt.Errorf("front matter: %w", err)
 	}
 
-	if fm.Image != "" && !isSafeURL([]byte(fm.Image)) {
-		return nil, nil, fmt.Errorf("front matter: image URL uses disallowed scheme")
+	// The image is emitted literally by the template (no Markdown rendering),
+	// so it is checked as written. The value is never logged: it is operator
+	// content, and the error text is enough to fix it.
+	if fm.Image != "" && !isSafeImageURL(fm.Image) {
+		return nil, nil, errors.New("front matter: image is not allowed: use an http or https URL, or a path such as /static/media/images/hero.png")
 	}
 
 	if fm.Template != "" {

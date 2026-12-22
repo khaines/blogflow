@@ -54,13 +54,13 @@ reading_time: 8
 | `author`       | `string`   | No       | `site.author.name`   | Post-level author override.                        |
 | `description`  | `string`   | No       | auto-generated       | Summary for feeds and `<meta>` tags.               |
 | `template`     | `string`   | No       | `post.html`          | Custom template filename (plain name, no path).    |
-| `image`        | `string`   | No       | —                    | Featured image URL (`http` or `https` only).       |
+| `image`        | `string`   | No       | —                    | Featured image: an `http`/`https` URL, or a path on your site. |
 | `reading_time` | `int`      | No       | auto-computed        | Estimated minutes; auto-calculated at ~200 wpm if omitted. |
 
 **Validation rules**:
 
 - `slug` and `template` must be plain filenames—no `/`, `\`, `..`, or null bytes.
-- `image` must use `http` or `https` scheme.
+- `image` must be an `http` or `https` URL, or a path on your site (`images/hero.png`, `/static/media/images/hero.png`) or a `#fragment`. A protocol-relative value (`//host/x.png`, `\\host/x.png`, `/<tab>/host/x.png`) and any other scheme, `mailto:` included, are refused.
 - Duplicate slugs across posts are rejected at startup (fail-fast).
 
 ### Date Format
@@ -137,12 +137,66 @@ extensions enabled:
 **HTML handling**: Raw HTML in Markdown is **stripped by default** for XSS
 safety. Content is pre-sanitized through the Goldmark pipeline.
 
+**Links and images**: Destinations may be `http`, `https` or `mailto` URLs, or
+paths and `#fragments` on your own site. Anything else, including `tel:`,
+`data:`, `javascript:` and `//host/…`, is blocked, even when encoded. A blocked
+link or image points to `#blocked`; a blocked `<scheme:…>` autolink or bare
+`ftp://` URL becomes plain text. The post is still published, and BlogFlow logs
+`blocked link or image destinations` with the file's `path` and how many were
+blocked. To find them, search the page source for `#blocked`; if you find fewer
+than the log counted, the rest are usually autolinks. To fix one, write
+`https://` in full. For a relative filename containing a colon (or `%3A`), start
+it with `./`.
+
+A post's `image` front matter value has its own rule: an `http` or `https` URL, or
+a path on your own site. It is checked exactly as written, so `shot%3A1.png` is
+fine here without `./`, while `//host/x.png`, `mailto:…` and `javascript:…` are
+refused. A refused `image` skips the whole post (see [Size Limits and Skipped
+Files](#size-limits-and-skipped-files)).
+
 ### File Naming Conventions
 
 - Use **kebab-case** for filenames: `deploying-to-kubernetes.md`
 - Extension must be `.md` (only Markdown files are processed)
 - The filename stem becomes the default `slug` if none is specified
-- Files without valid front matter are silently skipped
+- Files with no front matter block at all are left out without a warning; a front matter block that is invalid is logged and counted as a skip (see below)
+
+### Size Limits and Skipped Files
+
+Two limits apply to every Markdown file. They measure different things, and both
+are inclusive (a file exactly at the limit is published):
+
+| Limit | Value | What it measures |
+|-------|-------|------------------|
+| Render cap | 10 MiB | the Markdown body alone, after the front matter block |
+| File cap | 10 MiB + 64 KiB + 11 bytes | the whole file: front matter block (max 64 KiB) + delimiters + body |
+
+A file over either limit is left out of the site. So is a post without a `date`,
+a file whose front matter cannot be parsed (including a refused `image`), a file
+whose body cannot be rendered, and a file whose name cannot form a URL. Every one
+of those is logged as `skipping file` with a `reason`:
+
+| `reason` | Cause | Fix |
+|----------|-------|-----|
+| `size` | file over the file cap or body over the 10 MiB render cap, or the file grew past the cap while it was being read | shorten the post; split long ones |
+| `read` | an I/O error | check the content volume, then re-push |
+| `parse` | front matter that is not valid YAML, is over 64 KiB, is missing its closing `---`, or names a `slug`, `template` or `image` that is refused; or a post with no `date` | fix the front matter; add `date: YYYY-MM-DD` |
+| `render` | the Markdown could not be rendered | simplify that post; the log line carries the error |
+| `slug` | the filename cannot be used as a URL | rename the file or set `slug` in the front matter |
+
+The count per reason is published as
+`blogflow_content_scan_skipped_files{reason}` on `/metrics`; the
+[deployment guide's "Skipped content files"](deployment-guide.md#skipped-content-files)
+has the alert and the memory guidance.
+
+Valid drafts and files with no front matter block are not counted. Two cases
+still are: a **draft** whose front matter is refused is counted, because the file
+is parsed before it is known to be a draft, and any `.md` file in the posts or
+pages directory — draft or not, front matter or not — is counted if it is over
+the file cap or cannot be read.
+
+> These limits are per file. A site with many large posts also needs more memory;
+> if you run the server, see [Skipped content files](deployment-guide.md#skipped-content-files).
 
 ---
 
@@ -229,13 +283,18 @@ but the defaults above are conventional.
 
 **Content scanning**:
 
-> ⚠️ **Fail-fast scanning**: A single malformed post (missing date, duplicate slug, invalid slug) aborts the entire content scan. Validate content locally with `blogflow --content ./content --dev` before pushing.
+> ⚠️ **A bad file can go missing quietly.** A file that is too large, has invalid
+> front matter, has no date (posts only) or has an unusable filename is skipped,
+> and the rest of the site still publishes. A duplicate slug stops the whole
+> scan: BlogFlow will not start, and a running site keeps its previous content.
+> Run `blogflow --content ./content --dev` before pushing and look for
+> `skipping file` and `blocked link or image destinations`.
 
 - Only `.md` files are processed.
 - Posts require both `title` and `date` in front matter.
 - Pages require only `title`.
 - Draft posts (`draft: true`) are excluded from all outputs.
-- Files without valid front matter are skipped.
+- Files with no front matter block are left out silently; invalid front matter is logged as `skipping file` and counted.
 
 **Content indexing**: Posts are indexed into several structures for fast lookups:
 

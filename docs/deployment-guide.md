@@ -1242,6 +1242,11 @@ BlogFlow counts **real posts only** — the embedded defaults include zero posts
 
 This is checked atomically on every request — no caching or delay.
 
+`/readyz/content` and `/readyz?strict=true` answer 200 once at least one post is
+published, not once every post is. A skipped post does not turn them red while
+any other post is published; see
+[Skipped content files](#skipped-content-files).
+
 ### Choosing a Readiness Strategy
 
 #### Local Development / Docker
@@ -1357,6 +1362,7 @@ Prometheus metrics are always available. No extra configuration is needed.
 | Overlay FS metrics | Layer hit rate, cache hit ratio, resolve duration, negative-cache size |
 | Webhook outcomes | `blogflow_webhook_requests_total{outcome}` — every webhook request by result (see [Pattern 3](#pattern-3-kubernetes--webhook--go-git-pull) security notes) |
 | Sync pulls | `blogflow_sync_pull_total{trigger,outcome}` and `blogflow_sync_pull_duration_seconds{trigger,outcome}` — the *pull* a delivery triggered, by result: `changed`, `unchanged`, `pull_failed`, `reload_failed` |
+| Content scan skips | `blogflow_content_scan_skipped_files{reason}` — files the most recent successful scan left off the site, by `reason`: `size`, `read`, `parse`, `render`, `slug` |
 | Go runtime | Goroutines, memory, GC pause duration, open file descriptors |
 | Grafana dashboard | [Pre-built JSON](../examples/grafana/) — import and go |
 
@@ -1395,6 +1401,98 @@ firing alert that has already gone quiet can still describe a site that has not
 caught up: read the `webhook sync:` log lines to see the current state, and
 `blogflow_sync_pull_total{outcome="changed"}` to see whether a pull has
 succeeded since.
+
+#### Skipped content files
+
+`blogflow_content_scan_skipped_files{reason}` is a gauge, not a counter: it
+describes the index currently being served. All five reasons are published on
+every successful scan, zeros included, and the value only moves when a scan
+publishes, so fixing a file returns its reason to zero on the next scan.
+
+```promql
+# A content file was skipped; the "skipping file" log line names it
+max by (job, reason) (blogflow_content_scan_skipped_files) > 0
+```
+
+`max`, not `sum`: every replica scans the same content, so summing would
+multiply the count by the replica number. Warning severity, not a page — the
+site is serving. It usually keeps firing until the file is fixed and rescanned,
+and `/readyz/content` stays green throughout, which is why the alert exists.
+
+| `reason` | Means |
+|----------|-------|
+| `size` | the file is over the file cap, or its body is over the 10 MiB render cap, or the file grew past the cap while it was being read |
+| `read` | an I/O error |
+| `parse` | front matter that is not valid YAML, is over 64 KiB, is missing its closing `---`, or names a `slug`, `template` or `image` that is refused; or a post with no `date` |
+| `render` | the Markdown could not be rendered |
+| `slug` | the filename cannot be used as a URL, and the front matter sets no `slug` |
+
+A duplicate slug is **not** a skip: it aborts the scan, so a starting process
+exits and a running one keeps its previous content.
+
+Valid drafts and files with no front matter block are not counted. A draft is
+counted if its front matter is refused, and any `.md` file in the posts or pages
+directory is counted if it is over the file cap or cannot be read. The skip
+reasons, the per-file caps and the cause-and-fix table are in
+[Size Limits and Skipped Files](content-authoring.md#size-limits-and-skipped-files).
+
+**Memory.** The caps are per file. They do not guarantee that a scan fits in a
+memory limit: peak use grows with the number of posts, and a reload briefly holds
+the old and new indexes side by side. Measured in review, the **peak RSS of a
+scan-only process** reading **one** post at the 10 MiB body cap was about
+**137 MiB** (10.5 MB file on disk, through the overlay; the same process on an
+empty content directory peaked at about **18 MiB**). A running server needs more
+than that: it holds templates, the search index when search is enabled, and
+in-flight responses on top of the content index. 137 MiB is already above the Helm chart's default
+`resources.limits.memory: 128Mi`, so a site with large posts needs a higher
+limit; size it from the largest expected scan, not from one post. Bounding scan
+memory itself is tracked in [#403](https://github.com/khaines/blogflow/issues/403).
+
+#### Blocked link and image destinations
+
+BlogFlow blocks a link or image destination that is not `http`, `https`,
+`mailto`, a path on your own site or a `#fragment`. The file is still published,
+so it is not counted as skipped. Every completed scan logs one line per affected
+file, then a total:
+
+```
+level=WARN msg="blocked link or image destinations" path=posts/links.md blocked_destinations=2
+level=INFO msg="content scan completed" … blocked_destinations=2
+```
+
+To list them:
+
+```bash
+# Kubernetes (add -n <namespace>; the examples/k8s manifests use -n blogflow)
+kubectl logs deployment/blogflow -c blogflow | grep 'blocked_destinations='
+
+# Docker Compose
+docker compose logs blogflow | grep 'blocked_destinations='
+```
+
+Read the last scan in the output. `blocked_destinations=0` on its
+`content scan completed` line means no link or image in a published file was
+blocked. A refused front matter `image` skips the whole file instead; see
+[Skipped content files](#skipped-content-files). **No output does not mean
+that**: the process may be an older version, or its log may have rotated.
+Restart it to scan again. The log never contains the destination itself, because
+it can hold private data. The line repeats on every scan until the file is fixed,
+and drafts are not checked until they are published.
+
+After upgrading from a version without this check:
+
+1. Finish the rollout, so that no replica still serves the old pages.
+2. Purge the **whole** CDN cache. Cached pages can still hold the old links.
+3. Fix the files named in the log. Also check for `skipping file` lines: a post
+   whose `image` is now refused is no longer published. See **Links and images** under
+   [Markdown Features](content-authoring.md#markdown-features). The list includes
+   destinations that earlier versions already blocked, such as `tel:`, so a
+   listed file was not necessarily exposed.
+4. Once the fixes are live, purge those pages again or let them expire. A cached
+   `#blocked` link is broken but safe.
+
+Rolling back publishes the old links again, so purge the cache again after you
+return to the new version.
 
 #### Content analytics
 

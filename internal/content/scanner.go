@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"html"
 	"html/template"
+	"io"
 	"io/fs"
 	"log/slog"
 	"path"
@@ -172,10 +173,17 @@ func (s *Scanner) Scan(contentFS fs.FS, opts ...ScanOption) (*Index, error) {
 		PageBySlug: make(map[string]*Post),
 	}
 
-	var errCount int
+	// Skip tallies are kept even when a directory walk returns an error that a
+	// best-effort scan swallows, so the published gauge describes what was
+	// actually left out of the index.
+	skips := newSkipCounts()
+
+	var blockedTotal int
 
 	// Scan posts
-	if skipped, err := s.scanDir(contentFS, s.postsDir, idx, false, cfg.bestEffort); err != nil {
+	blocked, err := s.scanDir(contentFS, s.postsDir, idx, false, cfg.bestEffort, skips)
+	blockedTotal += blocked
+	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
 			if cfg.bestEffort {
 				idx.scanErrors = append(idx.scanErrors, fmt.Errorf("scanning posts: %w", err))
@@ -183,12 +191,12 @@ func (s *Scanner) Scan(contentFS fs.FS, opts ...ScanOption) (*Index, error) {
 				return nil, fmt.Errorf("scanning posts: %w", err)
 			}
 		}
-	} else {
-		errCount += skipped
 	}
 
 	// Scan pages
-	if skipped, err := s.scanDir(contentFS, s.pagesDir, idx, true, cfg.bestEffort); err != nil {
+	blocked, err = s.scanDir(contentFS, s.pagesDir, idx, true, cfg.bestEffort, skips)
+	blockedTotal += blocked
+	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
 			if cfg.bestEffort {
 				idx.scanErrors = append(idx.scanErrors, fmt.Errorf("scanning pages: %w", err))
@@ -196,9 +204,9 @@ func (s *Scanner) Scan(contentFS fs.FS, opts ...ScanOption) (*Index, error) {
 				return nil, fmt.Errorf("scanning pages: %w", err)
 			}
 		}
-	} else {
-		errCount += skipped
 	}
+
+	errCount := sumSkips(skips)
 
 	// Detect post/page cross-namespace slug collisions
 	for slug, page := range idx.PageBySlug {
@@ -243,18 +251,40 @@ func (s *Scanner) Scan(contentFS fs.FS, opts ...ScanOption) (*Index, error) {
 		"pages", len(idx.Pages),
 		"errors_skipped", errCount,
 		"collected_errors", len(idx.scanErrors),
+		"blocked_destinations", blockedTotal,
 		"duration", time.Since(start),
 	)
+
+	// Only a scan that publishes an index updates the gauge. A scan that fails
+	// leaves the previous index serving, so its skip counts are still the truth.
+	setScanSkips(skips)
 
 	return idx, nil
 }
 
+// skip records one content file left out of the index: one stable message, one
+// stable reason label, and a non-empty error on every reason. sizeBytes is
+// negative when the size is unknown; maxBytes is only logged for a size refusal
+// and is the limit that was actually exceeded.
+func (s *Scanner) skip(skips map[string]int, reason, filePath string, err error, sizeBytes, maxBytes int64) {
+	skips[reason]++
+	attrs := []any{"reason", reason, "path", filePath, "error", err}
+	if sizeBytes >= 0 {
+		attrs = append(attrs, "size_bytes", sizeBytes)
+	}
+	if maxBytes > 0 {
+		attrs = append(attrs, "max_bytes", maxBytes)
+	}
+	s.logger.Warn("skipping file", attrs...)
+}
+
 // scanDir walks a directory, logging and skipping individual file parse errors.
-// Returns the count of skipped files due to errors.
+// Skips are tallied into skips by reason. A walk error is not a skipped file:
+// in best-effort mode it is collected in idx.scanErrors and the walk continues.
 // When bestEffort is true, duplicate slug errors are collected in idx.scanErrors
 // instead of stopping the scan.
-func (s *Scanner) scanDir(contentFS fs.FS, dir string, idx *Index, isPage, bestEffort bool) (int, error) {
-	var skipped int
+func (s *Scanner) scanDir(contentFS fs.FS, dir string, idx *Index, isPage, bestEffort bool, skips map[string]int) (int, error) {
+	blockedTotal := 0
 	err := fs.WalkDir(contentFS, dir, func(filePath string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if bestEffort && !errors.Is(err, fs.ErrNotExist) {
@@ -270,48 +300,42 @@ func (s *Scanner) scanDir(contentFS fs.FS, dir string, idx *Index, isPage, bestE
 			return nil
 		}
 
-		data, err := fs.ReadFile(contentFS, filePath)
+		data, err := readContentFile(contentFS, filePath)
 		if err != nil {
-			s.logger.Warn("skipping file: read error",
-				"path", filePath,
-				"error", err,
-			)
-			skipped++
+			var tooLarge *contentFileTooLargeError
+			if errors.As(err, &tooLarge) {
+				s.skip(skips, skipReasonSize, filePath, err, tooLarge.Size, tooLarge.Max)
+			} else {
+				s.skip(skips, skipReasonRead, filePath, err, -1, 0)
+			}
 			return nil
 		}
 
 		fm, body, err := ParseFrontMatter(data)
 		if err != nil {
-			s.logger.Warn("skipping file: front matter parse error",
-				"path", filePath,
-				"error", err,
-			)
-			skipped++
+			s.skip(skips, skipReasonParse, filePath, err, int64(len(data)), 0)
 			return nil
 		}
 		if fm == nil {
-			return nil // no front matter, skip
+			return nil // no front matter block: not published, not a skip
 		}
 		if fm.Draft {
-			return nil // skip drafts
+			return nil // drafts are intentionally unpublished, not a skip
 		}
 
 		if !isPage && fm.Date.IsZero() {
-			s.logger.Warn("skipping file: post missing required date",
-				"path", filePath,
-			)
-			skipped++
+			s.skip(skips, skipReasonParse, filePath, errPostMissingDate, int64(len(data)), 0)
 			return nil
 		}
 
 		// Render markdown
-		rendered, err := s.renderer.Render(body)
+		rendered, blocked, err := s.renderer.render(body)
 		if err != nil {
-			s.logger.Warn("skipping file: render error",
-				"path", filePath,
-				"error", err,
-			)
-			skipped++
+			if errors.Is(err, errRenderInputTooLarge) {
+				s.skip(skips, skipReasonSize, filePath, err, int64(len(body)), maxRenderSize)
+			} else {
+				s.skip(skips, skipReasonRender, filePath, err, -1, 0)
+			}
 			return nil
 		}
 
@@ -320,11 +344,7 @@ func (s *Scanner) scanDir(contentFS fs.FS, dir string, idx *Index, isPage, bestE
 		if slug == "" {
 			slug = slugFromPath(filePath)
 			if strings.Contains(slug, "/") || strings.Contains(slug, "\\") || strings.Contains(slug, "..") || strings.Contains(slug, "\x00") || strings.ContainsAny(slug, " \t") {
-				s.logger.Warn("skipping file: invalid generated slug",
-					"path", filePath,
-					"slug", slug,
-				)
-				skipped++
+				s.skip(skips, skipReasonSlug, filePath, errInvalidSlug, -1, 0)
 				return nil
 			}
 		}
@@ -352,7 +372,7 @@ func (s *Scanner) scanDir(contentFS fs.FS, dir string, idx *Index, isPage, bestE
 				dupeErr := fmt.Errorf("duplicate page slug %q: %s conflicts with %s", slug, filePath, existing.Path)
 				if bestEffort {
 					idx.scanErrors = append(idx.scanErrors, dupeErr)
-					skipped++
+					s.skip(skips, skipReasonSlug, filePath, dupeErr, -1, 0)
 					return nil
 				}
 				return dupeErr
@@ -364,7 +384,7 @@ func (s *Scanner) scanDir(contentFS fs.FS, dir string, idx *Index, isPage, bestE
 				dupeErr := fmt.Errorf("duplicate post slug %q: %s conflicts with %s", slug, filePath, existing.Path)
 				if bestEffort {
 					idx.scanErrors = append(idx.scanErrors, dupeErr)
-					skipped++
+					s.skip(skips, skipReasonSlug, filePath, dupeErr, -1, 0)
 					return nil
 				}
 				return dupeErr
@@ -373,9 +393,94 @@ func (s *Scanner) scanDir(contentFS fs.FS, dir string, idx *Index, isPage, bestE
 			idx.BySlug[slug] = post
 		}
 
+		// Logged after the file is in the index: a file skipped later (a duplicate
+		// slug) must not produce a blocked line or add to the total.
+		if blocked > 0 {
+			s.logger.Warn("blocked link or image destinations",
+				"path", filePath,
+				"blocked_destinations", blocked,
+			)
+			blockedTotal += blocked
+		}
+
 		return nil
 	})
-	return skipped, err
+	return blockedTotal, err
+}
+
+// The largest file the scanner will read. A file is front matter plus body, and
+// each part already has its own limit, so the file limit is their sum plus the
+// bytes the delimiters themselves occupy. Measuring the whole file against
+// maxRenderSize alone would refuse a file whose body the renderer would accept,
+// silently unpublishing a post at upgrade.
+const (
+	frontMatterOpenDelimiter  = len("---\r\n")
+	frontMatterCloseDelimiter = len("\n---\r\n")
+
+	// int64 because it is compared against, and handed to, file sizes.
+	maxContentFileSize = int64(maxRenderSize + maxFrontMatterSize + frontMatterOpenDelimiter + frontMatterCloseDelimiter)
+)
+
+// errContentFileTooLarge is returned by readContentFile when a content file
+// exceeds maxContentFileSize. It is distinguishable so the scan can report the
+// size refusal separately from an I/O error.
+var errContentFileTooLarge = errors.New("content file exceeds maximum size")
+
+// errPostMissingDate is the skip error for a post without a date.
+var errPostMissingDate = errors.New(`post has no date: add "date: YYYY-MM-DD" to the front matter`)
+
+// errInvalidSlug is the skip error for a filename that cannot form a URL.
+var errInvalidSlug = errors.New(`filename cannot be used as a URL: rename the file or set "slug" in the front matter`)
+
+// contentFileTooLargeError carries the size and the limit that was exceeded so
+// the skip log can report both without re-stating the file.
+type contentFileTooLargeError struct {
+	Path string
+	Size int64
+	Max  int64
+}
+
+func (e *contentFileTooLargeError) Error() string {
+	return fmt.Sprintf("%s: %s is %d bytes (limit %d)", errContentFileTooLarge, e.Path, e.Size, e.Max)
+}
+
+func (e *contentFileTooLargeError) Unwrap() error { return errContentFileTooLarge }
+
+// readContentFile reads a markdown file without ever buffering more than
+// maxContentFileSize bytes, no matter what the content repository contains.
+//
+// The size comes from the opened handle, not from a separate fs.Stat: two
+// independent resolutions can answer for different overlay layers while a layer
+// swap is in flight, which would refuse a live small post (see
+// docs/engineering/design/overlay-filesystem.md, "TOCTOU mitigation"). An
+// oversized file is refused before any of its content is read, so a committed
+// 5 GB post costs one open and a metadata check per scan/reload. The read is
+// additionally bounded by io.LimitReader because a handle's metadata is not
+// authoritative on every fs.FS and the file can grow after it is opened; that
+// backstop compares against the same limit as the metadata check.
+func readContentFile(contentFS fs.FS, p string) ([]byte, error) {
+	f, err := contentFS.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat %s: %w", p, err)
+	}
+	if info.Size() > maxContentFileSize {
+		return nil, &contentFileTooLargeError{Path: p, Size: info.Size(), Max: maxContentFileSize}
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxContentFileSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxContentFileSize {
+		return nil, &contentFileTooLargeError{Path: p, Size: int64(len(data)), Max: maxContentFileSize}
+	}
+	return data, nil
 }
 
 // slugFromPath generates a slug from a file path by stripping directory and extension.
