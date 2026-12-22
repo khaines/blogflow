@@ -22,7 +22,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
+	// Must match the semconv version imported by go.opentelemetry.io/otel/sdk/resource; a mismatch makes resource.Merge fail.
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 )
 
 // Init configures the global OpenTelemetry tracer and meter providers.
@@ -118,10 +119,8 @@ func initTracing(ctx context.Context, res *resource.Resource, proto string) (*sd
 		return nil, fmt.Errorf("otel: create OTLP trace exporter: %w", err)
 	}
 
-	tp := sdktrace.NewTracerProvider(
-		sdktrace.WithBatcher(exp),
-		sdktrace.WithResource(res),
-	)
+	// Both exporter branches must reach this call: newTracerProvider applies the export denylist (design 001 §7.3).
+	tp := newTracerProvider(res, exp)
 
 	otel.SetTracerProvider(tp)
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
