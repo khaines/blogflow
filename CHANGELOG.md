@@ -19,6 +19,7 @@
 
 ### Security
 
+* [ENHANCEMENT] otel: upgrade to OpenTelemetry v1.48 / contrib v0.73; trace spans never carry the request query string (url.query, url.full are dropped before export), per design 001 §7.3. Also from the bump: the Prometheus bridge now converts metric units to UCUM, and otelhttp client metrics no longer include `url.scheme` by default (it is opt-in). #361
 * [BUGFIX] Go: require Go 1.27.5 (`go 1.27.5` in go.mod) and `golang.org/x/net` v0.64.0. Clears the reachable standard-library and x/net vulnerabilities flagged by `govulncheck` (GO-2026-7037, GO-2026-7038 and friends, GO-2026-7051, GO-2026-7052). The builder image is re-pinned to `golang:1.27.5-bookworm` by digest. #358
 
 ## 0.5.1 / 2026-10-31
