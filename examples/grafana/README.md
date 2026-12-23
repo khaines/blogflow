@@ -14,7 +14,7 @@ Pre-built Grafana dashboard for monitoring BlogFlow with Prometheus.
 ## Prerequisites
 
 - Grafana ≥ 9.0
-- A Prometheus datasource scraping BlogFlow's `/metrics` endpoint
+- A Prometheus datasource that scrapes BlogFlow's `/metrics` endpoint. BlogFlow does not serve it by default: set `server.ops_port` and scrape that port. See [Metrics exposure rules](../../docs/deployment-guide.md#metrics-exposure-rules).
 
 ## Import via Grafana UI
 

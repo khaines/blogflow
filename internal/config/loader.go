@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -482,6 +483,14 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 		c.Server.PrivateHealth = b
 		return nil
 	},
+	"BLOGFLOW_SERVER_METRICS_PUBLIC": func(c *Config, v string, _ *slog.Logger) error {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("cannot parse env var BLOGFLOW_SERVER_METRICS_PUBLIC as bool: %w", err)
+		}
+		c.Server.MetricsPublic = b
+		return nil
+	},
 	"BLOGFLOW_SITE_HOMEPAGE": func(c *Config, v string, _ *slog.Logger) error {
 		c.Site.Homepage = v
 		return nil
@@ -549,6 +558,19 @@ const (
 	idleNegativeNoLimit = "a negative value means no limit, so a client could hold an idle connection open indefinitely"
 )
 
+// webhookPathAsGuardSees returns the path the public listener will route, from
+// the path an operator configured: percent-decoded, then cleaned, which is what
+// net/http hands the guard and what the guard compares. A value that does not
+// decode is cleaned as written rather than skipped: the check must run for every
+// path, and an undecodable one is still compared in the form it arrives in.
+func webhookPathAsGuardSees(configured string) string {
+	decoded, err := url.PathUnescape(configured)
+	if err != nil {
+		decoded = configured
+	}
+	return path.Clean(decoded)
+}
+
 // Validate checks a Config for structural and semantic correctness.
 func Validate(cfg *Config) error {
 	var errs []FieldError
@@ -563,7 +585,9 @@ func Validate(cfg *Config) error {
 	}
 
 	// Server.OpsPort (with the deprecated server.metrics_port alias):
-	// 0 = disabled (ops endpoints on main port); 1-65535 = separate listener.
+	// 0 = no separate ops listener (health and readiness on the main port,
+	// /metrics not served unless metrics_public is true); 1-65535 = separate
+	// listener.
 	opsPort := cfg.Server.EffectiveOpsPort()
 	opsField := "server.ops_port"
 	if cfg.Server.OpsPort == 0 && cfg.Server.MetricsPort != 0 {
@@ -594,6 +618,11 @@ func Validate(cfg *Config) error {
 			Message: "conflicts with server.ops_port; set only one (metrics_port is a deprecated alias for ops_port)",
 		})
 	}
+
+	// Server.MetricsPublic is an exposure control without structural constraints:
+	// it is valid alone, alongside ops_port (metrics then also appear on the
+	// public port) and alongside private_health (health stays private while
+	// metrics are deliberately public), so it is not validated here.
 
 	// Server.PrivateHealth requires a separate ops port: health and readiness
 	// are removed from the public port, so they must have somewhere (the ops
@@ -861,6 +890,19 @@ func Validate(cfg *Config) error {
 				Field:   "sync.webhook.path",
 				Value:   cfg.Sync.Webhook.Path,
 				Message: "must start with /",
+			})
+		} else if webhookPathAsGuardSees(cfg.Sync.Webhook.Path) == "/metrics" {
+			// The public listener answers /metrics with a 404 before any handler
+			// runs unless the operator publishes metrics. Refusing it at startup
+			// turns a silent loss of sync into an error that names the setting.
+			// The rule ignores metrics_public on purpose: publishing metrics is
+			// not a reason to route deliveries there, and turning it off later,
+			// the safe direction, would otherwise stop the next start on a path
+			// that used to work. #310 #355
+			errs = append(errs, FieldError{
+				Field:   "sync.webhook.path",
+				Value:   cfg.Sync.Webhook.Path,
+				Message: "must not be /metrics, which is reserved for metrics; use another path, for example /api/webhook, and change the webhook URL at your Git provider too",
 			})
 		}
 		if cfg.Sync.Webhook.RateLimit < 1 || cfg.Sync.Webhook.RateLimit > 100 {

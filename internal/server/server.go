@@ -65,7 +65,7 @@ func New(cfg *config.Config, logger *slog.Logger) *Server {
 
 	s.httpServer = &http.Server{
 		Addr:              fmt.Sprintf(":%d", cfg.Server.Port),
-		Handler:           s.publicHealthGuard(s.middleware(mux)),
+		Handler:           s.publicPathGuard(s.middleware(mux)),
 		ReadTimeout:       cfg.Server.ReadTimeout,
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      cfg.Server.WriteTimeout,
@@ -100,8 +100,43 @@ func New(cfg *config.Config, logger *slog.Logger) *Server {
 		"minimum", config.MinServerTimeout,
 	)
 
+	// One line, in every state, saying where /metrics is served. The state is read
+	// from the listeners that were just built, so the line cannot disagree with
+	// what the process will do. WARN only when anyone who can reach the site can
+	// read /metrics; the default (nothing served) is INFO, because warning on the
+	// correct default teaches operators to ignore warnings.
+	served := "none"
+	switch {
+	case cfg.Server.MetricsPublic && s.opsServer != nil:
+		served = "public+ops"
+	case cfg.Server.MetricsPublic:
+		served = "public"
+	case s.opsServer != nil:
+		served = "ops"
+	}
+	opsPort := cfg.Server.EffectiveOpsPort()
+	attrs := []any{"served", served, "public", cfg.Server.MetricsPublic, "ops_port", opsPort}
+	switch served {
+	case "public", "public+ops":
+		attrs = append(attrs, "hint", publicMetricsHint)
+		logger.Warn("metrics exposure", attrs...)
+	case "none":
+		attrs = append(attrs, "hint", noMetricsHint)
+		logger.Info("metrics exposure", attrs...)
+	default:
+		logger.Info("metrics exposure", attrs...)
+	}
+
 	return s
 }
+
+// The hints on the two ends of the metrics exposure line. Only the message,
+// served, public, ops_port, running_* and config_* fields are stable; the hint
+// text may change.
+const (
+	noMetricsHint     = "/metrics is off; to scrape it, set server.ops_port and let only your scraper reach that port"
+	publicMetricsHint = "anyone who can open the site can read /metrics; use server.ops_port instead of server.metrics_public"
+)
 
 // RouteOptions holds the handler functions injected into the server.
 type RouteOptions struct {
@@ -174,17 +209,21 @@ func (s *Server) RegisterRoutes(opts RouteOptions) {
 		s.mux.HandleFunc("GET /search", opts.SearchHandler)
 	}
 
-	// Health checks. When PrivateHealth is set these are served only on the
-	// internal ops port (see New) and are removed from the public
-	// listener so they cannot be reached or flooded from the internet.
+	// Health checks. When PrivateHealth is set these are served only on the ops
+	// port (see New) and are removed from the public listener so they cannot be
+	// reached or flooded from the internet.
 	if !s.config.Server.PrivateHealth {
 		s.mux.HandleFunc("GET /healthz", s.healthHandler)
 		s.mux.HandleFunc("GET /readyz", s.readyHandler)
 		s.mux.HandleFunc("GET /readyz/content", s.contentReadyHandler)
 	}
 
-	// Prometheus metrics: on main mux only when no separate ops port is configured
-	if s.config.Server.EffectiveOpsPort() == 0 {
+	// Prometheus metrics: only on the main mux when the operator opts in via
+	// server.metrics_public. Without the opt-in this path is never registered on
+	// the public listener, so the public listener does not serve metrics, whether
+	// or not an ops port is configured. The ops listener has no authentication:
+	// the network must restrict it (server.ops_port, see New).
+	if s.config.Server.MetricsPublic {
 		s.mux.Handle("GET /metrics", MetricsHandler())
 	}
 
@@ -287,8 +326,9 @@ func (s *Server) StartOps() error {
 	return nil
 }
 
-// OpsServer returns the dedicated ops *http.Server, or nil
-// if ops endpoints are served on the main port.
+// OpsServer returns the dedicated ops *http.Server, or nil when no ops port is
+// configured. Health and readiness are then served on the main port, and
+// /metrics only when MetricsPublic is set.
 func (s *Server) OpsServer() *http.Server {
 	return s.opsServer
 }
@@ -300,37 +340,63 @@ func (s *Server) IPResolver() *ClientIPResolver {
 	return s.ipResolver
 }
 
-// publicHealthGuard intercepts health and readiness paths on the public
-// listener when PrivateHealth is enabled, returning a minimal 404 before any
-// tracing, logging or other middleware runs. This keeps floods to these paths
-// cheap (no span or access-log line per request) and ensures readiness state
-// is never exposed publicly. Orchestrator probes must target the internal
-// ops-port listener instead. When PrivateHealth is disabled it is a no-op.
+// publicPathGuard intercepts paths that must not be reachable on the public
+// listener, returning a minimal 404 before any tracing, logging or other
+// middleware runs:
+//
+//   - /healthz, /readyz and /readyz/content when PrivateHealth is enabled, so
+//     readiness state is never exposed publicly and floods stay cheap;
+//   - /metrics when the operator has not opted in via MetricsPublic, so metric
+//     scrapes from the internet cost no span or access-log line.
+//
+// Orchestrator probes and scrapers must target the ops-port listener instead.
+//
+// /metrics has two independent layers on the public listener: RegisterRoutes
+// does not register it unless MetricsPublic is set, and this guard answers it
+// before the middleware runs. The guard is therefore active in the default
+// config. It is a no-op only when MetricsPublic is set and PrivateHealth is not.
+// Skipping it whenever PrivateHealth is off would bring back a span and an
+// access-log line with the client IP for every scrape.
 //
 // The request path is normalized with path.Clean so slash variants such as
-// "/healthz/" or "//healthz" are intercepted cheaply rather than falling
-// through to the middleware chain.
-func (s *Server) publicHealthGuard(next http.Handler) http.Handler {
-	if !s.config.Server.PrivateHealth {
+// "/healthz/", "//healthz" or "/metrics/" are intercepted cheaply rather than
+// falling through to the middleware chain.
+func (s *Server) publicPathGuard(next http.Handler) http.Handler {
+	privateHealth := s.config.Server.PrivateHealth
+	metricsPublic := s.config.Server.MetricsPublic
+	if !privateHealth && metricsPublic {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch path.Clean(r.URL.Path) {
+		cleaned := path.Clean(r.URL.Path)
+		if !metricsPublic && cleaned == "/metrics" {
+			writeCheapNotFound(w)
+			return
+		}
+		if !privateHealth {
+			next.ServeHTTP(w, r)
+			return
+		}
+		switch cleaned {
 		case "/healthz", "/readyz", "/readyz/content":
-			// Plain-text 404 with nosniff + no-store: cheap enough to shrug off
-			// floods, and close enough to a normal not-found that the 200-vs-404
-			// difference alone doesn't leak readiness state. (Not a byte-identical
-			// match of the standard 404, which also carries the full security
-			// header set applied by later middleware.)
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			w.Header().Set("X-Content-Type-Options", "nosniff")
-			w.Header().Set("Cache-Control", "no-store")
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = fmt.Fprintln(w, "not found")
+			writeCheapNotFound(w)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// writeCheapNotFound writes the minimal plain-text 404 used by publicPathGuard.
+// It is cheap enough to shrug off floods and close enough to a normal not-found
+// that the 200-vs-404 difference alone does not leak state. (Not a byte-identical
+// match of the standard 404, which also carries the full security header set
+// applied by later middleware.)
+func writeCheapNotFound(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusNotFound)
+	_, _ = fmt.Fprintln(w, "not found")
 }
 
 // middleware chains standard middleware: request-ID, logging, security headers, recovery, metrics, otelhttp.

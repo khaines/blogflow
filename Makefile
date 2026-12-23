@@ -1,4 +1,4 @@
-.PHONY: build test lint fmt docker clean run dev smoke-test e2e k8s-lint docs-site
+.PHONY: build test lint fmt docker clean run dev smoke-test e2e k8s-lint helm-test docs-site
 
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
@@ -74,7 +74,7 @@ smoke-test: docker
 	check "$$BASE/readyz"      200 "ready"    "GET /readyz → 200"; \
 	check "$$BASE/"            200 "BlogFlow" "GET / → 200 (home page)"; \
 	check "$$BASE/feed.xml"    200 "xml"      "GET /feed.xml → 200 (feed)"; \
-	check "$$BASE/metrics"     200 "go_"      "GET /metrics → 200 (prometheus)"; \
+	check "$$BASE/metrics"     404 "^not found$$" "GET /metrics with no metrics configuration → 404"; \
 	check "$$BASE/nonexistent" 404 ""         "GET /nonexistent → 404"; \
 	echo ""; echo "Results: $$PASS passed, $$FAIL failed"; \
 	if [ "$$FAIL" -gt 0 ]; then docker logs "$$CONTAINER"; exit 1; fi
@@ -98,7 +98,12 @@ k8s-lint:
 	helm template blogflow deploy/helm/blogflow/ | kubeconform -strict -summary
 	helm template blogflow deploy/helm/blogflow/ --set sync.strategy=webhook --set sync.webhook.secret=ci-placeholder | kubeconform -strict -summary
 	helm template blogflow deploy/helm/blogflow/ --set sync.strategy=sidecar --set sync.sidecar.repo=https://github.com/example/content.git | kubeconform -strict -summary
+	helm template blogflow deploy/helm/blogflow/ --set service.opsPort=9090 | kubeconform -strict -summary
 	helm template blogflow deploy/helm/blogflow/ --set ingress.enabled=true --set pdb.enabled=true | kubeconform -strict -summary
+
+## helm-test: Render the chart for every ops-port shape (issue #310)
+helm-test:
+	bash scripts/helm-ops-port-test.sh
 
 ## help: Show this help
 help:

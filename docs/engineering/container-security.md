@@ -326,7 +326,35 @@ securityContext:
 
 ## Network Policy
 
-Restrict BlogFlow's network exposure to the minimum required:
+Restrict BlogFlow's network exposure to the minimum required with the policy below.
+
+The policy covers only pods in its own namespace that have the label
+`app.kubernetes.io/name: blogflow`. The Helm chart (unless you set `nameOverride`), the
+`examples/k8s` manifests and the Deployment below set it. Earlier versions of this page
+selected `app: blogflow`, which the chart and the examples never set, so the policy did
+nothing there.
+
+Before you apply it:
+
+1. Run `kubectl get pods -n <namespace> -l app.kubernetes.io/name=blogflow`. It must list
+   your BlogFlow pods. If they have only `app: blogflow`, add the new label to the pod
+   template first. Otherwise this policy stops protecting them. Adding the label restarts
+   BlogFlow. If it runs v0.5.0 or older, first read "Upgrading from v0.5.0 or older" in
+   [Metrics exposure rules](../deployment-guide.md#metrics-exposure-rules), which says
+   what to check and save before a restart.
+2. Add an egress rule for every other connection you use. The policy blocks everything it
+   does not list, including git over SSH (TCP 22) and an OpenTelemetry collector outside
+   the pod (TCP 4317 or 4318).
+3. Check that your network plugin enforces NetworkPolicy. If it does not, the policy has no
+   effect.
+
+After you apply it, check that the pods stay ready and that content still syncs. Kubernetes
+probes come from the node. Most network plugins always allow them. If yours does not, also
+allow the node addresses on the probe port.
+
+The policy also covers the pod that `helm test` starts, and blocks its connection to
+BlogFlow. Run `helm test` before you apply the policy. If it fails afterwards, that does
+not mean that BlogFlow is unhealthy.
 
 ```yaml
 apiVersion: networking.k8s.io/v1
@@ -337,13 +365,13 @@ metadata:
 spec:
   podSelector:
     matchLabels:
-      app: blogflow
+      app.kubernetes.io/name: blogflow
   policyTypes:
     - Ingress
     - Egress
 
   ingress:
-    # Allow traffic only on the HTTP serving port
+    # The site. Only the ingress controller may reach it.
     - ports:
         - protocol: TCP
           port: 8080
@@ -354,6 +382,20 @@ spec:
           podSelector:
             matchLabels:
               app.kubernetes.io/name: ingress-nginx
+
+    # Metrics scraping. Leave this rule out if you have no ops port. The ops
+    # port has no authentication: admit only your scraper. Change the port
+    # and both labels to match your setup.
+    - ports:
+        - protocol: TCP
+          port: 9090
+      from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
 
   egress:
     # DNS resolution
@@ -378,7 +420,8 @@ spec:
 
 | Direction | What | Why |
 |---|---|---|
-| Ingress TCP 8080 | HTTP from ingress controller only | BlogFlow serves HTTP on 8080; no other port is needed |
+| Ingress TCP 8080 | HTTP from ingress controller only | BlogFlow serves the site on 8080, the main port |
+| Ingress TCP 9090 | Metrics from the scraper only | Needed only with an ops port, which has no authentication |
 | Egress UDP/TCP 53 | DNS to kube-dns | Required for any outbound name resolution |
 | Egress TCP 443 | HTTPS to git remotes | git-sync sidecar pulls content repository over HTTPS |
 
@@ -467,6 +510,7 @@ spec:
     metadata:
       labels:
         app: blogflow
+        app.kubernetes.io/name: blogflow
     spec:
       automountServiceAccountToken: false
 

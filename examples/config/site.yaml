@@ -53,16 +53,22 @@ theme:
 # ---------------------------------------------------------------------------
 server:
   port: 8080                  # Listen port (1–65535). Override: BLOGFLOW_SERVER_PORT
-  # ops_port: 9090            # Dedicated ops/observability port (1–65535, must differ from port).
-                              # When set, /metrics, /healthz, /readyz and /readyz/content are
-                              # served here; /metrics is removed from the main port. Health &
-                              # readiness stay on the main port too, unless private_health is
-                              # enabled below.
-                              # Set to 0 (default) to serve everything on the main port.
+  # ops_port: 9090            # Separate port for /metrics (1–65535, must differ from port).
+                              # It also serves /healthz, /readyz and /readyz/content, which
+                              # stay on the main port too unless private_health is enabled.
+                              # It has no authentication: let only your scraper reach it.
+                              # Default 0: no ops port, and /metrics is not served
+                              # unless metrics_public is true.
+                              # Restart BlogFlow after a change.
                               # Override: BLOGFLOW_SERVER_OPS_PORT
   # metrics_port: 9090        # DEPRECATED alias for ops_port (backward compatibility only).
                               # Prefer ops_port; setting this logs a deprecation warning.
                               # Override: BLOGFLOW_SERVER_METRICS_PORT
+  # metrics_public: false     # When true, /metrics is also served on the main port, to
+                              # everyone who can reach the site. Prefer ops_port.
+                              # Restart BlogFlow after a change.
+                              # BlogFlow v0.5.0 and older do not start with this key.
+                              # Override: BLOGFLOW_SERVER_METRICS_PUBLIC
   # private_health: false     # When true, /healthz, /readyz and /readyz/content are
                               # removed from the public port and served ONLY on the
                               # ops_port (which must be set). Orchestrator probes

@@ -8,48 +8,61 @@ import (
 	"github.com/khaines/blogflow/internal/config"
 )
 
-// serverTimeouts is the set of timeout values the running process bound into
-// its listeners. It is a plain value taken once, at startup, so no reload can
-// change what the listeners enforce.
-type serverTimeouts struct {
-	read  time.Duration
-	write time.Duration
-	idle  time.Duration
+// startupServerConfig is the set of server.* values the running process read
+// once, at startup, and bound into its listeners and its route table: the three
+// timeouts (bound by server.New), which ports serve what (MetricsPublic), and
+// whether the health endpoints are private (PrivateHealth). It is a plain value
+// taken once, so no reload can change what the process does.
+//
+// Adding a field here is what makes a reload warn about it: see
+// warnStartupServerDrift. #413 tracks the remaining server.* fields.
+type startupServerConfig struct {
+	read          time.Duration
+	write         time.Duration
+	idle          time.Duration
+	metricsPublic bool
+	privateHealth bool
 }
 
-// serverTimeoutsFrom takes the three timeout values out of a loaded config.
-func serverTimeoutsFrom(cfg *config.Config) serverTimeouts {
-	return serverTimeouts{
-		read:  cfg.Server.ReadTimeout,
-		write: cfg.Server.WriteTimeout,
-		idle:  cfg.Server.IdleTimeout,
+// startupServerConfigFrom takes those values out of a loaded config.
+func startupServerConfigFrom(cfg *config.Config) startupServerConfig {
+	return startupServerConfig{
+		read:          cfg.Server.ReadTimeout,
+		write:         cfg.Server.WriteTimeout,
+		idle:          cfg.Server.IdleTimeout,
+		metricsPublic: cfg.Server.MetricsPublic,
+		privateHealth: cfg.Server.PrivateHealth,
 	}
 }
 
-// warnServerTimeoutDrift reports that a hot reload changed a timeout the running
-// listeners cannot adopt: server.New copies the values into the public and ops
-// servers once, at startup, and only a restart re-binds them.
+// warnStartupServerDrift reports that a hot reload changed a value the running
+// process cannot adopt: server.New copies the timeouts into both listeners and
+// builds the route table and the public-path guard once, at startup, and only a
+// restart applies a change.
 //
 // It remembers only the last value reported for each field, so repeated reloads
 // of the same value log once. It forgets that value when the field returns to the
-// running one, so a timeout changed away, back and away again is reported twice.
+// running one, so a value changed away, back and away again is reported twice.
 // syncTargetDriftWarner instead reports each distinct value once per process.
-func warnServerTimeoutDrift(running serverTimeouts, logger *slog.Logger) func(*config.Config) {
+func warnStartupServerDrift(running startupServerConfig, logger *slog.Logger) func(*config.Config) {
 	var mu sync.Mutex
-	reported := make(map[string]time.Duration)
+	reported := make(map[string]any)
 
 	return func(newCfg *config.Config) {
 		mu.Lock()
 		defer mu.Unlock()
 
-		next := serverTimeoutsFrom(newCfg)
+		next := startupServerConfigFrom(newCfg)
 		for _, f := range []struct {
 			name                string
-			running, configured time.Duration
+			reason              string
+			running, configured any
 		}{
-			{"read_timeout", running.read, next.read},
-			{"write_timeout", running.write, next.write},
-			{"idle_timeout", running.idle, next.idle},
+			{"read_timeout", "server timeouts are fixed at startup", running.read, next.read},
+			{"write_timeout", "server timeouts are fixed at startup", running.write, next.write},
+			{"idle_timeout", "server timeouts are fixed at startup", running.idle, next.idle},
+			{"metrics_public", "/metrics exposure is fixed at startup", running.metricsPublic, next.metricsPublic},
+			{"private_health", "health endpoint exposure is fixed at startup", running.privateHealth, next.privateHealth},
 		} {
 			if f.configured == f.running {
 				delete(reported, f.name)
@@ -59,7 +72,7 @@ func warnServerTimeoutDrift(running serverTimeouts, logger *slog.Logger) func(*c
 				continue
 			}
 			reported[f.name] = f.configured
-			logger.Warn("server."+f.name+" change ignored until restart — server timeouts are fixed at startup",
+			logger.Warn("server."+f.name+" change ignored until restart — "+f.reason,
 				"running_"+f.name, f.running,
 				"config_"+f.name, f.configured,
 			)

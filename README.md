@@ -58,7 +58,7 @@ docker run -p 8080:8080 \
 
 ### Observability
 
-- **Prometheus metrics** — `/metrics` endpoint with request counters, latencies, and overlay FS stats
+- **Prometheus metrics** — `/metrics` endpoint with request counters, latencies, and overlay FS stats; off until you set an [ops port](docs/deployment-guide.md#metrics-exposure-rules)
 - **RED dashboard** — request rate, error rate, duration (p50/p95/p99) plus per-path breakdowns
 - **Grafana dashboard** — [pre-built JSON](examples/grafana/) with RED, HTTP detail, overlay FS, and Go runtime panels
 - **OpenTelemetry tracing and metrics** — opt-in via `OTEL_*` env vars; OTLP export to any compatible backend with zero overhead when disabled
@@ -102,6 +102,8 @@ See [`examples/config/site.yaml`](examples/config/site.yaml) for a fully annotat
 | `BLOGFLOW_SITE_TITLE` | Site title |
 | `BLOGFLOW_SITE_BASE_URL` | Canonical base URL (set to HTTPS in production) |
 | `BLOGFLOW_SERVER_PORT` | HTTP listen port (default `8080`) |
+| `BLOGFLOW_SERVER_OPS_PORT` | Separate port for `/metrics` and health checks. No authentication: do not expose it |
+| `BLOGFLOW_SERVER_METRICS_PUBLIC` | Serve `/metrics` on the main port, to everyone who can reach the site (default `false`; set an ops port instead) |
 | `BLOGFLOW_CACHE_ENABLED` | Enable render cache (`true` / `false`) |
 | `BLOGFLOW_SYNC_STRATEGY` | Sync strategy: `watch`, `webhook`, `sidecar`, `poll` |
 | `BLOGFLOW_WEBHOOK_SECRET` | Webhook HMAC secret (≥ 32 bytes — **never in YAML**) |

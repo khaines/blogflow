@@ -13,6 +13,28 @@ Sync strategy: {{ .Values.sync.strategy }}
   Filesystem watch mode — content changes on the mounted volume are detected automatically.
 {{- end }}
 
+{{- $opsPort := int (include "blogflow.opsPort" .) }}
+
+Metrics (image: {{ include "blogflow.image" . }}):
+{{- if gt $opsPort 0 }}
+  With BlogFlow 0.5.0 or newer, /metrics is on port {{ $opsPort }} ("metrics" in the Service).
+  The port has no authentication: let only your scraper reach it.
+{{- if include "blogflow.opsPortInEnv" . }}
+  env also sets the port. If the value comes from a Secret or ConfigMap, check that it is {{ $opsPort }}.
+{{- end }}
+{{- else if include "blogflow.opsPortInEnv" . }}
+  env sets BLOGFLOW_SERVER_OPS_PORT or BLOGFLOW_SERVER_METRICS_PORT. Unless the value is
+  0, BlogFlow 0.5.0 or newer serves /metrics on that port of the pod. The port is not in
+  the Service.
+  The port has no authentication: let only your scraper reach it.
+{{- else }}
+  service.opsPort is not set, so the chart sets up no port for /metrics.
+  To scrape it, set service.opsPort, for example to 9090.
+{{- end }}
+  BlogFlow 0.5.0 serves /metrics to everyone who can reach the site, unless an ops
+  port is set. Older versions do so even if service.opsPort is set.
+  See docs/deployment-guide.md#metrics-exposure-rules.
+
 Get the application URL:
 {{- if .Values.ingress.enabled }}
 {{- range .Values.ingress.hosts }}

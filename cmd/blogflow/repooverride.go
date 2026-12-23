@@ -47,15 +47,15 @@ func applyRepoOverride(cfg *config.Config, repo, branch string, logger *slog.Log
 // reloaded opt-in cannot take effect until a restart, so keying on it would go
 // silent in exactly the window where the process keeps pulling the old target.
 //
-// runningTimeouts is what server.New bound into the listeners at startup; it is
-// passed in rather than read back from the server so this package needs no
-// accessor on it.
-func newReloadHandler(setConfig func(*config.Config), runningRepo, runningBranch, flagRepo, flagBranch string, runningTimeouts serverTimeouts, logger *slog.Logger) func(*config.Config) {
+// runningServer is what server.New read at startup — the listener timeouts, and
+// the two flags that decide which port serves what. It is passed in rather than
+// read back from the server so this package needs no accessor on it.
+func newReloadHandler(setConfig func(*config.Config), runningRepo, runningBranch, flagRepo, flagBranch string, runningServer startupServerConfig, logger *slog.Logger) func(*config.Config) {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	warnSyncDrift := syncTargetDriftWarner(runningRepo, runningBranch, flagRepo, flagBranch, logger)
-	warnTimeoutDrift := warnServerTimeoutDrift(runningTimeouts, logger)
+	warnStartupDrift := warnStartupServerDrift(runningServer, logger)
 
 	return func(newCfg *config.Config) {
 		setConfig(newCfg)
@@ -65,7 +65,7 @@ func newReloadHandler(setConfig func(*config.Config), runningRepo, runningBranch
 		)
 		transportName, insecure := config.WarnIfInsecureRepoTransport(logger, "reload", runningRepo)
 		warnSyncDrift(newCfg, transportName, insecure)
-		warnTimeoutDrift(newCfg)
+		warnStartupDrift(newCfg)
 	}
 }
 

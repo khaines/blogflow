@@ -141,7 +141,7 @@ sequenceDiagram
 
 The config system uses a **two-phase unmarshal** to merge embedded defaults with user-supplied configuration:
 
-1. **Phase 1 — Load defaults**: The defaults are the `Default()` literal in `internal/config/config.go`, which populates every field with sensible default values. Today the loader does not read `defaults/config/defaults.yaml`: the file is embedded for documentation, and a test decodes it and compares the three server timeouts with 5s, 10s and 120s, the values `Default()` is tested to hold so the two cannot drift silently.
+1. **Phase 1 — Load defaults**: The defaults are the `Default()` literal in `internal/config/config.go`, which populates every field with sensible default values. Today the loader does not read `defaults/config/defaults.yaml`: the file is embedded for documentation, and a test decodes it and compares the three server timeouts with 5s, 10s and 120s, the values `Default()` is tested to hold so the two cannot drift silently. A second test checks that the file does not turn on `/metrics`: no ops port, and `metrics_public` not `true`.
 2. **Phase 2 — Overlay user config**: If a disk `site.yaml` exists, it is unmarshalled **over the same `Config` struct**. Go's `yaml.v3` Decoder only overwrites fields present in the YAML document — fields absent from `site.yaml` retain their default values from Phase 1.
 
 This means a partial `site.yaml` (e.g., containing only `site.title`) is valid: the title comes from disk, and all other fields use embedded defaults. The overlay FS determines *which file* to read (disk wins if present); the two-phase unmarshal determines *how fields are merged*.
@@ -196,6 +196,8 @@ sequenceDiagram
 
 #### Config Struct Definitions
 
+The `validate:` tags are illustrative: the real structs have none, and `internal/config/loader.go` does the checks.
+
 ```go
 package config
 
@@ -242,9 +244,10 @@ type ThemeConfig struct {
 
 type ServerConfig struct {
     Port              int           `yaml:"port"               validate:"required,min=1,max=65535"`
-    OpsPort           int           `yaml:"ops_port"           validate:"omitempty,min=0,max=65535"`   // 0 = disabled (ops endpoints on main port); 1-65535 = separate ops listener
+    OpsPort           int           `yaml:"ops_port"           validate:"omitempty,min=0,max=65535"`   // 0 = no separate ops listener: health and readiness stay on the main port, and /metrics is not served unless metrics_public is true; 1-65535 = separate ops listener
     MetricsPort       int           `yaml:"metrics_port"       validate:"omitempty,min=0,max=65535"`   // DEPRECATED alias for ops_port (backward compatibility)
-    PrivateHealth     bool          `yaml:"private_health"     validate:"omitempty"`                   // serve health/readiness only on the ops port
+    PrivateHealth     bool          `yaml:"private_health"     validate:"omitempty"`                   // restart-scoped; serve health/readiness only on the ops port
+    MetricsPublic     bool          `yaml:"metrics_public"     validate:"omitempty"`                   // restart-scoped; serve /metrics on the public port (default false; use ops_port)
     ReadTimeout       time.Duration `yaml:"read_timeout"       validate:"required,min=1s"`
     WriteTimeout      time.Duration `yaml:"write_timeout"      validate:"required,min=1s"`
     IdleTimeout       time.Duration `yaml:"idle_timeout"       validate:"required,min=1s"`
@@ -519,6 +522,7 @@ Environment variables use a `BLOGFLOW_` prefix with underscore-separated paths f
 | `server.tls_terminated` | `BLOGFLOW_SERVER_TLS_TERMINATED` | `BLOGFLOW_SERVER_TLS_TERMINATED=true` |
 | `server.hsts_max_age` | `BLOGFLOW_SERVER_HSTS_MAX_AGE` | `BLOGFLOW_SERVER_HSTS_MAX_AGE=31536000` |
 | `server.ops_port` | `BLOGFLOW_SERVER_OPS_PORT` | `BLOGFLOW_SERVER_OPS_PORT=9091` |
+| `server.metrics_public` | `BLOGFLOW_SERVER_METRICS_PUBLIC` | `BLOGFLOW_SERVER_METRICS_PUBLIC=true` |
 | `server.metrics_port` (deprecated alias) | `BLOGFLOW_SERVER_METRICS_PORT` | `BLOGFLOW_SERVER_METRICS_PORT=9091` |
 | `cache.enabled` | `BLOGFLOW_CACHE_ENABLED` | `BLOGFLOW_CACHE_ENABLED=false` |
 | `sync.strategy` | `BLOGFLOW_SYNC_STRATEGY` | `BLOGFLOW_SYNC_STRATEGY=webhook` |
@@ -636,6 +640,7 @@ If any pattern is detected, config loading fails with a `SecretInYAMLError` dire
 | 30 | Server timeout below the floor | `read_timeout: "200ms"` | `server.read_timeout: must be at least 1s (got 200ms)`; startup exits 1, or a reload keeps the running config |
 | 31 | Server timeouts changed on reload | `site.yaml` changes `idle_timeout` | Reload succeeds and `Get()` returns the new value, but both listeners keep the startup value. One WARN per changed field: `server.idle_timeout change ignored until restart` |
 | 32 | Empty env var for a timeout | `BLOGFLOW_SERVER_READ_TIMEOUT=` | Error `cannot parse env var BLOGFLOW_SERVER_READ_TIMEOUT as duration`; startup exits 1. Unlike row 29, empty does not mean unset |
+| 33 | Webhook path that the public listener answers with 404 | `sync.webhook.path: /metrics` (or `/metrics/`, `//metrics`, `/%6Detrics`) with `sync.strategy: webhook` | Refused whatever `metrics_public` is: `sync.webhook.path: must not be /metrics, which is reserved for metrics; use another path, for example /api/webhook, and change the webhook URL at your Git provider too`. `/metrics-hook`, `/metrics/hook` and `/api/metrics` load; so does `/metrics` with `sync.strategy: watch` |
 
 ### 3.3 Integration Test Boundaries
 

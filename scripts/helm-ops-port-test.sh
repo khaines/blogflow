@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Chart tests for service.opsPort / service.metricsPort (issue #310).
+#
+# Every row renders the chart and asserts the rendered port, the injected
+# BLOGFLOW_SERVER_OPS_PORT entry, or the refusal message. Error rows check both the
+# exit code and the message text: a chart that stops rendering for the wrong reason
+# would otherwise pass.
+#
+#   bash scripts/helm-ops-port-test.sh [chart-dir]
+
+CHART="${1:-deploy/helm/blogflow}"
+
+PASS=0
+FAIL=0
+# The exact number of assertions this file makes. The closing guard fails the run if
+# fewer ran, so a row cannot pass by skipping its checks.
+EXPECTED_CHECKS=60
+OUT=""
+RC=0
+
+render() { # render prints the chart, keeping the output for the checks
+	OUT=$(helm template blogflow "$CHART" "$@" 2>&1) || RC=$?
+	return 0
+}
+
+ok() {
+	PASS=$((PASS + 1))
+	echo "  PASS  $1"
+}
+
+bad() {
+	FAIL=$((FAIL + 1))
+	echo "  FAIL  $1"
+	echo "        $2"
+}
+
+check_value() { # actual, want, label
+	if [ "$1" = "$2" ]; then
+		ok "$3"
+	else
+		bad "$3" "want \"$2\", got \"$1\""
+	fi
+}
+
+check_absent() { # actual count, label
+	if [ "$1" = "0" ]; then
+		ok "$2"
+	else
+		bad "$2" "found $1"
+	fi
+}
+
+expect_render() { # name, then helm args
+	local name="$1"
+	shift
+	RC=0
+	render "$@"
+	if [ "$RC" -ne 0 ]; then
+		bad "$name" "expected the chart to render, got exit $RC: $OUT"
+		return 1
+	fi
+	ok "$name"
+}
+
+expect_error() { # name, expected message substring, then helm args
+	local name="$1"
+	local want="$2"
+	shift 2
+	RC=0
+	render "$@"
+	if [ "$RC" -eq 0 ]; then
+		bad "$name" "expected the chart to refuse, but it rendered"
+		return 0
+	fi
+	case "$OUT" in
+	*"$want"*) ok "$name (exit $RC, message matched)" ;;
+	*) bad "$name" "message does not contain '$want': $OUT" ;;
+	esac
+	return 0
+}
+
+count() { printf '%s\n' "$OUT" | grep -c -- "$1" || true; }
+
+# How many times a line matching $2 comes directly after a line matching $1.
+follows() { printf '%s\n' "$OUT" | grep -A1 -e "$1" | grep -c -e "$2" || true; }
+
+echo "chart: $CHART"
+echo "--------------------------------------------------------------------------"
+
+# 1. No ops port, no env: nothing is injected and the Service has no metrics port.
+if expect_render "row 1: no ops port and no env renders"; then
+	check_absent "$(count 'name: BLOGFLOW_SERVER_OPS_PORT')" "row 1: no injection"
+	check_absent "$(count 'targetPort: metrics')" "row 1: no metrics port in the Service"
+fi
+
+# 2. No ops port, but env names the variable: unchanged from today, no Service port.
+if expect_render "row 2a: env sets BLOGFLOW_SERVER_OPS_PORT, no ops port, renders" \
+	--set 'env[0].name=BLOGFLOW_SERVER_OPS_PORT' --set 'env[0].value=9090'; then
+	check_value "$(count 'name: BLOGFLOW_SERVER_OPS_PORT')" "1" "row 2a: the env entry appears once"
+	check_absent "$(count 'targetPort: metrics')" "row 2a: no metrics port in the Service"
+fi
+if expect_render "row 2b: env sets the deprecated name from a ConfigMap, no ops port, renders" \
+	--set 'env[0].name=BLOGFLOW_SERVER_METRICS_PORT' --set 'env[0].valueFrom.configMapKeyRef.name=cfg' --set 'env[0].valueFrom.configMapKeyRef.key=port'; then
+	check_absent "$(count 'targetPort: metrics')" "row 2b: no metrics port in the Service"
+fi
+
+# 3. service.opsPort: inject once, publish the container and Service port.
+if expect_render "row 3: service.opsPort=9090 renders" --set service.opsPort=9090; then
+	check_value "$(count 'name: BLOGFLOW_SERVER_OPS_PORT')" "1" "row 3: injected once"
+	check_value "$(printf '%s\n' "$OUT" | grep -A1 'name: BLOGFLOW_SERVER_OPS_PORT' | grep -c 'value: "9090"')" "1" 'row 3: value "9090"' 
+	check_value "$(count 'containerPort: 9090')" "1" "row 3: container port 9090"
+	check_value "$(count '  - port: 9090')" "1" "row 3: Service port 9090"
+	check_value "$(follows '  - port: 8080' 'targetPort: http')" "1" "row 3: the site Service port 8080 still goes to the http port"
+	check_value "$(follows '- port: 9090' 'targetPort: metrics')" "1" "row 3: Service port 9090 goes to the metrics port"
+	check_value "$(follows '- name: metrics' 'containerPort: 9090')" "1" "row 3: the metrics port is container port 9090"
+fi
+
+# 4. The deprecated alias behaves the same, and always injects the current name.
+if expect_render "row 4: service.metricsPort=9090 renders" --set service.metricsPort=9090; then
+	check_value "$(count 'name: BLOGFLOW_SERVER_OPS_PORT')" "1" "row 4: injects BLOGFLOW_SERVER_OPS_PORT"
+	check_absent "$(count 'name: BLOGFLOW_SERVER_METRICS_PORT')" "row 4: never injects the deprecated name"
+	check_value "$(count '  - port: 9090')" "1" "row 4: Service port 9090"
+	check_value "$(follows '- port: 9090' 'targetPort: metrics')" "1" "row 4: Service port 9090 goes to the metrics port"
+	check_value "$(follows '- name: metrics' 'containerPort: 9090')" "1" "row 4: the metrics port is container port 9090"
+	check_value "$(follows 'name: BLOGFLOW_SERVER_OPS_PORT' 'value: "9090"')" "1" 'row 4: value "9090"'
+fi
+
+# 5. opsPort wins over metricsPort, exactly as blogflow.opsPort documents.
+if expect_render "row 5: opsPort=9090 and metricsPort=9191 renders" --set service.opsPort=9090 --set service.metricsPort=9191; then
+	check_value "$(count 'containerPort: 9090')" "1" "row 5: container port 9090"
+	check_absent "$(count 'containerPort: 9191')" "row 5: the deprecated port is not published"
+	check_value "$(count '  - port: 9090')" "1" "row 5: Service port 9090"
+	check_value "$(printf '%s\n' "$OUT" | grep -A1 'name: BLOGFLOW_SERVER_OPS_PORT' | grep -c 'value: "9090"')" "1" 'row 5: injected value "9090"'
+	check_value "$(follows '- port: 9090' 'targetPort: metrics')" "1" "row 5: Service port 9090 goes to the metrics port"
+	check_value "$(follows '- name: metrics' 'containerPort: 9090')" "1" "row 5: the metrics port is container port 9090"
+fi
+
+# 6. env already sets the same value: no injection, no duplicate entry.
+if expect_render 'row 6: opsPort=9090 with env BLOGFLOW_SERVER_OPS_PORT="9090" renders' \
+	--set service.opsPort=9090 --set 'env[0].name=BLOGFLOW_SERVER_OPS_PORT' --set 'env[0].value=9090'; then
+	check_value "$(count 'name: BLOGFLOW_SERVER_OPS_PORT')" "1" "row 6: one entry, no injection"
+	check_value "$(count '  - port: 9090')" "1" "row 6: Service port 9090"
+fi
+
+# 7. env uses the deprecated name with the same value.
+if expect_render 'row 7: opsPort=9090 with env BLOGFLOW_SERVER_METRICS_PORT="9090" renders' \
+	--set service.opsPort=9090 --set 'env[0].name=BLOGFLOW_SERVER_METRICS_PORT' --set 'env[0].value=9090'; then
+	check_absent "$(count 'name: BLOGFLOW_SERVER_OPS_PORT')" "row 7: no injection"
+	check_value "$(count '  - port: 9090')" "1" "row 7: Service port 9090"
+fi
+
+# 8. env disagrees: refuse rather than publish a port BlogFlow does not listen on.
+for value in 9091 0 ""; do
+	expect_error "row 8: opsPort=9090 with env BLOGFLOW_SERVER_OPS_PORT=\"$value\" is refused" \
+		"Use the same port in both, or remove the env entry." \
+		--set service.opsPort=9090 --set 'env[0].name=BLOGFLOW_SERVER_OPS_PORT' --set "env[0].value=$value"
+done
+
+# 9. The same, through the deprecated name.
+expect_error 'row 9: opsPort=9090 with env BLOGFLOW_SERVER_METRICS_PORT="9091" is refused' \
+	"Use the same port in both, or remove the env entry." \
+	--set service.opsPort=9090 --set 'env[0].name=BLOGFLOW_SERVER_METRICS_PORT' --set 'env[0].value=9091'
+
+# 10. A valueFrom entry is trusted: the chart cannot read it, so it must not refuse
+# and must not inject a second entry.
+if expect_render "row 10a: opsPort=9090 with the port from a Secret renders" --set service.opsPort=9090 \
+	--set 'env[0].name=BLOGFLOW_SERVER_OPS_PORT' --set 'env[0].valueFrom.secretKeyRef.name=s' --set 'env[0].valueFrom.secretKeyRef.key=k'; then
+	check_value "$(count 'name: BLOGFLOW_SERVER_OPS_PORT')" "1" "row 10a: no injection"
+	check_value "$(count '  - port: 9090')" "1" "row 10a: Service port 9090"
+fi
+if expect_render "row 10b: opsPort=9090 with the port from a ConfigMap renders" --set service.opsPort=9090 \
+	--set 'env[0].name=BLOGFLOW_SERVER_METRICS_PORT' --set 'env[0].valueFrom.configMapKeyRef.name=c' --set 'env[0].valueFrom.configMapKeyRef.key=k'; then
+	check_absent "$(count 'name: BLOGFLOW_SERVER_OPS_PORT')" "row 10b: no injection"
+	check_value "$(count '  - port: 9090')" "1" "row 10b: Service port 9090"
+fi
+
+# 11. 8080 is the site port: BlogFlow cannot serve metrics there.
+expect_error "row 11a: service.opsPort=8080 is refused" "must not be 8080" --set service.opsPort=8080
+expect_error "row 11b: service.metricsPort=8080 is refused" "must not be 8080" --set service.metricsPort=8080
+
+# 12. The Service cannot publish the same port twice.
+expect_error "row 12: service.opsPort equal to service.port is refused" "They must differ." \
+	--set service.opsPort=8081 --set service.port=8081
+
+# 13. A port outside 1-65535 is not a port.
+expect_error "row 13: service.opsPort=70000 is refused" "must be between 1 and 65535" --set service.opsPort=70000
+
+# 14. A published ops port is an unauthenticated endpoint on the internet.
+expect_error "row 14a: service.opsPort with a LoadBalancer Service is refused" \
+	"would publish /metrics without authentication" --set service.opsPort=9090 --set service.type=LoadBalancer
+expect_error "row 14b: service.opsPort with a NodePort Service is refused" \
+	"would publish /metrics without authentication" --set service.opsPort=9090 --set service.type=NodePort
+expect_error "row 14c: service.metricsPort with a LoadBalancer Service is refused" \
+	"would publish /metrics without authentication" --set service.metricsPort=9090 --set service.type=LoadBalancer
+expect_error "row 14d: service.opsPort with any other Service type is refused" \
+	"would publish /metrics without authentication" --set service.opsPort=9090 --set service.type=ExternalName
+
+# 15. The documented way out: no Service port, the pod is scraped directly.
+if expect_render "row 15: a LoadBalancer Service without an ops port renders" \
+	--set service.type=LoadBalancer --set 'env[0].name=BLOGFLOW_SERVER_OPS_PORT' --set 'env[0].value=9090'; then
+	check_absent "$(count 'targetPort: metrics')" "row 15: the ops port is not in the Service"
+fi
+
+# 16. The injection must not disturb the webhook secret or the operator's own env.
+if expect_render "row 16: opsPort with the webhook strategy and an unrelated env entry renders" \
+	--set service.opsPort=9090 --set sync.strategy=webhook --set sync.webhook.secret=ci-placeholder \
+	--set 'env[0].name=OTEL_SERVICE_NAME' --set 'env[0].value=blogflow'; then
+	check_value "$(count 'name: BLOGFLOW_WEBHOOK_SECRET')" "1" "row 16: webhook secret once"
+	check_value "$(count 'name: OTEL_SERVICE_NAME')" "1" "row 16: the operator's env entry once"
+	check_value "$(count 'name: BLOGFLOW_SERVER_OPS_PORT')" "1" "row 16: the ops port once"
+fi
+
+echo "--------------------------------------------------------------------------"
+# Every assertion must run. A row that skips a check because an earlier test failed
+# would otherwise leave PASS short and still report success.
+RAN=$((PASS + FAIL))
+if [ "$RAN" -ne "$EXPECTED_CHECKS" ]; then
+	FAIL=$((FAIL + 1))
+	echo "  FAIL  ran $RAN assertions, expected $EXPECTED_CHECKS: a check was skipped"
+fi
+echo "rows: $PASS passed, $FAIL failed"
+if [ "$FAIL" -gt 0 ]; then
+	exit 1
+fi

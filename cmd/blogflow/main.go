@@ -225,9 +225,10 @@ func main() {
 	// an empty branch means "main"), so a reload never reports a change that a
 	// restart would not apply.
 	runningRepo, runningBranch := effectiveSyncTarget(*contentRepo, *contentBranch, cfg)
-	// The running timeouts come from the same cfg given to server.New: those are
-	// the values the listeners bound, and a reload cannot change them.
-	cfgLoader.OnChange(newReloadHandler(deps.SetConfig, runningRepo, runningBranch, *contentRepo, *contentBranch, serverTimeoutsFrom(cfg), logger))
+	// The startup-scoped values come from the same cfg given to server.New: the
+	// timeouts the listeners bound, and the flags that decided which port serves
+	// /metrics and where the health endpoints are. A reload cannot change them.
+	cfgLoader.OnChange(newReloadHandler(deps.SetConfig, runningRepo, runningBranch, *contentRepo, *contentBranch, startupServerConfigFrom(cfg), logger))
 
 	// 7b. The static asset view. PublicSub holds the resolved-path rule; the
 	// requested-name, regular-file and error-mapping rules are applied by

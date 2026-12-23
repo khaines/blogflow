@@ -799,22 +799,401 @@ func TestReadyChannel_NotClosedBeforeStart(t *testing.T) {
 	}
 }
 
+// countWholeLinesIn counts log lines that equal want after the leading timestamp
+// is removed (slog's text handler prefixes every line with time=…).
+func countWholeLinesIn(out, want string) int {
+	n := 0
+	for _, line := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		if logTimePrefix.ReplaceAllString(line, "") == want {
+			n++
+		}
+	}
+	return n
+}
+
 // --- Metrics port tests ---
 
-func TestMetricsOnMainPort_Default(t *testing.T) {
-	// When MetricsPort is 0 (default), /metrics should be registered on the main mux.
+func TestMetricsNotOnMainPort_Default(t *testing.T) {
+	// With the default config (no metrics_public, no ops port) /metrics must not
+	// be reachable on the public listener: issue #310.
 	s := newTestServer(t)
 
 	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
 	rec := httptest.NewRecorder()
 	s.httpServer.Handler.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusOK {
-		t.Errorf("status = %d, want %d", rec.Code, http.StatusOK)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want %d", rec.Code, http.StatusNotFound)
 	}
-	body := rec.Body.String()
-	if !strings.Contains(body, "go_goroutines") {
+	if body := rec.Body.String(); strings.Contains(body, "go_goroutines") {
+		t.Error("public /metrics must not expose prometheus metrics by default")
+	}
+}
+
+// assertCheap404 requires the exact response the pre-middleware guard writes:
+// status, body, the shape headers, and — the part that only an outermost guard
+// satisfies — no request ID, no CSP and no access-log line. The request-ID header,
+// the CSP and the log line are all added by middleware inside the guard, so each
+// of them proves where the guard sits. #310
+func assertCheap404(t *testing.T, s *Server, logs *bytes.Buffer, method, target string) {
+	t.Helper()
+	logs.Reset()
+
+	req := httptest.NewRequest(method, target, nil)
+	rec := httptest.NewRecorder()
+	s.httpServer.Handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("%s %s: status = %d, want %d", method, target, rec.Code, http.StatusNotFound)
+	}
+	if body := rec.Body.String(); body != "not found\n" {
+		t.Errorf("%s %s: body = %q, want %q", method, target, body, "not found\n")
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "text/plain; charset=utf-8" {
+		t.Errorf("%s %s: Content-Type = %q, want %q", method, target, ct, "text/plain; charset=utf-8")
+	}
+	if xcto := rec.Header().Get("X-Content-Type-Options"); xcto != "nosniff" {
+		t.Errorf("%s %s: X-Content-Type-Options = %q, want %q", method, target, xcto, "nosniff")
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("%s %s: Cache-Control = %q, want %q", method, target, cc, "no-store")
+	}
+	if xrid := rec.Header().Get("X-Request-Id"); xrid != "" {
+		t.Errorf("%s %s: X-Request-Id = %q, want empty: the 404 must be written before the middleware chain", method, target, xrid)
+	}
+	if csp := rec.Header().Get("Content-Security-Policy"); csp != "" {
+		t.Errorf("%s %s: Content-Security-Policy = %q, want empty: the 404 must be written before the security headers", method, target, csp)
+	}
+	if logs.Len() != 0 {
+		t.Errorf("%s %s: the guard logged %q; a public /metrics scrape must not reach the access log", method, target, logs.String())
+	}
+}
+
+func TestMetricsNotOnMainPort_DefaultIsCheap404(t *testing.T) {
+	// The public /metrics 404 is written before the middleware chain so scrapes
+	// from the internet do not produce spans or access-log lines. #310
+	var logs bytes.Buffer
+	cfg := defaultTestConfig()
+	s := New(cfg, slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	s.RegisterRoutes(testRouteOptions())
+	logs.Reset()
+
+	for _, tc := range []struct{ method, target string }{
+		{http.MethodGet, "/metrics"},
+		{http.MethodGet, "/metrics/"},
+		{http.MethodGet, "//metrics"},
+		{http.MethodGet, "/metrics?x=1"},
+		{http.MethodGet, "/%6Detrics"},
+		{http.MethodHead, "/metrics"},
+		{http.MethodPost, "/metrics"},
+	} {
+		assertCheap404(t, s, &logs, tc.method, tc.target)
+	}
+
+	// Positive control on the same server and buffer: an ordinary request does
+	// reach the middleware, so an empty buffer above means "the guard answered
+	// first", not "the logger was never attached".
+	rec := httptest.NewRecorder()
+	s.httpServer.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/healthz: status = %d, want 200", rec.Code)
+	}
+	if rec.Header().Get("X-Request-Id") == "" {
+		t.Error("/healthz: X-Request-Id is empty; the request-ID middleware is not in the chain")
+	}
+	if rec.Header().Get("Content-Security-Policy") == "" {
+		t.Error("/healthz: Content-Security-Policy is empty; the security headers are not in the chain")
+	}
+	if !strings.Contains(logs.String(), "msg=request") {
+		t.Errorf("/healthz: no access-log line; the logging middleware is not in the chain\n%s", logs.String())
+	}
+}
+
+// A webhook path that the guard blocks can never receive a delivery: the guard
+// answers before the route runs. The validator refuses those paths at startup
+// (#355); this test holds the other side of that contract — for every path the
+// validator refuses, the running server really does answer the cheap 404, and for
+// every path it accepts the delivery reaches the handler. If the two ever drift
+// apart, a site starts and silently stops syncing.
+func TestWebhookPath_GuardBlocksExactlyTheRefusedPaths(t *testing.T) {
+	tests := []struct {
+		name    string
+		path    string
+		refused bool
+	}{
+		{name: "metrics", path: "/metrics", refused: true},
+		{name: "metrics trailing slash", path: "/metrics/", refused: true},
+		{name: "metrics double slash", path: "//metrics", refused: true},
+		{name: "metrics encoded", path: "/%6Detrics", refused: true},
+		{name: "ordinary", path: "/api/webhook"},
+		{name: "prefix", path: "/metrics-hook"},
+		{name: "nested", path: "/metrics/hook"},
+		{name: "suffix", path: "/api/metrics"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			cfg := defaultTestConfig() // strategy webhook, default flags
+			if !tt.refused {
+				// A refused form is never registered: the validator stops the
+				// process first. The guard is what answers it, so the route table
+				// holds an ordinary path and the request uses the refused form.
+				cfg.Sync.Webhook.Path = tt.path
+			}
+			s := New(cfg, slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+			s.RegisterRoutes(testRouteOptions())
+
+			if tt.refused {
+				assertCheap404(t, s, &logs, http.MethodPost, tt.path)
+				return
+			}
+			logs.Reset()
+			rec := httptest.NewRecorder()
+			s.httpServer.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, tt.path, nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s: status = %d, want 200", tt.path, rec.Code)
+			}
+			if body := rec.Body.String(); body != "webhook" {
+				t.Errorf("%s: body = %q, want %q (the delivery did not reach the webhook handler)", tt.path, body, "webhook")
+			}
+		})
+	}
+}
+
+// The two controls that decide what the public listener answers are independent,
+// and every combination has a meaning: private health hides the health endpoints,
+// metrics_public publishes /metrics. The last row (both on) is a combination this
+// release creates, and no other test covers it. #310
+func TestPublicPathGuard_FlagCombinations(t *testing.T) {
+	tests := []struct {
+		name          string
+		privateHealth bool
+		metricsPublic bool
+		wantMetrics   string // "cheap404" or "metrics"
+		wantHealthz   string
+	}{
+		{"default", false, false, "cheap404", "ok"},
+		{"metrics public", false, true, "metrics", "ok"},
+		{"private health", true, false, "cheap404", "cheap404"},
+		{"both", true, true, "metrics", "cheap404"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			cfg := defaultTestConfig()
+			cfg.Server.MetricsPublic = tt.metricsPublic
+			cfg.Server.PrivateHealth = tt.privateHealth
+			if tt.privateHealth {
+				// private_health requires an ops port.
+				cfg.Server.OpsPort = 19120
+			}
+			s := New(cfg, slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+			s.RegisterRoutes(testRouteOptions())
+
+			switch tt.wantMetrics {
+			case "cheap404":
+				assertCheap404(t, s, &logs, http.MethodGet, "/metrics")
+			case "metrics":
+				logs.Reset()
+				rec := httptest.NewRecorder()
+				s.httpServer.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+				if rec.Code != http.StatusOK {
+					t.Fatalf("public /metrics: status = %d, want 200", rec.Code)
+				}
+				if body := rec.Body.String(); !strings.Contains(body, "go_goroutines") {
+					t.Error("public /metrics: response has no prometheus metrics")
+				}
+			}
+
+			switch tt.wantHealthz {
+			case "ok":
+				rec := httptest.NewRecorder()
+				s.httpServer.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+				if rec.Code != http.StatusOK {
+					t.Errorf("public /healthz: status = %d, want 200", rec.Code)
+				}
+			case "cheap404":
+				assertCheap404(t, s, &logs, http.MethodGet, "/healthz")
+			}
+		})
+	}
+}
+
+// The registration gate is the first of the two layers that keep /metrics off the
+// public listener: with no opt-in the route is not in the mux at all, whatever the
+// guard does. Asserting the mux directly is the only way to see it, because the
+// guard answers the request either way. The /posts control proves the assertion
+// can see a registered route. #310 #355
+func TestMetricsRegistrationOnPublicMux(t *testing.T) {
+	tests := []struct {
+		name          string
+		opsPort       int
+		metricsPort   int
+		metricsPublic bool
+		wantPattern   string
+	}{
+		{"default", 0, 0, false, ""},
+		{"ops port", 19110, 0, false, ""},
+		{"metrics port alias", 0, 19110, false, ""},
+		{"metrics public", 0, 0, true, "GET /metrics"},
+		{"metrics public and ops port", 19110, 0, true, "GET /metrics"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := defaultTestConfig()
+			cfg.Server.OpsPort = tt.opsPort
+			cfg.Server.MetricsPort = tt.metricsPort
+			cfg.Server.MetricsPublic = tt.metricsPublic
+			s := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			s.RegisterRoutes(testRouteOptions())
+
+			_, pattern := s.mux.Handler(httptest.NewRequest(http.MethodGet, "/metrics", nil))
+			if pattern != tt.wantPattern {
+				t.Errorf("mux.Handler(GET /metrics) pattern = %q, want %q", pattern, tt.wantPattern)
+			}
+			// Control: the same call sees a route that is always registered.
+			if _, control := s.mux.Handler(httptest.NewRequest(http.MethodGet, "/posts", nil)); control != "GET /posts" {
+				t.Errorf("mux.Handler(GET /posts) pattern = %q, want %q (the assertion cannot see registrations)", control, "GET /posts")
+			}
+		})
+	}
+}
+
+// One line, in every state, saying where /metrics is served — and the line must
+// agree with what the two listeners actually answer. #310 #355
+func TestNew_LogsMetricsExposure(t *testing.T) {
+	tests := []struct {
+		name        string
+		opsPort     int
+		metricsPort int
+		metricsPub  bool
+		wantLine    string
+		wantPublic  int
+		wantOpsNil  bool
+	}{
+		{
+			name:       "nothing served",
+			wantLine:   `level=INFO msg="metrics exposure" served=none public=false ops_port=0 hint="/metrics is off; to scrape it, set server.ops_port and let only your scraper reach that port"`,
+			wantPublic: http.StatusNotFound,
+			wantOpsNil: true,
+		},
+		{
+			name:       "ops port",
+			opsPort:    19110,
+			wantLine:   `level=INFO msg="metrics exposure" served=ops public=false ops_port=19110`,
+			wantPublic: http.StatusNotFound,
+		},
+		{
+			name:        "deprecated metrics port alias",
+			metricsPort: 19111,
+			wantLine:    `level=INFO msg="metrics exposure" served=ops public=false ops_port=19111`,
+			wantPublic:  http.StatusNotFound,
+		},
+		{
+			name:       "public opt-in",
+			metricsPub: true,
+			wantLine:   `level=WARN msg="metrics exposure" served=public public=true ops_port=0 hint="anyone who can open the site can read /metrics; use server.ops_port instead of server.metrics_public"`,
+			wantPublic: http.StatusOK,
+			wantOpsNil: true,
+		},
+		{
+			name:       "public opt-in and ops port",
+			opsPort:    19110,
+			metricsPub: true,
+			wantLine:   `level=WARN msg="metrics exposure" served=public+ops public=true ops_port=19110 hint="anyone who can open the site can read /metrics; use server.ops_port instead of server.metrics_public"`,
+			wantPublic: http.StatusOK,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			cfg := defaultTestConfig()
+			cfg.Server.OpsPort = tt.opsPort
+			cfg.Server.MetricsPort = tt.metricsPort
+			cfg.Server.MetricsPublic = tt.metricsPub
+			logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+			s := New(cfg, logger)
+			s.RegisterRoutes(testRouteOptions())
+
+			if got := countWholeLinesIn(logs.String(), tt.wantLine); got != 1 {
+				t.Fatalf("whole line appears %d times, want exactly 1:\n%s\nlog:\n%s", got, tt.wantLine, logs.String())
+			}
+			if got := strings.Count(logs.String(), "metrics exposure"); got != 1 {
+				t.Errorf("\"metrics exposure\" appears %d times, want 1\n%s", got, logs.String())
+			}
+
+			rec := httptest.NewRecorder()
+			s.httpServer.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+			if rec.Code != tt.wantPublic {
+				t.Errorf("public /metrics: status = %d, want %d — the log line says otherwise", rec.Code, tt.wantPublic)
+			}
+			if tt.wantOpsNil {
+				if s.OpsServer() != nil {
+					t.Error("OpsServer() is not nil, but the line says no ops port is configured")
+				}
+				return
+			}
+			if s.OpsServer() == nil {
+				t.Fatal("OpsServer() is nil, but the line says an ops port is configured")
+			}
+			rec = httptest.NewRecorder()
+			s.opsServer.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+			if rec.Code != http.StatusOK {
+				t.Errorf("ops /metrics: status = %d, want 200 — the line says /metrics is served there", rec.Code)
+			}
+		})
+	}
+}
+
+func TestMetricsOnMainPort_WhenMetricsPublic(t *testing.T) {
+	// Explicit opt-in: server.metrics_public serves /metrics on the public port.
+	cfg := defaultTestConfig()
+	cfg.Server.MetricsPublic = true
+
+	s := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	s.RegisterRoutes(testRouteOptions())
+
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	rec := httptest.NewRecorder()
+	s.httpServer.Handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	if body := rec.Body.String(); !strings.Contains(body, "go_goroutines") {
 		t.Error("expected prometheus metrics in response body")
+	}
+}
+
+func TestMetricsOnMainPort_WhenMetricsPublicAndOpsPort(t *testing.T) {
+	// metrics_public is additive: metrics stay on the ops listener and are also
+	// served on the public port when explicitly requested.
+	cfg := defaultTestConfig()
+	cfg.Server.OpsPort = 19110
+	cfg.Server.MetricsPublic = true
+
+	s := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	s.RegisterRoutes(testRouteOptions())
+
+	if s.OpsServer() == nil {
+		t.Fatal("OpsServer() should not be nil when OpsPort > 0")
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	rec := httptest.NewRecorder()
+	s.httpServer.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("public /metrics: status = %d, want %d", rec.Code, http.StatusOK)
+	}
+
+	rec = httptest.NewRecorder()
+	s.opsServer.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Errorf("ops /metrics: status = %d, want %d", rec.Code, http.StatusOK)
 	}
 }
 
@@ -830,10 +1209,8 @@ func TestMetricsNotOnMainPort_WhenSeparatePort(t *testing.T) {
 	rec := httptest.NewRecorder()
 	s.httpServer.Handler.ServeHTTP(rec, req)
 
-	// Go 1.22 ServeMux returns 405 for unmatched method or 404 for unmatched path.
-	// /metrics is not registered, so we expect 404 or 405 — definitely not 200.
-	if rec.Code == http.StatusOK {
-		t.Error("expected /metrics NOT to be on main mux when MetricsPort is set")
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want %d (metrics must only be on the ops port)", rec.Code, http.StatusNotFound)
 	}
 }
 

@@ -23,6 +23,7 @@ description: "How to deploy BlogFlow: local dev, K8s sidecar, K8s webhook, Docke
 - [Helm Chart Installation](#helm-chart-installation)
 - [Server timeout rules](#server-timeout-rules)
 - [Static asset rules](#static-asset-rules)
+- [Metrics exposure rules](#metrics-exposure-rules)
 - [Authentication Reference](#authentication-reference)
 - [Environment Variable Reference](#environment-variable-reference)
 
@@ -839,10 +840,12 @@ defaults to `AuthNone`.
   variable — never in `site.yaml` (BlogFlow rejects YAML containing secrets).
 - Consider restricting webhook ingress to [GitHub's webhook IP
   ranges](https://api.github.com/meta) via NetworkPolicy or ingress annotations.
-- Apply a NetworkPolicy restricting ingress to TCP 8080 from the ingress
-  controller and egress to DNS (UDP/TCP 53) and HTTPS (TCP 443) to git remotes.
-  See the [Container Security Guide](engineering/container-security.md#network-policy)
-  for a ready-to-use NetworkPolicy manifest.
+- Apply a NetworkPolicy that allows ingress to TCP 8080 only from the ingress
+  controller and, if you set `server.ops_port`, to that port only from your scraper.
+  Allow egress to DNS (UDP/TCP 53) and HTTPS (TCP 443), and to TCP 22 if the repository
+  URL uses SSH. See the
+  [Container Security Guide](engineering/container-security.md#network-policy) for a
+  manifest, and read the steps above it before you apply it.
 
 ### High Availability (Multi-Replica Deployments)
 
@@ -1324,7 +1327,9 @@ readinessProbe:
 
 ### Ops Port
 
-When `server.ops_port` is configured, the health and readiness endpoints (`/healthz`, `/readyz`, `/readyz/content`) are served on **both** the main port and the ops port, and `/metrics` moves to the ops port only.
+Set `server.ops_port` to serve `/metrics` on a separate port. That port also serves the health and readiness endpoints (`/healthz`, `/readyz`, `/readyz/content`), which stay on the main port too unless `server.private_health` is on. `/metrics` is on the main port only with `server.metrics_public: true`. With neither setting, BlogFlow does not serve `/metrics`.
+
+The ops port has no authentication and listens on every network interface. Let only your scraper and your probes reach it, and do not publish it through a LoadBalancer, NodePort or Ingress. See [Metrics exposure rules](#metrics-exposure-rules).
 
 > `server.metrics_port` (`BLOGFLOW_SERVER_METRICS_PORT`) is a **deprecated alias** for `ops_port`, retained for backward compatibility — it still works but logs a deprecation warning at startup. Prefer `ops_port` / `BLOGFLOW_SERVER_OPS_PORT`. Setting both to different values is a validation error.
 >
@@ -1332,22 +1337,22 @@ When `server.ops_port` is configured, the health and readiness endpoints (`/heal
 
 | Port | `/healthz` | `/readyz` | `/readyz/content` | `/metrics` |
 |------|-----------|-----------|-------------------|------------|
-| Main (8080) | ✅ | ✅ | ✅ | ❌ (when ops_port set) |
+| Main (8080) | ✅ | ✅ | ✅ | ❌ 404, unless `metrics_public: true` |
 | Ops (9090) | ✅ | ✅ | ✅ | ✅ |
 
 ### Private Health — isolate probes from public traffic
 
-Set `server.private_health: true` (requires `server.ops_port`) to **remove** `/healthz`, `/readyz` and `/readyz/content` from the public port and serve them **only** on the internal ops port. On the public port these paths return a cheap `404` *before* any tracing or access logging runs, so floods to them cost almost nothing.
+Set `server.private_health: true` (requires `server.ops_port`) to **remove** `/healthz`, `/readyz` and `/readyz/content` from the main port and serve them **only** on the ops port. On the main port these paths return a cheap `404` *before* any tracing or access logging runs, so floods to them cost almost nothing.
 
 This protects against denial-of-service floods and readiness-state probing on the public listener while keeping lifecycle management intact: Kubernetes and Azure Container Apps execute probes against the container port **directly** — that traffic never traverses public ingress — so simply point your probes at the ops port.
 
 | Port | `/healthz` | `/readyz` | `/readyz/content` | `/metrics` |
 |------|-----------|-----------|-------------------|------------|
-| Main (8080) | ❌ 404 | ❌ 404 | ❌ 404 | ❌ |
+| Main (8080) | ❌ 404 | ❌ 404 | ❌ 404 | ❌ 404, unless `metrics_public: true` |
 | Metrics/ops (8081) | ✅ | ✅ | ✅ | ✅ |
 
 ```yaml
-# Probes target the internal ops port, not the public ingress port
+# Probes target the ops port, not the main port
 readinessProbe:
   httpGet:
     path: /readyz?strict=true
@@ -1372,11 +1377,29 @@ one, both, or neither.
 
 ### Prometheus (built-in)
 
-Prometheus metrics are always available. No extra configuration is needed.
+BlogFlow always collects Prometheus metrics, but it serves `/metrics` only where you
+choose. Recommended, on a separate port:
+
+```yaml
+server:
+  port: 8080
+  ops_port: 9090          # /metrics is served here
+```
+
+Or on the main port, if your ingress or WAF blocks `/metrics` from the internet:
+
+```yaml
+server:
+  metrics_public: true    # everyone who can reach the site can read /metrics
+```
+
+With neither, `/metrics` returns 404 and is not served. With both, it is served on both
+ports. The ops port has no authentication, so let only your scraper reach it. See
+[Metrics exposure rules](#metrics-exposure-rules), also for Helm.
 
 | Feature | Details |
 |---------|---------|
-| Endpoint | `/metrics` on the main port, or on a dedicated `ops_port` |
+| Endpoint | `/metrics` on a dedicated `ops_port`, or on the main port when `metrics_public: true` |
 | RED metrics | Request rate, error rate, and duration (p50/p95/p99) per path |
 | Content analytics | Views per content item: `blogflow_content_views_total{type, slug}` |
 | Overlay FS metrics | Layer hit rate, cache hit ratio, resolve duration, negative-cache size |
@@ -1385,14 +1408,6 @@ Prometheus metrics are always available. No extra configuration is needed.
 | Content scan skips | `blogflow_content_scan_skipped_files{reason}` — files the most recent successful scan left off the site, by `reason`: `size`, `read`, `parse`, `render`, `slug` |
 | Go runtime | Goroutines, memory, GC pause duration, open file descriptors |
 | Grafana dashboard | [Pre-built JSON](../examples/grafana/) — import and go |
-
-To move metrics off the main port:
-
-```yaml
-server:
-  port: 8080
-  ops_port: 9090   # /metrics (and health/readiness) served here
-```
 
 > `metrics_port` remains a deprecated alias for `ops_port`.
 
@@ -1564,9 +1579,10 @@ automatically.
 
 #### Metrics bridge
 
-Set `OTEL_METRICS_EXPORTER=otlp` to **dual-export** metrics — Prometheus
-scraping via `/metrics` continues to work while the same metrics are pushed
-to your OTel backend via OTLP:
+Set `OTEL_METRICS_EXPORTER=otlp` to push the same metrics to your OTel backend
+via OTLP. This works whether or not you serve `/metrics`. If you also scrape
+`/metrics`, that continues to work (see
+[Metrics exposure rules](#metrics-exposure-rules)):
 
 ```bash
 OTEL_METRICS_EXPORTER=otlp
@@ -1749,7 +1765,9 @@ Write the value with a unit, such as `5s`.
 **Changing a timeout**
 
 Restart BlogFlow after the change and check the `server timeouts effective` line,
-which it logs once at each successful start. Don't leave the restart for later: a
+which it logs once at each successful start. If this restarts v0.5.0 or older, first
+read "Upgrading from v0.5.0 or older" in [Metrics exposure rules](#metrics-exposure-rules),
+which says what to check and save before a restart. Don't leave the restart for later: a
 refused value can go unnoticed until the next restart, and then BlogFlow does not
 start.
 
@@ -1763,7 +1781,10 @@ A content sync also reloads the config, but it does not change the running timeo
 **Upgrading from v0.5.0 or older**
 
 Those versions accept values between `0` and `1s`. Raise them before the upgrade or
-together with it: v0.5.0 accepts the higher values too.
+together with it: v0.5.0 accepts the higher values too. If this restarts v0.5.0 or older,
+first read "Upgrading from v0.5.0 or older" in
+[Metrics exposure rules](#metrics-exposure-rules), which says what to check and save
+before a restart.
 
 If you also move to the current `examples/k8s/webhook` manifest, check your existing
 ConfigMap first. The v0.5.0 manifest did not pass `--config`, so BlogFlow never read
@@ -1977,6 +1998,201 @@ Purge the whole CDN cache again after you return to the new version.
 
 ---
 
+## Metrics exposure rules
+
+`/metrics` shows how often each post, page and tag was viewed, request counts and
+response times by route (including the webhook path), search totals, sync, webhook and
+content scan results, and overlay file system and Go runtime statistics. The numbers
+are totals: BlogFlow puts no visitor IP addresses, user agents, search terms or
+credentials in them. Keep them private anyway, because someone who reads them
+repeatedly can see what is read on your site, and when.
+
+**If you still run v0.5.0 or older**, go to "Upgrading from v0.5.0 or older" below before
+you change a setting or restart BlogFlow.
+
+`/metrics` has no authentication: whoever can reach the port can read it. Two settings
+decide where BlogFlow serves it:
+
+| `server.ops_port` | `server.metrics_public` | Where `/metrics` is served | `metrics exposure` log line |
+|---|---|---|---|
+| Not set (default) | `false` (default) | Nowhere. The main port returns 404 | `served=none` |
+| `9090` (recommended) | `false` | On the ops port | `served=ops` |
+| Not set | `true` | On the main port, for everyone who can reach the site | WARN, `served=public` |
+| `9090` | `true` | On both ports | WARN, `served=public+ops` |
+
+The environment variables are `BLOGFLOW_SERVER_OPS_PORT` and
+`BLOGFLOW_SERVER_METRICS_PUBLIC`. They override `site.yaml`. One that is set but empty
+stops BlogFlow from starting: remove it, or give it a value. Prefer the variable for
+`metrics_public`, because v0.5.0 and older ignore it but do not start with the
+`site.yaml` key. Some deployments do not read `site.yaml` and need the variables;
+[Server timeout rules](#server-timeout-rules) lists them.
+
+**Protecting the ops port**
+
+BlogFlow opens the ops port on every network interface.
+
+- **Kubernetes:** let only your scraper and your probes reach the port, with a
+  [NetworkPolicy](engineering/container-security.md#network-policy). Do not publish it
+  through a LoadBalancer, NodePort or Ingress.
+- **Docker:** publish the port only on the host's loopback address, for example
+  `127.0.0.1:9090:9090`.
+- **Without a container, or with Docker host networking (`--network host`):** block the
+  port in the host's firewall for everything except your scraper. With host networking,
+  Docker ignores the published address.
+
+**Helm chart**
+
+Set `service.opsPort: 9090`, and set `image.tag` to a version after 0.5.0. The chart then
+makes BlogFlow listen on that port and adds a port named `metrics` to the Service. If you
+also set `BLOGFLOW_SERVER_OPS_PORT` under `env`, use the same number.
+
+The chart does not render with `service.opsPort` and a `LoadBalancer` or `NodePort`
+Service, because that would publish the port. Use a `ClusterIP` Service with an ingress.
+Or leave `service.opsPort` at `0`, set `BLOGFLOW_SERVER_OPS_PORT` under `env`, and scrape
+the pod directly or through your own `ClusterIP` Service.
+
+`siteConfig.server.metrics_public` has no effect yet
+([#383](https://github.com/khaines/blogflow/issues/383)). Set
+`BLOGFLOW_SERVER_METRICS_PUBLIC` under `env` instead.
+
+The chart and the `examples/k8s` manifests install BlogFlow 0.1.0 unless you change the
+image. That version always serves `/metrics` on the main port and has no ops port, so the
+settings in this section do not change that.
+
+**Changing a setting**
+
+BlogFlow reads `metrics_public`, `private_health` and `ops_port` only at startup. Restart
+it after a change, and check the `metrics exposure` line in the log. A content sync also
+reloads the config, but it does not change which port serves what:
+
+- A changed `metrics_public` or `private_health` logs a WARN,
+  `server.<name> change ignored until restart`, with the running and the configured value.
+- A changed `ops_port` logs nothing yet
+  ([#413](https://github.com/khaines/blogflow/issues/413)).
+
+**If your scraper gets no data**
+
+- `served=none`: no port is set. Set the ops port as described above.
+- `served=ops`: the scraper must use the ops port, not the main port. Check that a
+  NetworkPolicy or firewall lets it through.
+
+**Upgrading from v0.5.0 or older**
+
+v0.5.0 serves `/metrics` to everyone who can reach the site, unless an ops port is set.
+v0.1.0 and v0.2.0 always do. The new version does not. Your site keeps working, but a
+scraper on the main port gets a 404, and alerts on BlogFlow metrics can go silent.
+
+Before you stop, restart or upgrade BlogFlow, do steps 1 to 4 under "Upgrading from v0.5.0
+or older" in [Static asset rules](#static-asset-rules), and find your row in
+[Repository URL rules](#repository-url-rules). Also check that the repository can be
+reached and that the credential works, because v0.5.0 may delete the checkout when it
+starts and cannot fetch the repository. And do the first check under "What v0.5.0 and
+older made public" below, because a restart clears the numbers in `/metrics`. Then use
+every row here that fits:
+
+| Today | What to do |
+|---|---|
+| Nothing scrapes `/metrics` | No setting to change: it is off after the upgrade. With Helm or `examples/k8s`, check that you set the image to the new version: the default, 0.1.0, always serves `/metrics` on the main port. Do the three checks under "What v0.5.0 and older made public" below, the first one before the upgrade |
+| You scrape a separate port, and it works | Check that only your scraper and your probes can reach it, as described under "Protecting the ops port" above. Otherwise nothing |
+| You scrape the main port | Follow the steps below |
+| Helm, with `service.opsPort` or `service.metricsPort` set, and a `ClusterIP` Service | Follow the steps below. Until now the port did nothing unless you also set it under `env`. With the new chart, `/metrics` moves to it |
+| Helm, with one of them set, and a `LoadBalancer` or `NodePort` Service | Change this first, as described under "Helm chart" above. Until you do, the new chart does not render. Argo CD and Flux then keep the old version running, with `/metrics` public |
+| Helm, and the port in `service.opsPort` or `service.metricsPort` is 8080, is the same as `service.port`, or differs from the port that `env` sets | Change it before the upgrade or together with it. If `env` sets a port, use that number. Otherwise choose another free port. Until you do, the new chart does not render. Argo CD and Flux then keep the old version running, with `/metrics` public unless `env` sets an ops port |
+| `sync.webhook.path` is `/metrics`, also with extra slashes | Change it together with the upgrade, for example to `/api/webhook`, and change the URL in your Git provider's webhook settings too. The new version does not start with this path. In Kubernetes, the old version then keeps running. With Docker Compose or without a container, the site is down. If you roll back, keep the new path: v0.5.0 accepts it too. If old settings bring `/metrics` back, change the URL at your Git provider back as well. Otherwise pushes get a 404, and new content does not appear |
+| You must keep scraping the main port | Set `BLOGFLOW_SERVER_METRICS_PUBLIC=true`, and block `/metrics` for the internet at your proxy or ingress. Do not put `metrics_public` in `site.yaml` before the upgrade: v0.5.0 does not start with it |
+
+1. Choose a port that is free where BlogFlow runs. The examples use 9090, which is also
+   the default port of Prometheus. If the port is in use, BlogFlow exits with
+   `bind: address already in use`.
+2. Let only your scraper and your probes reach that port.
+3. Set the port together with the upgrade. You can also set it first, because v0.5.0
+   accepts it: that takes `/metrics` off the main port at once, and going back to those
+   settings later keeps it off. It needs one more restart of v0.5.0, which may delete the
+   checkout if it cannot fetch the repository, so check the repository and the credential
+   first. On a version before v0.5.0, set the port only together with the upgrade: those
+   versions ignore the variable and do not start with `ops_port` in `site.yaml`.
+   - **Helm:** set `service.opsPort: 9090`, and set `image.tag` to the new version. If you
+     set the port before the upgrade, with the old chart, also set
+     `BLOGFLOW_SERVER_OPS_PORT` to `"9090"` under `env`. With a `LoadBalancer` or
+     `NodePort` Service, set only the variable, and leave `service.opsPort` at `0`.
+   - **`examples/k8s`:** add `BLOGFLOW_SERVER_OPS_PORT` with the value `"9090"` to `env` of
+     the `blogflow` container, and set its image to the new version. Scrape the pod
+     itself, because the example Service has only port 8080.
+   - **Docker Compose:** set `BLOGFLOW_SERVER_OPS_PORT=9090` and publish
+     `127.0.0.1:9090:9090`. The current `docker-compose.yml` does both.
+   - **Bare metal:** set `BLOGFLOW_SERVER_OPS_PORT=9090`, and block the port in the
+     firewall.
+   - **`deploy/azure`:** nothing. It already uses port 8081.
+4. Point your scraper at the new port.
+5. After the upgrade, look for `msg="metrics exposure" served=ops` in the log, and check
+   that `up` is `1` for BlogFlow in Prometheus.
+
+**What v0.5.0 and older made public**
+
+If `/metrics` was on the main port, everyone who could reach your site could read its
+numbers, counted since the last start. If an ops port was set, everyone who could reach
+that port could read them. Versions before v0.4.0 had no view counts. None of these
+versions recorded visitor IP addresses, user agents, search terms or credentials in
+`/metrics`, so for `/metrics` alone there is normally no secret to replace and no visitor
+data to report. Check three things:
+
+- These versions copy the request method into the `method` label, and the client chooses
+  that text. Before you stop, restart or upgrade BlogFlow, look for `method` values in
+  `/metrics` that are not HTTP methods, and look in Prometheus too if you use it. Most come
+  from scanners and are harmless. If one contains personal data, it was public: delete
+  those series from Prometheus, and find out now whether you must report it.
+- If you chose a hard-to-guess `sync.webhook.path`, treat it as known. Webhook requests
+  still need a valid signature.
+- If your CDN or proxy caches every path, purge `/metrics` when no old version is running.
+  Otherwise it can keep serving an old copy.
+
+This covers `/metrics` only. [Repository URL rules](#repository-url-rules) and
+[Static asset rules](#static-asset-rules) have their own checks, and those can require you
+to replace secrets or report a data breach.
+
+**Rolling back to v0.5.0 or older**
+
+v0.5.0 serves `/metrics` to everyone who can reach the site, unless an ops port is set in
+the settings that it starts with.
+
+1. Follow the rollback steps in [Static asset rules](#static-asset-rules) and
+   [Repository URL rules](#repository-url-rules), but do not remove the old checkout or
+   start the old version yet. v0.5.0 publishes hidden files, link targets and directory
+   listings again, and it can send the current git credential to an old repository URL.
+   Those steps also say when you must not restore old settings.
+2. Remove `metrics_public` from `site.yaml`, whatever its value. Otherwise v0.5.0 exits
+   with `field metrics_public not found`. `kubectl rollout undo` does not do this for you,
+   because it does not restore ConfigMaps. The environment variable can stay: v0.5.0
+   ignores it.
+3. Check how you go back:
+
+   | How | `/metrics` on v0.5.0 |
+   |---|---|
+   | You change only the version and keep the current settings. With Helm, this means the current chart too | Only on the ops port, if you set one. Otherwise public |
+   | `helm rollback`, `kubectl rollout undo`, an old Azure Container Apps revision, or an old chart, manifest, Compose or unit file | Public, unless the old settings already made BlogFlow listen on an ops port |
+
+   If it would be public, set an ops port in the current settings and change only the
+   version. An ops port that you set now does not help if you go back to old settings,
+   because they replace it. If you cannot do that, block `/metrics` at your proxy or
+   ingress before you start the old version.
+4. Finish the steps in [Repository URL rules](#repository-url-rules): remove the old
+   checkout if they tell you to, then start the old version. Then check from outside your
+   network. This must print `404`, or the code that your proxy returns for a blocked path:
+
+   ```bash
+   curl -s -o /dev/null -w '%{http_code}\n' https://<your-site>/metrics
+   ```
+
+   If it prints `200`, block `/metrics` at your proxy or ingress now. Then set
+   `BLOGFLOW_SERVER_OPS_PORT` and restart BlogFlow.
+
+If you set both `metrics_public` and an ops port, scrape the ops port after the rollback:
+v0.5.0 serves `/metrics` only there. Versions older than v0.5.0 do not start with
+`ops_port` in `site.yaml` and ignore its environment variable. v0.2.1 to v0.4.x use
+`metrics_port` instead. v0.1.0 and v0.2.0 always serve `/metrics` publicly.
+
+---
+
 ## Authentication Reference
 
 BlogFlow loads git authentication from environment variables at startup via
@@ -2107,20 +2323,43 @@ If BlogFlow refuses a value after the upgrade:
 
 If you need the development opt-in, set `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO` rather
 than the `site.yaml` key. You can set it before the upgrade, because v0.5.0
-ignores it. With the key in a ConfigMap, an older pod that restarts during the
+ignores it. If this restarts v0.5.0 or older, first read "Upgrading from v0.5.0 or
+older" in [Metrics exposure rules](#metrics-exposure-rules), which says what to check and
+save before a restart. With the key in a ConfigMap, an older pod that restarts during the
 rollout will not start.
 
 **Rolling back to v0.5.0 or older**
 
-Before every rollback:
+Before every rollback, do all four, in this order:
 
-1. Remove `sync.allow_insecure_repo` from `site.yaml` if it is there. Those
-   versions exit with `field allow_insecure_repo not found`.
-   `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO` can stay, because they ignore it.
-2. Check that the repository can be reached and that the credential works. Set the
-   credential with `BLOGFLOW_GIT_TOKEN` or `BLOGFLOW_GIT_SSH_KEY`, not in the URL.
-   v0.5.0 may delete the checkout when a fetch fails, and the site then has only
-   the embedded defaults until a clone succeeds.
+- **Remove hidden files.** Do step 1 under "Rolling back to v0.5.0 or older" in
+  [Static asset rules](#static-asset-rules), if you have not done it yet, and then
+  continue here: those versions publish hidden files again.
+- **Remove two keys from `site.yaml`.** Remove `sync.allow_insecure_repo` and
+  `server.metrics_public` if they are there, whatever their value. Those versions exit
+  with `field allow_insecure_repo not found` or `field metrics_public not found`.
+  `kubectl rollout undo` does not do this for you, because it does not restore
+  ConfigMaps. The environment variables for both can stay, because those versions ignore
+  them. For v0.5.0, these two keys are the only ones. Versions before v0.5.0 also exit on
+  other settings and arguments that they do not know, such as `server.ops_port` and
+  `search`, and name them in the error. Before you go back that far, start the old version
+  on a test machine with a copy of your `site.yaml` and the same arguments, but without
+  the git credential. Remove what it names until the log says `configuration loaded`. This
+  also removes the protection that a setting gave, for example the address list in
+  `sync.webhook.allowed_ips`. Make the same changes in the real settings together with
+  the version. If your health probes use the ops port, point them to the main port in the
+  same change.
+- **Keep `/metrics` private.** v0.5.0 serves it to everyone who can reach the site, unless
+  an ops port is set in the settings that it starts with. To keep the current settings
+  and change only the version, set the ops port in them now. To go back to old settings,
+  check that BlogFlow already listened on an ops port with them. In the v0.5.0 Helm
+  chart, `service.opsPort` alone did not do that. If you can do neither, or go back to a
+  version before v0.5.0, block `/metrics` at your proxy or ingress first. After the
+  rollback, check that `https://<your-site>/metrics` does not return `200`.
+- **Check the repository.** Check that it can be reached and that the credential works.
+  Set the credential with `BLOGFLOW_GIT_TOKEN` or `BLOGFLOW_GIT_SSH_KEY`, not in the URL.
+  v0.5.0 may delete the checkout when a fetch fails, and the site then has only the
+  embedded defaults until a clone succeeds.
 
 Then think of every repository URL that this deployment or its content volume has
 ever had, in `site.yaml`, `BLOGFLOW_SYNC_REPO`, `--content-repo`, or the `--repo`
@@ -2230,6 +2469,8 @@ and feed options, see the inline comments in the config examples above.
 | `BLOGFLOW_GIT_TOKEN_FILE` | Path to a file holding the git token, for mounted secrets. Used instead of `BLOGFLOW_GIT_TOKEN` if both are set | — | Webhook patterns (3, 4) |
 | `BLOGFLOW_GIT_SSH_KEY` | Path to SSH private key file | — | Webhook patterns (3, 4) |
 | `BLOGFLOW_SERVER_PORT` | HTTP listen port | `8080` | All patterns |
+| `BLOGFLOW_SERVER_OPS_PORT` | Separate port for `/metrics` and health checks. See [Metrics exposure rules](#metrics-exposure-rules) | *(not set)* | All patterns |
+| `BLOGFLOW_SERVER_METRICS_PUBLIC` | Serve `/metrics` on the main port, to everyone who can reach the site | `false` | All patterns |
 | `BLOGFLOW_SERVER_TLS_TERMINATED` | Enable HSTS header | `false` | Production patterns |
 | `BLOGFLOW_SERVER_HSTS_MAX_AGE` | HSTS max-age in seconds | `63072000` | Production patterns |
 | `BLOGFLOW_SERVER_READ_TIMEOUT` | HTTP read timeout (Go duration, at least 1s) | `5s` | All patterns |
