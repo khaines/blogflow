@@ -42,7 +42,7 @@ From an operational perspective, the embedded defaults are the ultimate fallback
 | REQ-EDA-007 | v1 | P1 | Print-friendly stylesheet |
 | REQ-EDA-008 | v1 | P1 | Chroma-compatible syntax highlighting CSS classes |
 | REQ-EDA-009 | v1 | P0 | embed.FS integration with `fs.Sub` prefix stripping for overlay FS compatibility |
-| REQ-EDA-010 | v1 | P0 | Default CSP headers via `<meta>` tag — no inline JS, no external resources |
+| REQ-EDA-010 | v2 | P0 | Content-Security-Policy response header composed in internal/csp; no inline JS or styles, and no external resources in the default theme |
 | REQ-EDA-011 | v1 | P1 | Observability: metric tracking when defaults are served vs. custom overrides |
 
 ---
@@ -341,7 +341,7 @@ var Defaults fs.FS
 **Template safety:**
 - All templates use `html/template` (not `text/template`), which provides automatic contextual escaping for XSS prevention.
 - Default templates contain no inline JavaScript. Interactive features (if any) are loaded from external `.js` files served with appropriate `Content-Type` and CSP headers.
-- The default `base.html` sets a Content Security Policy via `<meta>` tag that restricts script sources, style sources, and image sources to `'self'`.
+- `base.html` carries no `<meta>` policy. The server sends the Content-Security-Policy as a response header (§5.4).
 
 **Static asset safety:**
 - `main.css` is authored in plain CSS — no preprocessor, no build step, no supply chain risk from npm/node tooling.
@@ -529,33 +529,38 @@ Embedded assets are **outputs**, not inputs — they are authored by the BlogFlo
 
 **Immutability guarantee:** Embedded assets cannot be modified at runtime. Go's `embed.FS` provides no write interface. An attacker who compromises the running process cannot alter the embedded defaults — they are read-only memory mapped from the binary.
 
-**CSP enforcement in default templates:**
+**Content-Security-Policy contract:**
 
-The `base.html` template includes a Content Security Policy that locks down resource loading:
+1. **The response header is the only policy BlogFlow sends.** `base.html` has no `<meta>` policy. A second copy would be enforced together with the header and could not follow the configured source lists.
+2. **`internal/csp` composes every policy.** No other package builds or edits a policy string.
+3. **The middleware sets the strict policy** on every response that passes through it, on the public and the ops listener. The exception is the minimal 404 that `publicPathGuard` writes before the middleware, for `/metrics` when it is not public and for the health paths when `private_health` is on. It carries no policy.
+4. **A handler may replace the strict policy with another `internal/csp` variant, and never removes the header.** There are two: pages with a Mermaid diagram, which add `'unsafe-inline'` to `style-src`, and the `static:` homepage, which gets a relaxed policy for hand-written HTML and `Cross-Origin-Opener-Policy: same-origin-allow-popups`. The search page always keeps the strict policy, because it shows visitor input.
+5. **The policy is fixed at startup.** All variants come from the same startup configuration. A reload that would change the policy logs a warning, and a restart applies it.
+6. **A theme cannot remove the policy or allow other scripts or hosts.** It can allow inline styles on a page, because any page whose HTML contains Mermaid markup gets `'unsafe-inline'` in `style-src`. For the same reason, `style-src` does not protect against HTML that is injected into a rendered page. An operator can change the image, font and style sources with `server.csp`.
 
-```html
-<meta http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'none'; object-src 'none'; connect-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'self'; form-action 'self'">
+The strict policy with the default configuration:
+
+```
+default-src 'none'; script-src 'self'; style-src 'self';
+img-src 'self' https: data:; font-src 'self' https:; connect-src 'none';
+object-src 'none'; base-uri 'self'; form-action 'self';
+frame-ancestors 'self'
 ```
 
-> **Explicit directives:** `script-src 'none'`, `object-src 'none'`, and `connect-src 'none'` are stated explicitly rather than relying on `default-src 'none'` inheritance. This avoids accidental inheritance bugs if `default-src` is ever changed and makes the policy self-documenting for reviewers.
+`upgrade-insecure-requests` is added when `server.tls_terminated` is true or `site.base_url` starts with `https://`. Images and fonts may come from any `https:` host by default, so that existing posts and themes keep working. An operator can narrow both lists.
 
-This CSP:
-- Explicitly blocks all JavaScript execution (`script-src 'none'`)
-- Explicitly blocks plugins/embeds (`object-src 'none'`)
-- Explicitly blocks fetch/XHR (`connect-src 'none'`)
-- Allows stylesheets only from the same origin (`style-src 'self'`)
-- Allows images only from the same origin (`img-src 'self'`)
-- Blocks all external resource loading (no CDN, analytics, or web fonts)
-- Blocks form submissions to external origins
+**CSP reporting:** the policy has no `report-uri` or `report-to` directive, and BlogFlow has no setting for one. See §9, question 9.
 
-**HTTP-level CSP enforcement:** The default theme sets CSP via `<meta http-equiv="Content-Security-Policy">` in `base.html` as a baseline. However, the HTTP server **MUST** also send a `Content-Security-Policy` response header — this takes precedence over the meta tag and covers non-HTML responses. The HTTP middleware (defined in `internal/server`) is responsible for the response header. The `base.html` meta tag provides defense-in-depth for cases where the middleware is bypassed or misconfigured. This is a cross-component security contract: the server enforces the CSP floor, and users can extend but not eliminate it.
+**No inline JavaScript or styles:** default templates and rendered Markdown contain no inline scripts, event handlers or inline styles. `base.html` loads one external script, `/static/js/mermaid-init.js`, which loads `mermaid.min.js` from the same origin only on pages with a diagram. Reading a post does not require JavaScript.
 
-**CSP reporting:** The default CSP does not include `report-uri` or `report-to` directives, as these require a reporting endpoint that may not exist in all deployments. Operators can add CSP reporting by overriding `base.html` or configuring the HTTP middleware. See §9 Open Questions for recommended enhancement.
+**External resources.** The default theme loads nothing from other hosts: no CDN libraries, analytics, web fonts or tracking pixels.
 
-**No inline JavaScript:** The default theme relies entirely on CSS for interactivity (dark mode via `prefers-color-scheme`, responsive layout via media queries). No `<script>` tags appear in any default template. This eliminates an entire class of XSS vectors.
+**Accepted exception: images and fonts from any https host (#314, 2026-12-23).** By default, `img-src` is `'self' https: data:` and `font-src` is `'self' https:`. If a post or a custom theme uses an image or font from another host, the visitor's browser contacts that host without asking the visitor.
 
-**No external resource loading:** The default theme loads zero external resources — no CDN-hosted libraries, no analytics scripts, no web fonts, no tracking pixels. This ensures privacy by default and eliminates supply chain risk from third-party CDNs.
+- **Risk:** that host receives the visitor's IP address, browser details and the address of the site. It can use this to track visitors.
+- **Why we accept it:** v0.5.0 has the same defaults, and stricter ones would silently remove images and fonts from existing blogs. Only content or a theme that the operator chose can cause these requests.
+- **What limits it:** `server.csp.img_src` and `server.csp.font_src` restrict the hosts. BlogFlow logs the lists at startup, with a hint while any host is allowed. The deployment guide tells operators what is sent and how to stop it.
+- **Review this decision** before a major version, before BlogFlow is offered as a hosted service, or if the default theme starts to load anything from another host.
 
 ---
 
@@ -597,7 +602,7 @@ graph LR
 |-------------|----------------|------------|
 | Supply chain attacker | Build pipeline — inject malicious code into `defaults/` directory | Compromise all BlogFlow deployments at once |
 | Malicious contributor | PR to `defaults/` directory — inject XSS in templates or CSS | Inject scripts into all zero-config deployments |
-| User overriding defaults | Theme layer shadows `base.html` to remove CSP `<meta>` tag | Weaken security posture to enable further attacks |
+| User overriding defaults | Theme layer adds inline scripts or third-party resources to `base.html` | Weaken security posture to enable further attacks |
 | Binary tampering | Modified binary with altered embedded assets | Inject malicious content without source code changes |
 
 ### 6.3 STRIDE Analysis
@@ -609,15 +614,15 @@ graph LR
 | **R**epudiation | ❌ | All changes to `defaults/` are tracked in git history | Git history provides full audit trail |
 | **I**nformation Disclosure | ❌ | Embedded defaults contain no secrets, credentials, or internal paths | Defaults are public by design |
 | **D**enial of Service | ✅ | Extremely large file embedded in `defaults/` bloats binary and memory usage | CI check: total embedded size must be < 100 KB; PR review for any new file in `defaults/` |
-| **E**levation of Privilege | ✅ | User overrides `base.html` to remove CSP header, enabling XSS in user-controlled content | Server sets CSP response header — user can extend but not eliminate the security floor; layer priority is explicit; operators control which volumes are mounted; monitoring alerts on template changes in theme layer |
+| **E**levation of Privilege | ✅ | User overrides `base.html` to try to weaken the policy, enabling XSS in user-controlled content | Server sets the CSP response header — a theme cannot remove it or allow other scripts; it can only allow inline styles, with Mermaid markup; layer priority is explicit; operators control which volumes are mounted; monitoring alerts on template changes in theme layer |
 
 ### 6.4 Mitigations & Residual Risks
 
 | Threat | Mitigation | Residual Risk |
 |--------|-----------|---------------|
 | Supply chain attack on `defaults/` | PR review, CI template validation, signed releases, binary checksums | **Low** — relies on GitHub branch protection and reviewer diligence |
-| Malicious template contribution | `html/template` auto-escaping, CSP `<meta>` tag, no inline JS policy, CI SVG validation | **Low** — multiple layers of defense |
-| CSP removal via theme override | Server enforces CSP via HTTP response header (cannot be removed by theme override); `base.html` meta tag provides defense-in-depth; documented security contract; operator controls mounts; monitoring for CSP header absence | **Low** — HTTP-level CSP header provides a server-enforced floor that theme overrides cannot bypass |
+| Malicious template contribution | `html/template` auto-escaping, CSP response header, no inline JS policy, CI SVG validation | **Low** — multiple layers of defense |
+| CSP removal via theme override | Server enforces CSP via HTTP response header (cannot be removed by theme override); documented security contract; operator controls mounts; monitoring for CSP header absence | **Low** — HTTP-level CSP header provides a server-enforced floor that theme overrides cannot remove |
 | Binary tampering | Distribute via signed container images pinned by SHA256 digest; distroless base minimizes attack surface | **Low** — standard supply chain best practice |
 | Oversized embedded asset | CI enforces total `defaults/` size < 100 KB | **Low** — automated enforcement |
 
@@ -764,8 +769,7 @@ graph LR
 - [ ] Print stylesheet tested — no navigation, no decorative elements, readable
 
 **Security:**
-- [ ] CSP `<meta>` tag present in `base.html`
-- [ ] `Content-Security-Policy` HTTP response header configured in `internal/server` middleware
+- [ ] `Content-Security-Policy` response header composed in `internal/csp` and set by `internal/server` middleware on every response from the chain, except the `publicPathGuard` 404
 - [ ] No inline JavaScript in any template
 - [ ] No external resource loading (no CDN, analytics, fonts)
 - [ ] Security SME review completed (§5 and §6)

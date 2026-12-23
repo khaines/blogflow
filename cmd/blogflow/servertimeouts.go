@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/khaines/blogflow/internal/config"
+	"github.com/khaines/blogflow/internal/csp"
 )
 
 // startupServerConfig is the set of server.* values the running process read
@@ -13,6 +14,10 @@ import (
 // timeouts (bound by server.New), which ports serve what (MetricsPublic), and
 // whether the health endpoints are private (PrivateHealth). It is a plain value
 // taken once, so no reload can change what the process does.
+//
+// csp is the strict policy the process sends, composed once from the startup
+// configuration; server.csp.*, site.base_url and server.tls_terminated all feed
+// it, so it is compared as a whole rather than field by field.
 //
 // Adding a field here is what makes a reload warn about it: see
 // warnStartupServerDrift. #413 tracks the remaining server.* fields.
@@ -22,6 +27,7 @@ type startupServerConfig struct {
 	idle          time.Duration
 	metricsPublic bool
 	privateHealth bool
+	csp           string
 }
 
 // startupServerConfigFrom takes those values out of a loaded config.
@@ -32,8 +38,14 @@ func startupServerConfigFrom(cfg *config.Config) startupServerConfig {
 		idle:          cfg.Server.IdleTimeout,
 		metricsPublic: cfg.Server.MetricsPublic,
 		privateHealth: cfg.Server.PrivateHealth,
+		csp:           csp.Policy(cfg, csp.Strict),
 	}
 }
+
+// cspDriftMessage is the one warning for a reload that would have changed the
+// Content-Security-Policy. It is not prefixed with server.* because the policy
+// also depends on site.base_url and server.tls_terminated.
+const cspDriftMessage = "Content-Security-Policy change ignored until restart — it is fixed at startup from server.csp.*, site.base_url and server.tls_terminated"
 
 // warnStartupServerDrift reports that a hot reload changed a value the running
 // process cannot adopt: server.New copies the timeouts into both listeners and
@@ -55,14 +67,17 @@ func warnStartupServerDrift(running startupServerConfig, logger *slog.Logger) fu
 		next := startupServerConfigFrom(newCfg)
 		for _, f := range []struct {
 			name                string
-			reason              string
+			message             string
 			running, configured any
 		}{
-			{"read_timeout", "server timeouts are fixed at startup", running.read, next.read},
-			{"write_timeout", "server timeouts are fixed at startup", running.write, next.write},
-			{"idle_timeout", "server timeouts are fixed at startup", running.idle, next.idle},
-			{"metrics_public", "/metrics exposure is fixed at startup", running.metricsPublic, next.metricsPublic},
-			{"private_health", "health endpoint exposure is fixed at startup", running.privateHealth, next.privateHealth},
+			{"read_timeout", "server.read_timeout change ignored until restart — server timeouts are fixed at startup", running.read, next.read},
+			{"write_timeout", "server.write_timeout change ignored until restart — server timeouts are fixed at startup", running.write, next.write},
+			{"idle_timeout", "server.idle_timeout change ignored until restart — server timeouts are fixed at startup", running.idle, next.idle},
+			{"metrics_public", "server.metrics_public change ignored until restart — /metrics exposure is fixed at startup", running.metricsPublic, next.metricsPublic},
+			{"private_health", "server.private_health change ignored until restart — health endpoint exposure is fixed at startup", running.privateHealth, next.privateHealth},
+			// The policy has no server.* name of its own: it is composed from
+			// three server.csp lists, site.base_url and server.tls_terminated.
+			{"csp", cspDriftMessage, running.csp, next.csp},
 		} {
 			if f.configured == f.running {
 				delete(reported, f.name)
@@ -72,7 +87,7 @@ func warnStartupServerDrift(running startupServerConfig, logger *slog.Logger) fu
 				continue
 			}
 			reported[f.name] = f.configured
-			logger.Warn("server."+f.name+" change ignored until restart — "+f.reason,
+			logger.Warn(f.message,
 				"running_"+f.name, f.running,
 				"config_"+f.name, f.configured,
 			)

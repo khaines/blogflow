@@ -168,6 +168,13 @@ func (d *Deps) finishSearch(w http.ResponseWriter, r *http.Request, span trace.S
 // renderSearch renders the search page with the given SearchData and status.
 // It returns any render error after having written a 500 response, so callers
 // can record accurate metrics.
+//
+// The search page deliberately keeps the strict policy from the middleware and
+// never gets the Mermaid widening that renderTemplate applies. It is the one
+// page that renders text a visitor typed, so widening its style-src would turn
+// any escaping bug into a CSS-injection channel on the page most exposed to one.
+// The consequence is that a diagram in a search snippet does not render; search
+// snippets are plain text, so nothing reaches a browser as mermaid markup today.
 func (d *Deps) renderSearch(w http.ResponseWriter, r *http.Request, data *SearchData, status int) error {
 	cfg := d.LoadConfig()
 	pd := &PageData{

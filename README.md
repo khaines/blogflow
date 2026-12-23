@@ -67,7 +67,7 @@ docker run -p 8080:8080 \
 
 ### Security
 
-- **Content-Security-Policy** — restrictive CSP header on every response
+- **Content-Security-Policy** — restrictive by default, with [configurable image, font and style sources](docs/theme-development.md#content-security-policy)
 - **HSTS** — `Strict-Transport-Security` when `tls_terminated: true`
 - **Permissions-Policy** — disables camera, microphone, geolocation, and other browser APIs
 - **Rate limiting** — LRU-based limiter with TTL eviction (configurable per-minute cap)

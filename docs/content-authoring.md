@@ -660,6 +660,17 @@ server:
   read_timeout: "5s"                 # duration — HTTP read timeout (min 1s)
   write_timeout: "10s"               # duration — HTTP write timeout (min 1s)
   idle_timeout: "120s"               # duration — keep-alive idle timeout (min 1s)
+  # csp:                             # Where pages may load files from. These are the defaults.
+  #   img_src: ["'self'", "https:", "data:"]
+  #   font_src: ["'self'", "https:"]
+  #   style_src: ["'self'"]
+                                     # Keep both pairs of quotes. To limit which hosts images
+                                     # and fonts can come from, remove "https:" and add the
+                                     # hosts that you use.
+                                     # Restart BlogFlow after a change.
+                                     # BlogFlow v0.5.0 and older do not start with this key.
+                                     # Override: BLOGFLOW_SERVER_CSP_IMG_SRC, _FONT_SRC and
+                                     # _STYLE_SRC (preferred, comma-separated)
 
 # ─── Cache ────────────────────────────────────────────────────
 cache:
@@ -700,6 +711,7 @@ feed:
 | `sync.webhook.secret`| ≥32 bytes (required when strategy is `webhook`) |
 | `feed.type`          | `atom` or `rss` (when `feed.enabled` is `true`) |
 | `feed.items`         | 1–100 (when `feed.enabled` is `true`)          |
+| `server.csp.*`       | see [Allowing other hosts](theme-development.md#allowing-other-hosts) |
 
 ### Environment Variable Overrides
 
@@ -714,6 +726,9 @@ All environment variables use the `BLOGFLOW_` prefix:
 | `BLOGFLOW_SERVER_READ_TIMEOUT`     | `server.read_timeout`        | duration (at least 1s) |
 | `BLOGFLOW_SERVER_WRITE_TIMEOUT`    | `server.write_timeout`       | duration (at least 1s) |
 | `BLOGFLOW_SERVER_IDLE_TIMEOUT`     | `server.idle_timeout`        | duration (at least 1s) |
+| `BLOGFLOW_SERVER_CSP_IMG_SRC`      | `server.csp.img_src`         | comma-separated sources |
+| `BLOGFLOW_SERVER_CSP_FONT_SRC`     | `server.csp.font_src`        | comma-separated sources |
+| `BLOGFLOW_SERVER_CSP_STYLE_SRC`    | `server.csp.style_src`       | comma-separated sources |
 | `BLOGFLOW_CACHE_ENABLED`           | `cache.enabled`              | bool     |
 | `BLOGFLOW_SYNC_STRATEGY`           | `sync.strategy`              | string   |
 | `BLOGFLOW_SYNC_REPO`               | `sync.repo`                  | string   |

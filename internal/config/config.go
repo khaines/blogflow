@@ -103,6 +103,40 @@ type ServerConfig struct {
 	TLSTerminated     bool          `yaml:"tls_terminated"`
 	HSTSMaxAge        int           `yaml:"hsts_max_age"`
 	TrustedProxyCIDRs []string      `yaml:"trusted_proxy_cidrs"`
+	// CSP holds the Content-Security-Policy source lists. Env overrides:
+	// BLOGFLOW_SERVER_CSP_IMG_SRC, BLOGFLOW_SERVER_CSP_FONT_SRC and
+	// BLOGFLOW_SERVER_CSP_STYLE_SRC (comma-separated).
+	CSP CSPConfig `yaml:"csp"`
+}
+
+// CSPConfig holds the Content-Security-Policy source lists BlogFlow sends in
+// the CSP response header. Each entry is one CSP source expression, for
+// example "'self'", "https:", "data:" or "https://images.example.com".
+//
+// The defaults are permissive enough to keep existing blogs working: images
+// may come from any https host (and data: URIs), fonts from any https host,
+// and stylesheets from this origin only. Operators who want to limit which
+// hosts images and fonts load from tighten these lists, e.g.
+//
+//	server:
+//	  csp:
+//	    img_src: ["'self'", "data:"]
+//	    font_src: ["'self'"]
+//
+// An empty list is a validation error: omit the key to use the default, or list
+// only 'none' (images and fonts) to allow nothing. style_src exists so a theme
+// that ships inline <style> blocks can opt back into 'unsafe-inline' (the
+// default theme does not need it; pages that render Mermaid diagrams get it
+// automatically). A list can hold 32 sources of up to 256 bytes each, and the
+// three lists together at most 1536 bytes.
+//
+// The lists are read when the server is constructed — like tls_terminated and
+// hsts_max_age — so a change takes effect on restart. A reload that would
+// change the policy logs a warning the server cannot act on.
+type CSPConfig struct {
+	ImgSrc   []string `yaml:"img_src"`
+	FontSrc  []string `yaml:"font_src"`
+	StyleSrc []string `yaml:"style_src"`
 }
 
 // MinServerTimeout is the smallest value accepted for server.read_timeout,
@@ -254,6 +288,11 @@ func Default() *Config {
 			IdleTimeout:   120 * time.Second,
 			TLSTerminated: false,
 			HSTSMaxAge:    63072000, // 2 years
+			CSP: CSPConfig{
+				ImgSrc:   []string{"'self'", "https:", "data:"},
+				FontSrc:  []string{"'self'", "https:"},
+				StyleSrc: []string{"'self'"},
+			},
 		},
 		Cache: CacheConfig{
 			Enabled:    true,
