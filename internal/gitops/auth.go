@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 
 	"github.com/khaines/blogflow/internal/envfile"
 )
@@ -93,6 +94,13 @@ func LoadAuthFromEnv(logger *slog.Logger) (*AuthConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("gitops: reading git token: %w", err)
 	}
+	// Surrounding whitespace is removed here rather than in ReadEnvOrFile: that
+	// helper also resolves BLOGFLOW_WEBHOOK_SECRET, whose bytes are an HMAC key
+	// and must not change on upgrade. A token pasted or mounted with a trailing
+	// newline is still the token; a blank one is not a token at all, and
+	// treating it as configured used to let a plaintext repository URL past
+	// config validation while this layer refused it.
+	token = strings.TrimSpace(token)
 	if tokenSet && token != "" {
 		cfg := &AuthConfig{Method: AuthToken, Token: token}
 		if err := cfg.Validate(); err != nil {

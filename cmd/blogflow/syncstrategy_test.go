@@ -365,11 +365,11 @@ func TestBuildSyncStrategy_WatchSetsDirs(t *testing.T) {
 // sync field is reported once per distinct configured value.
 func TestSyncTargetDriftWarner(t *testing.T) {
 	logs := newLogBuffer()
-	warn := syncTargetDriftWarner("https://example.com/old.git", "main", builderLogger(logs))
+	warn := syncTargetDriftWarner("https://example.com/old.git", "main", "", "", builderLogger(logs))
 
 	cfg := builderConfig("webhook", "https://example.com/new.git")
 	cfg.Sync.Branch = "develop"
-	warn(cfg)
+	warn(cfg, "", false)
 
 	out := logs.String()
 	if !strings.Contains(out, "sync.repo change ignored until restart") {
@@ -386,23 +386,23 @@ func TestSyncTargetDriftWarner(t *testing.T) {
 	}
 
 	// The same configured value is not reported twice.
-	warn(cfg)
+	warn(cfg, "", false)
 	if got := strings.Count(logs.String(), "sync.repo change ignored until restart"); got != 1 {
 		t.Errorf("sync.repo warning emitted %d times, want 1 (once per distinct value)", got)
 	}
 
 	// A different value is reported.
 	cfg2 := builderConfig("webhook", "https://example.com/third.git")
-	warn(cfg2)
+	warn(cfg2, "", false)
 	if got := strings.Count(logs.String(), "sync.repo change ignored until restart"); got != 2 {
 		t.Errorf("sync.repo warning emitted %d times after a new value, want 2", got)
 	}
 
 	// Credentials embedded in sync.repo are redacted.
 	logs3 := newLogBuffer()
-	warn3 := syncTargetDriftWarner("https://example.com/old.git", "main", builderLogger(logs3))
+	warn3 := syncTargetDriftWarner("https://example.com/old.git", "main", "", "", builderLogger(logs3))
 	leaky := builderConfig("webhook", "https://x-access-token:SECRET@example.com/new.git")
-	warn3(leaky)
+	warn3(leaky, "", false)
 	if strings.Contains(logs3.String(), "SECRET") {
 		t.Errorf("sync.repo warning leaked a credential:\n%s", logs3.String())
 	}
@@ -426,7 +426,7 @@ func TestBootstrapThenBuildSyncStrategy_NoPullerIsUntypedNil(t *testing.T) {
 		logs := newLogBuffer()
 		logger := builderLogger(logs)
 
-		pe, branch, dest := bootstrapContent(cfg, contentDir, logger)
+		pe, branch, dest, _ := bootstrapContent(cfg, contentDir, logger)
 
 		if !strings.Contains(logs.String(), "failed to load git auth") {
 			t.Fatalf("expected the auth-failure branch, got:\n%s", logs.String())
@@ -479,7 +479,7 @@ func TestBootstrapThenBuildSyncStrategy_NoPullerIsUntypedNil(t *testing.T) {
 		logs := newLogBuffer()
 		logger := builderLogger(logs)
 
-		pe, branch, dest := bootstrapContent(cfg, contentDir, logger)
+		pe, branch, dest, _ := bootstrapContent(cfg, contentDir, logger)
 		if pe != nil {
 			t.Fatalf("bootstrapContent returned a non-nil puller (%T) after an auth failure", pe)
 		}

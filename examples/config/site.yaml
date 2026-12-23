@@ -99,6 +99,18 @@ sync:
                               #   "sidecar" — git-sync sidecar (Kubernetes)
                               # Override: BLOGFLOW_SYNC_STRATEGY
 
+  # repo: "https://github.com/your-org/blog-content.git"
+                              # Content repo: https://, ssh:// or user@host:path.
+                              # Never put a password or token in the URL.
+                              # Restart to apply a change.
+                              # Override: BLOGFLOW_SYNC_REPO
+  # allow_insecure_repo: false
+                              # Local development only: also allow http://, git://,
+                              # file:// and local paths. http:// and git:// are still
+                              # refused with a git token.
+                              # Remove this key before rolling back to v0.5.0 or older.
+                              # Override: BLOGFLOW_SYNC_ALLOW_INSECURE_REPO (preferred)
+
   webhook:
     path: "/api/webhook"      # URL path for the webhook endpoint
     allowed_events:           # GitHub events to accept

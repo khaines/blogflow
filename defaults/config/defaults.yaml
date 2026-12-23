@@ -35,6 +35,12 @@ cache:
 
 sync:
   strategy: "watch"
+  # Content repo: https://, ssh:// or user@host:path.
+  # Set it in your site.yaml or with BLOGFLOW_SYNC_REPO.
+  # http://, git://, file:// and local paths are refused unless
+  # allow_insecure_repo is true (local development only). Even then, http:// and
+  # git:// are refused with a git token, or a username or password in the URL.
+  # allow_insecure_repo: false  # env BLOGFLOW_SYNC_ALLOW_INSECURE_REPO
   webhook:
     path: "/api/webhook"
     allowed_events:

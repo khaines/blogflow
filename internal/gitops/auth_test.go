@@ -275,3 +275,52 @@ func TestAuthMethod_String(t *testing.T) {
 
 // Verify AuthConfig implements slog.LogValuer at compile time.
 var _ slog.LogValuer = AuthConfig{}
+
+// TestLoadAuthFromEnv_TrimsToken pins F12: whitespace around a token is
+// removed here rather than in envfile.ReadEnvOrFile, because that helper also
+// resolves BLOGFLOW_WEBHOOK_SECRET, whose bytes are an HMAC key.
+func TestLoadAuthFromEnv_TrimsToken(t *testing.T) {
+	t.Run("whitespace-only token means no auth", func(t *testing.T) {
+		t.Setenv("BLOGFLOW_GIT_SSH_KEY", "")
+		t.Setenv("BLOGFLOW_GIT_TOKEN", "   \n\t ")
+		cfg, err := LoadAuthFromEnv(nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.Method != AuthNone {
+			t.Errorf("Method = %v, want AuthNone for a blank token", cfg.Method)
+		}
+	})
+
+	t.Run("padded token is trimmed", func(t *testing.T) {
+		t.Setenv("BLOGFLOW_GIT_SSH_KEY", "")
+		t.Setenv("BLOGFLOW_GIT_TOKEN", "  tok-value\n")
+		cfg, err := LoadAuthFromEnv(nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.Method != AuthToken {
+			t.Fatalf("Method = %v, want AuthToken", cfg.Method)
+		}
+		if cfg.Token != "tok-value" {
+			t.Errorf("Token = %q, want %q", cfg.Token, "tok-value")
+		}
+	})
+
+	t.Run("file token is trimmed too", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "token")
+		if err := os.WriteFile(path, []byte(" file-token \n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("BLOGFLOW_GIT_SSH_KEY", "")
+		t.Setenv("BLOGFLOW_GIT_TOKEN", "")
+		t.Setenv("BLOGFLOW_GIT_TOKEN_FILE", path)
+		cfg, err := LoadAuthFromEnv(nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.Method != AuthToken || cfg.Token != "file-token" {
+			t.Errorf("got method=%v token=%q, want AuthToken and %q", cfg.Method, cfg.Token, "file-token")
+		}
+	})
+}

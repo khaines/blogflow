@@ -2,6 +2,8 @@ package main
 
 import (
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -68,7 +70,10 @@ func TestBootstrapContent_ClonesRepo(t *testing.T) {
 
 	logger := slog.Default()
 
-	puller, branch, dest := bootstrapContent(cfg, destDir, logger)
+	puller, branch, dest, err := bootstrapContent(cfg, destDir, logger)
+	if err != nil {
+		t.Fatalf("bootstrapContent returned an error: %v", err)
+	}
 	if puller == nil {
 		t.Fatal("expected non-nil puller after successful bootstrap")
 	}
@@ -101,8 +106,12 @@ func TestBootstrapContent_CloneFailureIsNonFatal(t *testing.T) {
 
 	logger := slog.Default()
 
-	// Should not panic — clone failure is logged but non-fatal.
-	puller, _, _ := bootstrapContent(cfg, destDir, logger)
+	// Should not panic — clone failure is logged but non-fatal. It must not
+	// return an error: only the credential refusal is fatal.
+	puller, _, _, bootErr := bootstrapContent(cfg, destDir, logger)
+	if bootErr != nil {
+		t.Fatalf("a failed clone must stay non-fatal, got error: %v", bootErr)
+	}
 	// Puller may be non-nil (auth succeeded) even if clone failed, or nil if auth failed.
 	_ = puller
 
@@ -126,7 +135,10 @@ func TestBootstrapContent_DefaultBranch(t *testing.T) {
 
 	// "main" branch doesn't exist in our test repo (it uses "master"),
 	// so this should fail gracefully.
-	_, branch, _ := bootstrapContent(cfg, destDir, logger)
+	_, branch, _, err := bootstrapContent(cfg, destDir, logger)
+	if err != nil {
+		t.Fatalf("a missing branch is a clone failure, not the fatal refusal: %v", err)
+	}
 	if branch != "main" {
 		t.Errorf("expected default branch %q, got %q", "main", branch)
 	}
@@ -157,7 +169,10 @@ func TestBootstrapContent_DefaultContentPath(t *testing.T) {
 	logger := slog.Default()
 
 	// Empty contentPath should default to "content".
-	_, _, dest := bootstrapContent(cfg, "", logger)
+	_, _, dest, err := bootstrapContent(cfg, "", logger)
+	if err != nil {
+		t.Fatalf("bootstrapContent returned an error: %v", err)
+	}
 	if dest != "content" {
 		t.Errorf("expected default dest %q, got %q", "content", dest)
 	}
@@ -181,10 +196,10 @@ func TestBootstrapContent_PullExisting(t *testing.T) {
 	logger := slog.Default()
 
 	// First clone.
-	bootstrapContent(cfg, destDir, logger) //nolint:dogsled
+	_, _, _, _ = bootstrapContent(cfg, destDir, logger)
 
 	// Second call should pull (not re-clone) and succeed.
-	bootstrapContent(cfg, destDir, logger) //nolint:dogsled
+	_, _, _, _ = bootstrapContent(cfg, destDir, logger)
 
 	postPath := filepath.Join(destDir, "posts", "test.md")
 	if _, err := os.Stat(postPath); err != nil {
@@ -235,7 +250,7 @@ func TestBootstrapContent_LogDistinguishesKeptCheckout(t *testing.T) {
 	cfg.Sync.Branch = "master"
 
 	// Seed the checkout, then break the remote so the next pull fails.
-	bootstrapContent(cfg, destDir, logs.logger())
+	_, _, _, _ = bootstrapContent(cfg, destDir, logs.logger())
 	if !strings.Contains(logs.String(), "repository cloned successfully") {
 		t.Fatalf("expected the seeding clone to succeed, got: %s", logs.String())
 	}
@@ -244,7 +259,7 @@ func TestBootstrapContent_LogDistinguishesKeptCheckout(t *testing.T) {
 		t.Fatalf("remove remote: %v", err)
 	}
 
-	bootstrapContent(cfg, destDir, logs.logger())
+	_, _, _, _ = bootstrapContent(cfg, destDir, logs.logger())
 	if got := logs.String(); !strings.Contains(got, "serving the existing checkout") {
 		t.Fatalf("expected the failed pull to report the existing checkout, got: %s", got)
 	} else if strings.Contains(got, "serving embedded defaults") {
@@ -253,7 +268,7 @@ func TestBootstrapContent_LogDistinguishesKeptCheckout(t *testing.T) {
 
 	// A first clone that fails has no checkout to fall back to.
 	freshLogs := &bufferLogger{}
-	bootstrapContent(cfg, filepath.Join(t.TempDir(), "fresh"), freshLogs.logger())
+	_, _, _, _ = bootstrapContent(cfg, filepath.Join(t.TempDir(), "fresh"), freshLogs.logger())
 	if got := freshLogs.String(); !strings.Contains(got, "serving embedded defaults") {
 		t.Fatalf("expected a failed first clone to report the embedded defaults, got: %s", got)
 	}
@@ -271,3 +286,158 @@ func (b *bufferLogger) logger() *slog.Logger {
 func (b *bufferLogger) String() string { return b.buf.String() }
 
 func (b *bufferLogger) Reset() { b.buf.Reset() }
+
+// TestBootstrapContent_RefusesURLCredentialsOverPlaintext is the F03/S1 guard:
+// a credential embedded in a plaintext URL is never sent, and the refusal is
+// fatal. The plaintext server must receive no request at all.
+func TestBootstrapContent_RefusesURLCredentialsOverPlaintext(t *testing.T) {
+	// NOT parallel: configures process-wide environment variables.
+	t.Setenv("BLOGFLOW_GIT_SSH_KEY", "")
+	t.Setenv("BLOGFLOW_GIT_TOKEN", "")
+
+	// A plaintext server that records every request it receives.
+	requests := make(chan string, 8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r.URL.Path + " authz=" + r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	addr := srv.Listener.Addr().String()
+
+	tests := []struct {
+		name string
+		repo string
+	}{
+		{name: "http user and password", repo: "http://u-plain:pw-plain@" + addr + "/r"},
+		{name: "http token as user", repo: "http://tok-plain@" + addr + "/r"},
+		{name: "http password only", repo: "http://:pw-plain@" + addr + "/r"},
+		{name: "git user and password", repo: "git://u-plain:pw-plain@" + addr + "/r"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			destDir := filepath.Join(t.TempDir(), "content")
+			cfg := config.Default()
+			cfg.Sync.Repo = tt.repo
+			cfg.Sync.AllowInsecureRepo = true
+
+			logs := &bufferLogger{}
+			puller, branch, dest, err := bootstrapContent(cfg, destDir, logs.logger())
+			if err == nil {
+				t.Fatal("expected a fatal refusal, got nil error")
+			}
+			if puller != nil {
+				t.Error("expected an untyped nil puller with the refusal")
+			}
+			if branch != "main" {
+				t.Errorf("expected branch %q, got %q", "main", branch)
+			}
+			if dest != destDir {
+				t.Errorf("expected dest %q, got %q", destDir, dest)
+			}
+			if got := logs.String(); !strings.Contains(got, "content bootstrap refused; exiting") {
+				t.Errorf("expected the bootstrap refusal log line, got: %s", got)
+			}
+			// The fatal error must name no part of the URL at all; the
+			// informational "cloning repository" line runs first and logs the
+			// sanitized URL, so only the credential markers are checked there.
+			for _, part := range []string{"u-plain", "pw-plain", "tok-plain", addr, "/r"} {
+				if strings.Contains(err.Error(), part) {
+					t.Errorf("refusal error leaks %q: %v", part, err)
+				}
+			}
+			for _, secret := range []string{"u-plain", "pw-plain", "tok-plain"} {
+				if strings.Contains(logs.String(), secret) {
+					t.Errorf("refusal log leaks %q: %s", secret, logs.String())
+				}
+			}
+			if _, statErr := os.Stat(filepath.Join(destDir, ".git")); statErr == nil {
+				t.Error("did not expect a clone")
+			}
+			select {
+			case got := <-requests:
+				t.Errorf("the plaintext server was contacted: %s", got)
+			default:
+			}
+		})
+	}
+}
+
+// TestBootstrapContent_RefusesUnclassifiableWithToken pins the fail-closed half
+// of the guard: a value the rule cannot classify is refused when a token is
+// configured, so an unparseable URL is never handed a credential.
+func TestBootstrapContent_RefusesUnclassifiableWithToken(t *testing.T) {
+	// NOT parallel: configures process-wide environment variables.
+	t.Setenv("BLOGFLOW_GIT_SSH_KEY", "")
+	t.Setenv("BLOGFLOW_GIT_TOKEN", "test-token-value")
+
+	for _, repo := range []string{"https://", "https://:443/x", "ssh+git://127.0.0.1:1/r", "https://h/r\x00x"} {
+		t.Run(repo, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.Sync.Repo = repo
+			cfg.Sync.AllowInsecureRepo = true
+
+			puller, _, _, err := bootstrapContent(cfg, filepath.Join(t.TempDir(), "content"), slog.Default())
+			if err == nil {
+				t.Fatalf("expected a fatal refusal for the unclassifiable value %q", repo)
+			}
+			if puller != nil {
+				t.Error("expected an untyped nil puller with the refusal")
+			}
+		})
+	}
+}
+
+// TestBootstrapContent_RefusesTokenOverPlaintextHTTP covers the token half of the
+// same guard: with BLOGFLOW_GIT_TOKEN configured, an http URL is refused even
+// with the development opt-in.
+func TestBootstrapContent_RefusesTokenOverPlaintextHTTP(t *testing.T) {
+	// NOT parallel: configures process-wide environment variables.
+	t.Setenv("BLOGFLOW_GIT_SSH_KEY", "")
+	t.Setenv("BLOGFLOW_GIT_TOKEN", "test-token-value")
+
+	destDir := filepath.Join(t.TempDir(), "content")
+
+	cfg := config.Default()
+	cfg.Sync.Repo = "http://127.0.0.1:1/org/content.git"
+	cfg.Sync.AllowInsecureRepo = true
+
+	puller, branch, dest, err := bootstrapContent(cfg, destDir, slog.Default())
+	if err == nil {
+		t.Fatal("expected a fatal refusal when a token would cross plaintext http")
+	}
+	if puller != nil {
+		t.Error("expected nil puller when a token would cross plaintext http")
+	}
+	if branch != "main" {
+		t.Errorf("expected branch %q, got %q", "main", branch)
+	}
+	if dest != destDir {
+		t.Errorf("expected dest %q, got %q", destDir, dest)
+	}
+	if _, statErr := os.Stat(filepath.Join(destDir, ".git")); statErr == nil {
+		t.Error("did not expect a clone when a token would cross plaintext http")
+	}
+}
+
+// TestBootstrapContent_FailedAuthLoadStaysNonFatal pins the F08 boundary: only
+// the credential refusal is fatal. A missing SSH key still degrades.
+func TestBootstrapContent_FailedAuthLoadStaysNonFatal(t *testing.T) {
+	// NOT parallel: configures process-wide environment variables.
+	t.Setenv("BLOGFLOW_GIT_SSH_KEY", filepath.Join(t.TempDir(), "missing-deploy-key"))
+	t.Setenv("BLOGFLOW_GIT_TOKEN", "")
+
+	destDir := filepath.Join(t.TempDir(), "content")
+	cfg := config.Default()
+	cfg.Sync.Repo = "https://127.0.0.1:1/org/content.git"
+
+	puller, branch, dest, err := bootstrapContent(cfg, destDir, slog.Default())
+	if err != nil {
+		t.Fatalf("a failed auth load must stay non-fatal, got: %v", err)
+	}
+	if puller != nil {
+		t.Error("expected a nil puller when auth could not be loaded")
+	}
+	if branch != "main" || dest != destDir {
+		t.Errorf("got branch=%q dest=%q, want main and %q", branch, dest, destDir)
+	}
+}

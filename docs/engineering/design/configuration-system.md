@@ -261,7 +261,19 @@ type CacheConfig struct {
 
 type SyncConfig struct {
     Strategy string        `yaml:"strategy" validate:"required,oneof=watch webhook sidecar"`
-    Webhook  WebhookConfig `yaml:"webhook"`
+    // Repo is the content repository. Accepted: https://, ssh:// and the
+    // scheme-less user@host:path. Everything else is refused at startup unless
+    // AllowInsecureRepo is set, and credentials are never sent unencrypted.
+    Repo        string   `yaml:"repo"`
+    Branch      string   `yaml:"branch"`
+    CloneDepth  int      `yaml:"clone_depth"`
+    PollInterval string  `yaml:"poll_interval"`
+    SparseDirs  []string `yaml:"sparse_dirs"`
+    // AllowInsecureRepo permits http://, git://, file:// and local paths for
+    // local development only. It does not permit a credential on http:// or
+    // git://, and an empty BLOGFLOW_SYNC_ALLOW_INSECURE_REPO means unset.
+    AllowInsecureRepo bool          `yaml:"allow_insecure_repo"`
+    Webhook           WebhookConfig `yaml:"webhook"`
 }
 
 type WebhookConfig struct {
@@ -328,6 +340,8 @@ cache:
 
 sync:
   strategy: "watch"  # "webhook" | "sidecar" | "watch"
+  repo: "https://github.com/org/content.git"  # https | ssh | user@host:path
+  allow_insecure_repo: false                   # dev only: also allow http/git/file/local
   webhook:
     path: "/api/webhook"
     secret: "${BLOGFLOW_WEBHOOK_SECRET}"  # rejected — must use env var
@@ -507,6 +521,7 @@ Environment variables use a `BLOGFLOW_` prefix with underscore-separated paths f
 | `cache.enabled` | `BLOGFLOW_CACHE_ENABLED` | `BLOGFLOW_CACHE_ENABLED=false` |
 | `sync.strategy` | `BLOGFLOW_SYNC_STRATEGY` | `BLOGFLOW_SYNC_STRATEGY=webhook` |
 | `sync.repo` (restart-scoped) | `BLOGFLOW_SYNC_REPO` | `BLOGFLOW_SYNC_REPO="git@github.com:org/content.git"` |
+| `sync.allow_insecure_repo` (restart-scoped) | `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO` | `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO=true` |
 | `sync.branch` (restart-scoped) | `BLOGFLOW_SYNC_BRANCH` | `BLOGFLOW_SYNC_BRANCH=main` |
 | `sync.webhook.rate_limit` | `BLOGFLOW_SYNC_WEBHOOK_RATE_LIMIT` | `BLOGFLOW_SYNC_WEBHOOK_RATE_LIMIT=20` |
 | `sync.webhook.allowed_ips` | `BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS` | `BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS="203.0.113.10,198.51.100.0/24"` |
@@ -530,10 +545,11 @@ Git authentication environment variables used directly by `internal/gitops` are 
 | `os` (stdlib) | Library | Env var reads | N/A (env vars always readable) |
 | `slog` (stdlib) | Library | In-process | N/A (logging) |
 | `internal/gitops` | Internal | Callback (reload trigger) | If watcher unavailable, reload disabled; log WARN |
+| `github.com/go-git/go-git/v5/plumbing/transport` | Library | In-process (`transport.NewEndpoint`) | If it cannot classify a value, the value is refused; no fallback parser |
 
 > **Go version**: Go 1.22+ required (inherited from `internal/overlayfs` — see REQ-OFS-008).
 
-> **Restart-scoped sync fields.** `sync.repo` and `sync.branch` are readable through the ordinary reload path, and the handlers do pick up new values, but the sync path captures both at startup: the bootstrap clone in `cmd/blogflow/bootstrap.go` and the strategy's pull target are fixed for the life of the process. A reload that changes either logs `sync.repo change ignored until restart` (or the `sync.branch` twin) once per distinct configured value. Treat both as restart-scoped, like `search.enabled` (`001-full-text-search.md`), and never document a restart as optional for them. Tracking: #379.
+> **Restart-scoped sync fields.** `sync.repo`, `sync.branch` and `sync.allow_insecure_repo` are validated through the ordinary reload path, and the handlers do pick up new values, but the sync path captures the target at startup: the bootstrap clone in `cmd/blogflow/bootstrap.go` and the strategy's pull target are fixed for the life of the process. A reload that changes `sync.repo` or `sync.branch` logs `sync.repo change ignored until restart` (or the `sync.branch` twin) once per distinct configured value, and only when a restart would actually apply the change — a value supplied by `--content-repo` or `--content-branch` still wins after a restart, so a differing file value is not reported. While the process is still pulling an unencrypted or local repository, every successful reload also logs the `insecure content repository` WARN, keyed on the running target and not on the reloaded opt-in, because the opt-in cannot take effect until a restart either. Dropping the opt-in while `site.yaml` still names an unencrypted repository makes the reload fail validation: the old configuration stays active and `config reload failed` is logged. Treat all three as restart-scoped, like `search.enabled` (`001-full-text-search.md`), and never document a restart as optional for them. Tracking: #379.
 
 > **Reload debounce contract**: `internal/gitops` must debounce file-change events to ≤ 1/second. Additionally, the config loader enforces a minimum reload interval of 100ms as self-protection. Reload requests within this window are coalesced — only the last one takes effect. This prevents reload flooding from rapid fsnotify events or misconfigured watchers.
 
@@ -611,6 +627,10 @@ If any pattern is detected, config loading fails with a `SecretInYAMLError` dire
 | 23 | Logging Config does not expose secrets | Config loaded with webhook secret set | `slog.AnyValue(cfg)` output does not contain the literal webhook secret value |
 | 24 | Webhook secret too short — FieldError.Value redacted | `BLOGFLOW_WEBHOOK_SECRET` set to `"short"` | `FieldError` with `Value="[REDACTED]"`, not the actual secret |
 | 25 | Quoted glob in YAML not rejected | `branch_filter: "feature/*"` in `site.yaml` | Config loads successfully — quoted `*` is not treated as a YAML alias |
+| 26 | Unencrypted repository URL | `sync.repo: "http://host/org/content.git"` | `FieldError{Field: "sync.repo", Value: "[REDACTED]"}`; startup exits 1. Accepted only with `sync.allow_insecure_repo: true` |
+| 27 | Credential on an unencrypted repository URL | `sync.repo: "http://user:token@host/org/content.git"`, or `git://user:pw@…` | Refused with or without the opt-in, and never sent. The same check runs on `--content-repo` and before the bootstrap clone. A later fetch relies on those checks for the configured URL |
+| 28 | Token over an unencrypted repository | `sync.repo: "http://host/…"` with `BLOGFLOW_GIT_TOKEN` or `BLOGFLOW_GIT_TOKEN_FILE` set | Refused with or without the opt-in; the message names the token variables, never the URL |
+| 29 | Empty env var for a bool field | `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO=` (rendered empty by a chart) | Treated as unset: the value from `site.yaml` or the default applies. A whitespace-only value is still an error |
 
 ### 3.3 Integration Test Boundaries
 
@@ -732,6 +752,74 @@ The config system does not handle authentication or authorization. It is an inte
 | 3 | Strict unmarshalling | `yaml.Decoder.KnownFields(true)` | Typosquatting, unexpected field injection |
 | 4 | Struct tag validation | `validate:"required,min=1,max=65535"` etc. | Out-of-range values, missing required fields |
 | 5 | Semantic validation | Custom rules (e.g., `write_timeout ≥ read_timeout`) | Logically inconsistent configurations |
+| 6 | Repository transport and credential rule | `ValidateRepoURL` → `CheckRepoURLCredentials` over go-git's own `transport.NewEndpoint` | A git token or a URL credential sent over an unencrypted transport, and a URL that would silently be read as a local path |
+
+**Repository URL guarantee.** `sync.repo`, `BLOGFLOW_SYNC_REPO` and
+`--content-repo` are governed by one decision (`CheckRepoURLCredentials`), used by
+config validation, the `--content-repo` check and the bootstrap clone. The fetch
+path uses it on the URL the checkout was cloned from (see the saved-origin rule
+below); every shipped caller validates the configured URL before a fetch can run:
+
+- **G1 — one source of truth.** The transport class comes from go-git's own
+  endpoint parser, the one go-git uses to build the endpoint for clone and fetch.
+  The hand-written rules on top of it only refuse more (surrounding whitespace, a
+  missing host, and the two scp-style shapes in G5), so a go-git upgrade changes the
+  classification in the same commit.
+- **G2 — agreement with dispatch.** A value is accepted only when go-git will
+  dispatch it over the transport the rule assumed: `https`, `ssh` or scheme-less
+  `user@host:path` for the encrypted class, `http`/`git` for the plaintext class
+  that needs the opt-in, `file` for the local class. Validation happens before a
+  URL is handed to go-git; `internal/gitops` itself refuses only ambiguous
+  `scheme://` values (`checkRepoURL`) and trusts its caller for the rest.
+- **G3 — credentials.** This version sends no credential from the configuration,
+  the environment or a checkout's `.git/config` over an unencrypted transport: a
+  plaintext URL carrying a username or password, and any plaintext URL while a git
+  token is configured, are refused with or without the opt-in. The guarantee is
+  per version, not per volume: v0.5.0 on the same content volume keeps fetching
+  from the URL saved in `.git/config` with the configured token, which is why the
+  saved-origin rule below rewrites that URL and why the upgrade and rollback steps
+  cover both the volume and the deployment's settings.
+- **G4 — no echo.** Inside `internal/config`, no message, `FieldError.Value`, log
+  attribute or span attribute carries any part of the value; messages name only
+  `http`, `https`, `ssh`, `git` and `file`, and errors from go-git's parser are
+  replaced rather than wrapped. Callers outside the package do log a sanitized
+  URL.
+- **G5 — fail closed.** Every path that cannot classify a value refuses it. A
+  value that differs from its trimmed form is refused before go-git is asked,
+  because go-git would read it as a filesystem path. Two scheme-less shapes go-git
+  accepts are refused as well, because the credential ends up in the wrong field:
+  a user name containing `:` (`user:pw@host:path`, where go-git reads `user:pw` as
+  the ssh login) and a path containing `@` (`token:x-oauth-basic@host`, where
+  go-git reads the token as the ssh host). Both would be dialled and could appear
+  in a dial error, so both are refused with the malformed message.
+
+The decision is taken on the value as configured. Further down, the pull path
+rewrites an http(s) URL that carries userinfo into the same URL without it and
+passes the credential as auth instead; that rewrite never changes the class, and
+the credential refusal has already happened by then, so the two layers cannot
+disagree about a value that is accepted.
+
+**Saved-origin rule.** A checkout's `.git/config` holds the URL it was cloned from,
+and older versions fetch from that URL and not from the configured one. Before the
+fetch, a pull therefore decides (one function, `planSavedRemote`):
+
+- the configured URL is used for every fetch, except when the saved URL is an
+  `https://` URL that carries the only credential available for the same
+  repository;
+- a saved `http://` or `git://` URL is replaced with the configured URL, in one
+  `SetConfig` write, whenever the configured URL is not itself `http://` or
+  `git://` — a local path counts as safe here, and no text may call it encrypted;
+- the write happens before the fetch, so a failed fetch still leaves a safe origin;
+- the result is read back. go-git writes the pre-rewrite URL when an `insteadOf`
+  rule matches, so a write can silently do nothing; the read-back is what tells the
+  two apart, and a failure is warned once, not fatal;
+- a credential saved in an `http://` URL is removed where `.git/config` is
+  writable; a saved `https://` credential is left in place unless other auth is
+  configured, because it may be the only copy.
+
+Off Windows, `C:/path` is an SSH remote on host `C` because that is how git reads
+it; the classifier follows, so the value is accepted and the connection attempt
+is what fails. No special case exists for it.
 
 **Environment variable validation:**
 
@@ -822,6 +910,10 @@ graph LR
 | Layer shadowing (EoP) | 2-layer overlay (config + defaults only) | **Negligible** — content and theme layers architecturally excluded from config loading path. |
 | Env var injection | Requires container-level access (K8s RBAC) | **Accepted** — if attacker has container access, they have broader capabilities. Config validation still applies to env-overridden values. |
 | Config reload with malicious file | Validation on reload; old config preserved on failure | **Low** — validated config only; invalid config never activates. |
+| Credential or token over an unencrypted transport | Transport allowlist plus the credential rule, applied by config validation, the `--content-repo` check and the bootstrap clone; the bootstrap refusal stops the process. A fetch never sees an unvalidated configured URL, and it checks the saved origin instead | **Low** — the development opt-in is accepted, and it is warning-only: BlogFlow logs `insecure content repository` at startup and on each reload while it applies, and never permits a credential on the plaintext transport |
+| Credentials persisted in a checkout's `.git/config` | A pull fetches the configured URL instead of the saved one (except when the saved `https://` URL holds the only credential for the same repository), replaces a saved `http://` or `git://` URL with the configured one before the fetch, removes a credential saved in an `http://` URL where the file is writable, and reads the result back | **Low** for this version. **Medium while an older version shares the volume:** v0.5.0 fetches the saved URL with the configured token, so a volume ever used with `http://` must be emptied before a rollback, and the guide says so |
+| Redirect from an encrypted to an unencrypted endpoint | go-git's HTTP transport refuses any scheme change except http→https, and drops the credentials when a redirect leaves the origin | **Negligible** — the next request is never sent |
+| A rewritten remote URL (`insteadOf`) hiding a plaintext target | go-git reads only the checkout's own `.git/config`, and the saved URL is read after `insteadOf` rewriting, so the check sees the URL go-git would fetch; an explicit fetch URL is not rewritten. A rule that matches the rewrite makes go-git write the original URL back, which the read-back detects: the pull logs the write-failure warning instead of the success line | **Low** — defeating the rewrite leaves the volume in the state that needs emptying before a rollback; it needs local write access to the checkout, which already implies control of the content |
 
 ---
 

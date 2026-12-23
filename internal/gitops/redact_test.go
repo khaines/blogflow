@@ -107,7 +107,7 @@ func TestCloneOrPull_ScrubsPersistedRemoteCredentials(t *testing.T) {
 	}
 }
 
-func TestScrubRemoteCredentials(t *testing.T) {
+func TestUpdateSavedRemotes(t *testing.T) {
 	bare := newBareRepoWithCommit(t)
 	dest := filepath.Join(t.TempDir(), "dst")
 	repo, err := git.PlainClone(dest, false, &git.CloneOptions{URL: bare})
@@ -120,22 +120,83 @@ func TestScrubRemoteCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !hasPersistedCredentials(repo) {
-		t.Fatal("hasPersistedCredentials = false before scrub")
+	originHasCredential := func() bool {
+		after, err := repo.Config()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, auth := splitHTTPCredentials(after.Remotes["origin"].URLs[0])
+		return auth != nil
 	}
-	scrubbed, err := scrubRemoteCredentials(repo)
+	if !originHasCredential() {
+		t.Fatal("credential present before the scrub")
+	}
+	changed, err := updateSavedRemotes(repo, "", true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !scrubbed {
-		t.Fatal("expected scrubRemoteCredentials to report a change")
+	if !changed {
+		t.Fatal("expected updateSavedRemotes to report a change")
 	}
-	if hasPersistedCredentials(repo) {
-		t.Fatal("hasPersistedCredentials = true after scrub")
+	if originHasCredential() {
+		t.Fatal("credential still present after the scrub")
 	}
 	cfg, _ = repo.Config()
 	if got := cfg.Remotes["origin"].URLs[0]; got != "https://example.com/o/r.git" {
 		t.Fatalf("remote URL not scrubbed: %q", got)
+	}
+
+	// A single-URL origin is rewritten and reports the change.
+	cfg.Remotes["origin"].URLs = []string{"http://h/r"}
+	cfg.Remotes["upstream"] = &gitconfig.RemoteConfig{Name: "upstream", URLs: []string{"http://u/r"}}
+	if serr := repo.SetConfig(cfg); serr != nil {
+		t.Fatal(serr)
+	}
+	changed, err = updateSavedRemotes(repo, "https://h/r", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("expected the origin rewrite to report a change")
+	}
+	cfg, _ = repo.Config()
+	if got := cfg.Remotes["origin"].URLs; len(got) != 1 || got[0] != "https://h/r" {
+		t.Fatalf("origin URLs after the rewrite = %v, want one clean URL", got)
+	}
+	if got := cfg.Remotes["upstream"].URLs[0]; got != "http://u/r" {
+		t.Fatalf("another remote was touched: %q", got)
+	}
+
+	// A multi-URL origin becomes a single-entry list: go-git reads url and pushurl
+	// lines into one slice and writes every entry back as a url line in an order it
+	// does not preserve, so keeping the extras lets a *different* URL end up in
+	// position 0 -- the one both versions fetch.
+	cfg, _ = repo.Config()
+	cfg.Remotes["origin"].URLs = []string{"http://h/r", "http://h/second", "http://push/r"}
+	if serr := repo.SetConfig(cfg); serr != nil {
+		t.Fatal(serr)
+	}
+	changed, err = updateSavedRemotes(repo, "https://h/r", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("expected the multi-URL rewrite to report a change")
+	}
+	after, _ := repo.Config()
+	if got := after.Remotes["origin"].URLs; len(got) != 1 || got[0] != "https://h/r" {
+		t.Fatalf("origin URLs after the rewrite = %v, want exactly [https://h/r]", got)
+	}
+
+	// Nothing to do: no change is reported, so the caller logs nothing.
+	before, _ := repo.Config()
+	changed, err = updateSavedRemotes(repo, "https://h/r", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed {
+		t.Fatalf("updateSavedRemotes reported a change for an already-clean origin: %v -> %v",
+			before.Remotes["origin"].URLs, after.Remotes["origin"].URLs)
 	}
 }
 
@@ -322,21 +383,39 @@ func TestRedactCredentials_WhitespaceInPassword(t *testing.T) {
 	}
 }
 
+// lookupHTTPBackend returns git's smart-HTTP CGI backend, or skips the test.
+func lookupHTTPBackend() (string, bool) {
+	out, err := exec.Command("git", "--exec-path").Output()
+	if err != nil {
+		return "", false
+	}
+	backend := filepath.Join(strings.TrimSpace(string(out)), "git-http-backend")
+	if _, err := os.Stat(backend); err != nil {
+		return "", false
+	}
+	return backend, true
+}
+
+// httpBackendHandler serves the bare repository through git-http-backend.
+func httpBackendHandler(backend, bare string) *cgi.Handler {
+	return &cgi.Handler{
+		Path: backend,
+		Env:  []string{"GIT_PROJECT_ROOT=" + filepath.Dir(bare), "GIT_HTTP_EXPORT_ALL=1"},
+	}
+}
+
 // authGitServer serves the bare repo at bare over smart HTTP (via
 // git-http-backend) and requires basic auth u/testSecret. It returns the
 // repo URL without credentials and a func counting unauthenticated requests.
 func authGitServer(t *testing.T, bare string) (string, func() int) {
 	t.Helper()
-	backend := filepath.Join(gitExecPath(t), "git-http-backend")
-	if _, err := os.Stat(backend); err != nil {
-		t.Skipf("git-http-backend not available: %v", err)
+	backend, ok := lookupHTTPBackend()
+	if !ok {
+		t.Skip("git-http-backend not available")
 	}
 	var mu sync.Mutex
 	rejected := 0
-	h := &cgi.Handler{
-		Path: backend,
-		Env:  []string{"GIT_PROJECT_ROOT=" + filepath.Dir(bare), "GIT_HTTP_EXPORT_ALL=1"},
-	}
+	h := httpBackendHandler(backend, bare)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if u, p, ok := r.BasicAuth(); !ok || u != "u" || p != testSecret {
 			mu.Lock()
@@ -356,26 +435,20 @@ func authGitServer(t *testing.T, bare string) (string, func() int) {
 	}
 }
 
-func gitExecPath(t *testing.T) string {
-	t.Helper()
-	out, err := exec.Command("git", "--exec-path").Output()
-	if err != nil {
-		t.Skipf("git not available: %v", err)
-	}
-	return strings.TrimSpace(string(out))
-}
-
 func withCreds(u string) string {
 	return strings.Replace(u, "http://", "http://u:"+testSecret+"@", 1)
 }
 
-// A clone whose .git/config holds the only credentials (made by another
-// process or an older version) must keep syncing: they are not scrubbed
-// when nothing else is configured, and the checkout survives repeated pulls.
+// A clone whose .git/config holds the only credentials (made by another process
+// or an older version) must keep syncing over an encrypted transport: they are
+// not scrubbed when nothing else is configured, and the checkout survives
+// repeated pulls. Moved to TLS by the S1 fix — over plain HTTP the same shape is
+// now refused, see TestCloneOrPull_IgnoresPersistedPlaintextCredentials.
 func TestCloneOrPull_KeepsOnlyPersistedCredentials(t *testing.T) {
-	repoURL, rejected := authGitServer(t, newBareRepoWithCommit(t))
+	installTLSHTTPTransport(t)
+	repoURL, rejected := authGitTLSServer(t, newBareRepoWithCommit(t))
 	dest := filepath.Join(t.TempDir(), "dst")
-	if _, err := git.PlainClone(dest, false, &git.CloneOptions{URL: withCreds(repoURL)}); err != nil {
+	if _, err := git.PlainClone(dest, false, &git.CloneOptions{URL: withCredsHTTPS(repoURL)}); err != nil {
 		t.Fatalf("seed clone: %v", err)
 	}
 
@@ -386,7 +459,7 @@ func TestCloneOrPull_KeepsOnlyPersistedCredentials(t *testing.T) {
 	}
 	for i := 0; i < 3; i++ {
 		if _, err := p.CloneOrPull(context.Background(), repoURL, "master", dest); err != nil {
-			t.Fatalf("pull %d: %v", i, err)
+			t.Fatalf("pull %d: %v\nlogs:\n%s", i, err, logs.String())
 		}
 	}
 	if n := rejected(); n != 0 {
@@ -440,14 +513,14 @@ func TestCloneOrPull_PullScrubsPersistedCredentials(t *testing.T) {
 	}
 }
 
-// A scrub failure (e.g. read-only .git/config) must not stop the pull, and
-// is warned about once, not on every pull.
+// A failed .git/config write (e.g. read-only) must not stop the pull, and is
+// warned about once, not on every pull.
 func TestCloneOrPull_ScrubFailureIsNotFatal(t *testing.T) {
-	orig := scrubRemote
-	scrubRemote = func(*git.Repository) (bool, error) {
+	orig := updateSavedRemotesFn
+	updateSavedRemotesFn = func(*git.Repository, string, bool) (bool, error) {
 		return false, errors.New("read-only file system")
 	}
-	t.Cleanup(func() { scrubRemote = orig })
+	t.Cleanup(func() { updateSavedRemotesFn = orig })
 
 	repoURL, _ := authGitServer(t, newBareRepoWithCommit(t))
 	dest := filepath.Join(t.TempDir(), "dst")
@@ -461,8 +534,8 @@ func TestCloneOrPull_ScrubFailureIsNotFatal(t *testing.T) {
 			t.Fatalf("sync %d: %v", i, err)
 		}
 	}
-	if n := strings.Count(logs.String(), "could not remove credentials persisted"); n != 1 {
-		t.Fatalf("scrub warning logged %d times, want 1\n%s", n, logs.String())
+	if n := strings.Count(logs.String(), "could not remove credentials persisted in .git/config"); n != 1 {
+		t.Fatalf("write-failure warning logged %d times, want 1\n%s", n, logs.String())
 	}
 }
 

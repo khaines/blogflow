@@ -709,6 +709,8 @@ All environment variables use the `BLOGFLOW_` prefix:
 | `BLOGFLOW_SERVER_IDLE_TIMEOUT`     | `server.idle_timeout`        | duration |
 | `BLOGFLOW_CACHE_ENABLED`           | `cache.enabled`              | bool     |
 | `BLOGFLOW_SYNC_STRATEGY`           | `sync.strategy`              | string   |
+| `BLOGFLOW_SYNC_REPO`               | `sync.repo`                  | string   |
+| `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO`| `sync.allow_insecure_repo`   | bool     |
 | `BLOGFLOW_WEBHOOK_SECRET`          | `sync.webhook.secret`        | string   |
 | `BLOGFLOW_SYNC_WEBHOOK_RATE_LIMIT` | `sync.webhook.rate_limit`    | int      |
 | `BLOGFLOW_FEED_TYPE`               | `feed.type`                  | string   |
@@ -721,6 +723,13 @@ BlogFlow enforces strict secret hygiene:
   `BLOGFLOW_WEBHOOK_SECRET` environment variable. Never place secrets in
   `site.yaml`.
 - **Git tokens**: Use environment variables or mounted secrets (Kubernetes).
+- **Repo transport**: `sync.repo` must be `https://`, `ssh://` or
+  `user@host:path`. For local development only, `sync.allow_insecure_repo: true`
+  also allows `http://`, `git://`, `file://` and local paths. `http://` and
+  `git://` are still refused when a git token is configured or the URL contains
+  a username or password. Local sources are allowed alongside a token, because
+  nothing is sent over a network. See
+  [Repository URL rules](deployment-guide.md#repository-url-rules).
 - **YAML scanning**: BlogFlow scans YAML files for common secret patterns
   (tokens, keys, passwords) and rejects them before parsing.
 - **YAML safety**: Anchor/alias constructs are rejected to prevent

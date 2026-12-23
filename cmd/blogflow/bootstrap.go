@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -13,6 +14,12 @@ import (
 
 // safeRepoURL returns a sanitized repo URL safe for logging.
 func safeRepoURL(raw string) string { return gitops.SanitizeURL(raw) }
+
+// errBootstrapRefusedCredential is the fixed text for the one fatal bootstrap
+// refusal. It names no part of the URL and no scheme, because the URL may carry
+// a credential and the classification may have failed.
+const errBootstrapRefusedCredential = "the content repository URL is not encrypted or could not be checked, " +
+	"and a git credential would be sent with it; use https://"
 
 // bootstrapContent clones (or pulls) the configured content repository into
 // the content directory before the first content scan. This solves the
@@ -26,16 +33,21 @@ func safeRepoURL(raw string) string { return gitops.SanitizeURL(raw) }
 // non-nil interface holding a nil pointer, so every downstream `== nil` check
 // says "there is a puller" and the first pull dereferences nil.
 //
-// Clone failures are logged but non-fatal — the server continues with
-// embedded defaults for graceful degradation.
-func bootstrapContent(cfg *config.Config, contentPath string, logger *slog.Logger) (puller gitops.PullExecutor, branch, dest string) {
+// The error is non-nil only for the credential refusal, which is permanent and
+// must stop the process: config validation and the --content-repo check refuse
+// the same values first, so this guard is the last line of defence and is not
+// reachable through the shipped wiring. Auth-load, puller-creation and clone/pull
+// failures stay non-fatal and degrade to the existing checkout or the embedded
+// defaults, because those can be transient and a site that keeps serving is
+// better than a restart loop.
+func bootstrapContent(cfg *config.Config, contentPath string, logger *slog.Logger) (gitops.PullExecutor, string, string, error) {
 	repoURL := cfg.Sync.Repo
-	branch = cfg.Sync.Branch
+	branch := cfg.Sync.Branch
 	if branch == "" {
 		branch = "main"
 	}
 
-	dest = contentPath
+	dest := contentPath
 	if dest == "" {
 		dest = "content"
 	}
@@ -45,16 +57,25 @@ func bootstrapContent(cfg *config.Config, contentPath string, logger *slog.Logge
 	authCfg, err := gitops.LoadAuthFromEnv(logger)
 	if err != nil {
 		logger.Error("content bootstrap: failed to load git auth", "error", err)
-		return nil, branch, dest
+		return nil, branch, dest, nil
+	}
+
+	// Last line of defence for issue #322: never hand a credential to an
+	// unencrypted transport. The check covers a configured token and a
+	// username/password embedded in the URL, for http:// and git:// alike, and
+	// refuses a value it cannot classify. It runs before any network call.
+	if credErr := config.CheckRepoURLCredentials(repoURL, authCfg.Method == gitops.AuthToken); credErr != nil {
+		refusal := errors.New(errBootstrapRefusedCredential)
+		logger.Error("content bootstrap refused; exiting", "error", refusal)
+		return nil, branch, dest, refusal
 	}
 
 	p, pullerErr := gitops.NewPuller(authCfg, logger, gitops.WithCloneDepth(cfg.Sync.CloneDepth))
 	if pullerErr != nil {
 		logger.Error("content bootstrap: failed to create git puller", "error", pullerErr)
-		return nil, branch, dest
+		return nil, branch, dest, nil
 	}
 	p.SparseDirs = cfg.Sync.SparseDirs
-	puller = p
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -71,7 +92,7 @@ func bootstrapContent(cfg *config.Config, contentPath string, logger *slog.Logge
 			logger.Error("content bootstrap: clone failed — no checkout available, serving embedded defaults",
 				"repo", safeRepoURL(repoURL), "error", err)
 		}
-		return puller, branch, dest
+		return p, branch, dest, nil
 	}
 
 	if changed {
@@ -79,5 +100,5 @@ func bootstrapContent(cfg *config.Config, contentPath string, logger *slog.Logge
 	} else {
 		logger.Info("content bootstrap: repository already up to date", "repo", safeRepoURL(repoURL), "branch", branch)
 	}
-	return puller, branch, dest
+	return p, branch, dest, nil
 }

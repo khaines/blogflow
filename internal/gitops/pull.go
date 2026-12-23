@@ -23,6 +23,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/go-git/go-git/v5/plumbing/transport/http"
 	"github.com/go-git/go-git/v5/plumbing/transport/ssh"
+	"github.com/khaines/blogflow/internal/config"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -46,10 +47,15 @@ type Puller struct {
 	// pair. Guarded by mu.
 	remoteOverrideWarned map[string]bool
 
-	embeddedCredsWarn  sync.Once // warn once about ignored URL credentials
-	scrubWarn          sync.Once // warn once about an unwritable .git/config
-	persistedCredsWarn sync.Once // warn once about credentials kept in .git/config
-	recloneNoSpaceWarn sync.Once // warn once when a re-clone runs out of space
+	embeddedCredsWarn    sync.Once // warn once about ignored URL credentials
+	savedRemoteWriteWarn sync.Once // warn once when .git/config cannot be updated
+	persistedCredsWarn   sync.Once // warn once about credentials kept in .git/config
+	// persistedPlaintextWarn warns once that credentials saved in .git/config for
+	// an unencrypted repository are ignored. It has its own text: the
+	// persistedCredsWarn wording recommends setting a token or embedding the
+	// credentials, and both are refused on a plaintext transport.
+	persistedPlaintextWarn sync.Once
+	recloneNoSpaceWarn     sync.Once // warn once when a re-clone runs out of space
 	// foreignScaffoldingWarn warns once that the content repo commits reserved
 	// paths, which the engine never serves and never removes.
 	foreignScaffoldingWarn sync.Once
@@ -123,6 +129,14 @@ func NewPuller(authCfg *AuthConfig, logger *slog.Logger, opts ...PullerOption) (
 // CloneOrPull is serialised per Puller: callers must not sync the same content
 // volume concurrently, and every sync path (bootstrap, poll, webhook) must go
 // through this method so the interrupted-re-clone sweep sees one writer.
+//
+// CloneOrPull does NOT refuse a plaintext repoURL. It checks the URL a checkout was
+// cloned from (config.CheckRepoURLCredentials, so a saved origin cannot send a
+// credential) and configures the fetch from the URL it is given, but it trusts the
+// caller for that URL's transport. Every shipped caller validates it first
+// (config.ValidateRepoURL and the --content-repo check); a new caller must call
+// config.CheckRepoURLCredentials with what it knows about the token before handing
+// a URL here.
 func (p *Puller) CloneOrPull(ctx context.Context, repoURL, branch, destPath string) (changed bool, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -233,9 +247,227 @@ func validateSparseDirs(dirs []string) ([]string, error) {
 	return cleaned, nil
 }
 
-// scrubRemote is scrubRemoteCredentials; tests replace it to exercise the
+// savedReplaceAdvice is appended to a warning about a credential that
+// was saved in an http:// remote URL: it travelled in the clear, so it has to be
+// replaced rather than only removed.
+const savedReplaceAdvice = "The saved credential may have been sent unencrypted; replace it."
+
+// savedRemoteProtocol returns the protocol go-git will use for a saved remote URL:
+// "http", "https", "git", or "" for anything else (ssh, scp-style, file, an
+// unreadable value). It uses go-git's own endpoint parser, so no hand-written
+// string rules decide what counts as plaintext here.
+func savedRemoteProtocol(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	ep, err := transport.NewEndpoint(raw)
+	if err != nil || ep.Host == "" {
+		return ""
+	}
+	switch ep.Protocol {
+	case "http", "https", "git":
+		return ep.Protocol
+	}
+	return ""
+}
+
+// savedCredentialScheme reports the plaintext or encrypted scheme of a saved URL
+// that carries a username or password: "http", "https", "git", or "" when the
+// saved URL carries no credential. An ssh login is not a credential, and neither
+// is anything on an ftp:// or local URL, so both yield "".
+func savedCredentialScheme(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	ep, err := transport.NewEndpoint(raw)
+	if err != nil || ep.Host == "" {
+		return ""
+	}
+	if ep.User == "" && ep.Password == "" {
+		return ""
+	}
+	switch ep.Protocol {
+	case "http", "https", "git":
+		return ep.Protocol
+	}
+	return ""
+}
+
+// savedRemotePlan is the whole decision about the URL a checkout was cloned from:
+// where to fetch, whether to rewrite that URL in .git/config, and which warnings
+// to log. It is computed before anything is written, because a write destroys the
+// evidence the warnings are about.
+type savedRemotePlan struct {
+	fetchURL      string // "" = fetch from the saved origin (one case only)
+	newOrigin     string // non-empty: replace the saved origin with this
+	scrub         bool   // remove credentials from remote URLs
+	warnStored    bool   // credentials stored, no other auth configured
+	warnIgnored   bool   // saved credentials ignored, configured URL unencrypted
+	warnMoved     bool   // saved origin differs from the configured URL
+	adviseToken   bool   // on warnMoved: suggest setting a git token or an SSH key
+	adviseReplace bool   // replace the saved credential (it may have been sent in the clear)
+}
+
+// planSavedRemote decides what a pull does about the URL in .git/config.
+//
+// The configured URL is used for every fetch except one: a saved https:// URL that
+// carries the only credential available for the same repository. In every other
+// case go-git is handed the configured URL, so the saved one cannot send anything.
+//
+// A saved http:// or git:// origin is rewritten to the configured URL whenever the
+// configured URL is not itself unencrypted. That matters after an upgrade: older
+// versions fetch from the saved origin, so leaving it in place would let a
+// rollback send the new credential over a plaintext transport.
+func planSavedRemote(saved, configured string, hasAuth bool) savedRemotePlan {
+	plan := savedRemotePlan{fetchURL: configured, scrub: hasAuth}
+	if saved == "" {
+		return plan
+	}
+	protocol := savedRemoteProtocol(saved)
+	cred := savedCredentialScheme(saved)
+	moved := remoteURLDiffers(saved, configured)
+	savedUnsafe := config.CheckRepoURLCredentials(saved, true) != nil
+	configuredUnencrypted := config.CheckRepoURLCredentials(configured, true) != nil
+
+	// The only case that uses the saved URL: its https credential is the only one
+	// available for this same repository.
+	if cred == "https" && !hasAuth && !moved {
+		plan.fetchURL = ""
+	}
+	// A credential saved in an http:// URL is never used again, so it is removed
+	// even when another credential is configured.
+	plan.scrub = hasAuth || cred == "http"
+	// Rewrite only a saved plaintext origin, and only towards a configured URL
+	// that is not itself plaintext. An ftp:// or unreadable saved URL is reported
+	// as moved but never rewritten: nothing there could have carried the token.
+	if (protocol == "http" || protocol == "git") && savedUnsafe && !configuredUnencrypted {
+		plan.newOrigin = configured
+	}
+	plan.warnStored = cred == "https" && !hasAuth && !configuredUnencrypted
+	plan.warnIgnored = cred != "" && configuredUnencrypted
+	plan.warnMoved = moved
+	plan.adviseToken = moved && cred != "" && !hasAuth && !configuredUnencrypted
+	plan.adviseReplace = cred == "http"
+	return plan
+}
+
+// writeSavedRemotes applies the plan to .git/config in one write and verifies the
+// result by reading it back. go-git writes back the pre-rewrite URLs when an
+// insteadOf rule matches the origin, so a write can silently do nothing; the
+// read-back is what tells the two apart. It is never fatal: this version fetches
+// the configured URL either way.
+func (p *Puller) writeSavedRemotes(repo *git.Repository, plan savedRemotePlan, destPath string) {
+	if plan.newOrigin == "" && !plan.scrub {
+		return
+	}
+	changed, err := updateSavedRemotesFn(repo, plan.newOrigin, plan.scrub)
+	if err != nil {
+		p.warnSavedRemoteWriteFailed(plan, destPath, redactError(err))
+		return
+	}
+	if !changed {
+		// Nothing was written, because there was nothing to write: the origin is
+		// already in the target shape, or no saved URL carried a credential. Say
+		// nothing — a pull that changes nothing must not read like one that did.
+		return
+	}
+
+	// Read back what is now on disk. Every URL of every remote, not just the
+	// origin: a pushurl keeps its own line in .git/config, so a credential can
+	// survive a write that cleaned the origin perfectly.
+	after, _ := persistedOriginURL(repo)
+	switch {
+	case plan.newOrigin != "":
+		if after != plan.newOrigin {
+			p.warnSavedRemoteWriteFailed(plan, destPath,
+				fmt.Errorf("the saved URL did not change after writing .git/config; check it for an insteadOf rule"))
+			return
+		}
+		p.logger.Info("replaced the unencrypted URL saved in .git/config with the configured repository URL",
+			"dest", destPath, "repo", SanitizeURL(plan.newOrigin))
+		if savedRemoteCredentialsRemain(repo) {
+			p.warnCredentialLeftInConfig(destPath)
+		}
+	case plan.scrub:
+		if savedRemoteCredentialsRemain(repo) {
+			p.warnCredentialLeftInConfig(destPath)
+			return
+		}
+		p.logger.Info("removed credentials persisted in .git/config remote URL", "dest", destPath)
+	}
+}
+
+// errCredentialLeftInConfig says what to do about a credential the write could not
+// remove. It names no URL: one may still be sitting in the file.
+var errCredentialLeftInConfig = errors.New("a remote URL in .git/config still has a username or password; " +
+	"remove it by hand (check pushurl and [url] insteadOf rules)")
+
+// savedRemoteCredentialsRemain reports whether any remote URL still carries a
+// username or password, reading both views of the config because each one hides a
+// different shape:
+//
+//   - the file's own url and pushurl lines. A pushurl keeps its own line, and an
+//     insteadOf rule can hide a credentialed URL behind its target, so go-git's
+//     view alone would miss both.
+//   - go-git's rewritten view (cfg.Remotes). An insteadOf rule can put the
+//     credential in the target, where no raw line has it.
+//
+// A config it cannot read counts as carrying one: an unknown state must not read
+// as clean.
+func savedRemoteCredentialsRemain(repo *git.Repository) bool {
+	cfg, err := repo.Config()
+	if err != nil || cfg.Raw == nil {
+		return true
+	}
+	for _, sub := range cfg.Raw.Section("remote").Subsections {
+		for _, key := range []string{"url", "pushurl"} {
+			for _, u := range sub.Options.GetAll(key) {
+				if _, auth := splitHTTPCredentials(u); auth != nil {
+					return true
+				}
+			}
+		}
+	}
+	for _, rc := range cfg.Remotes {
+		for _, u := range rc.URLs {
+			if _, auth := splitHTTPCredentials(u); auth != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// warnCredentialLeftInConfig reports, once per process, a credential the write could
+// not remove. It always uses the credential wording: the origin may be fine and only
+// a pushurl affected, so the rollback advice would be wrong.
+func (p *Puller) warnCredentialLeftInConfig(destPath string) {
+	p.savedRemoteWriteWarn.Do(func() {
+		p.logger.Warn("could not remove credentials persisted in .git/config",
+			"dest", destPath, "error", errCredentialLeftInConfig)
+	})
+}
+
+// warnSavedRemoteWriteFailed reports, once per process, that .git/config could not
+// be brought up to date. The wording follows the job that was due: only a rewrite
+// of a saved http:// or git:// URL may talk about replacing an unencrypted URL and
+// about emptying the volume, because only that case leaves an older version with a
+// plaintext origin to fetch from. A credential removed from an https:// URL is
+// still worth removing, but no rollback depends on it.
+func (p *Puller) warnSavedRemoteWriteFailed(plan savedRemotePlan, destPath string, err error) {
+	msg := "could not remove credentials persisted in .git/config"
+	if plan.newOrigin != "" {
+		msg = "could not replace the unencrypted URL saved in .git/config; this version does not use it, " +
+			"but v0.5.0 and older would — empty the content volume before running one of them on it"
+	}
+	p.savedRemoteWriteWarn.Do(func() {
+		p.logger.Warn(msg, "dest", destPath, "error", err)
+	})
+}
+
+// updateSavedRemotesFn is updateSavedRemotes; tests replace it to exercise the
 // non-fatal failure path.
-var scrubRemote = scrubRemoteCredentials
+var updateSavedRemotesFn = updateSavedRemotes
 
 // pullFetch runs one fetch. It is a seam: replacing it lets a test inject an
 // error that carries a credential, which is how the single redaction point at
@@ -475,51 +707,55 @@ func (p *Puller) pull(ctx context.Context, repoURL, branch, destPath string) (_ 
 		return false, fmt.Errorf("gitops: head %s: %w: %w", destPath, errLocalRepoUnusable, err)
 	}
 
-	// Clones made by older versions (or by another process) may have
-	// credentials persisted in the remote URL. Scrub them only when other
-	// credentials are configured: otherwise they are the only way to fetch,
-	// and removing them would leave every later pull failing on authentication
-	// while the existing checkout keeps serving stale content. go-git errors
-	// are redacted either way.
 	cleanURL, auth := p.resolveRemote(repoURL)
-	if auth == nil {
-		if hasPersistedCredentials(repo) {
-			p.persistedCredsWarn.Do(func() {
-				p.logger.Warn("git credentials are stored in .git/config and no other git auth is configured; "+
-					"set BLOGFLOW_GIT_TOKEN (or embed them in the repo URL) so they can be removed from disk",
-					"dest", destPath)
-			})
-		}
-	} else if scrubbed, err := scrubRemote(repo); err != nil {
-		// Not fatal: fetch below uses auth resolved from repoURL, and any
-		// resulting error is redacted. Failing here would stop content sync
-		// for repos whose .git/config is not writable (e.g. read-only volume).
-		// Warn once: this runs on every pull and the cause (a read-only
-		// .git/config) does not go away between pulls.
-		p.scrubWarn.Do(func() {
-			p.logger.Warn("could not remove credentials persisted in .git/config",
-				"dest", destPath, "error", redactError(err))
+
+	// One decision, taken before anything is written: a write would destroy the
+	// evidence the warnings are about.
+	savedURL, _ := persistedOriginURL(repo)
+	plan := planSavedRemote(savedURL, cleanURL, auth != nil)
+
+	// Warnings first, and none of them claims that anything was removed or
+	// updated: the write has not happened yet.
+	if plan.warnStored {
+		p.persistedCredsWarn.Do(func() {
+			// Origin only. A credential saved on another remote is never used,
+			// because nothing fetches from another remote.
+			p.logger.Warn("git credentials are stored in .git/config and no other git auth is configured; "+
+				"set BLOGFLOW_GIT_TOKEN (or embed them in the repo URL) so they can be removed from disk",
+				"dest", destPath)
 		})
-	} else if scrubbed {
-		p.logger.Info("removed credentials persisted in .git/config remote URL", "dest", destPath)
+	}
+	if plan.warnIgnored {
+		p.persistedPlaintextWarn.Do(func() {
+			msg := "ignoring credentials saved in .git/config for an unencrypted repository; " +
+				"fetching from the configured URL without them — if the server requires them, " +
+				"switch the repository URL to https:// or ssh://"
+			if plan.adviseReplace {
+				msg += " " + savedReplaceAdvice
+			}
+			p.logger.Warn(msg, "dest", destPath, "repo", SanitizeURL(cleanURL))
+		})
+	}
+	if plan.warnMoved {
+		// The saved URL with its userinfo stripped: after an origin rewrite it
+		// equals the configured URL, and naming the same URL twice would be
+		// useless. The stripped form is also what the dedupe key compares.
+		stripped, _ := splitHTTPCredentials(savedURL)
+		p.warnRemoteOverride(destPath, stripped, cleanURL, plan.adviseToken,
+			plan.adviseReplace && !plan.warnIgnored)
 	}
 
-	// The configured URL always wins: when it differs from the URL the checkout
-	// was cloned from, fetch from it so a moved repository is adopted on the
-	// next sync instead of pulling from a remote that no longer exists. The
-	// override carries the configured (cleaned) URL and the configured auth
-	// only — credentials left in .git/config are never forwarded elsewhere.
-	var overrideURL string
-	if persisted, ok := persistedOriginURL(repo); ok && remoteURLDiffers(persisted, cleanURL) {
-		overrideURL = cleanURL
-		span.SetAttributes(attribute.Bool("gitops.remote_override", true))
-		p.warnRemoteOverride(destPath, persisted, cleanURL, auth == nil && hasPersistedCredentials(repo))
-	}
+	// The write happens before the fetch, so a failed fetch still leaves a safe
+	// origin behind: a rollback to an older version fetches from that origin.
+	p.writeSavedRemotes(repo, plan, destPath)
 
 	// Use FetchContext + hard reset instead of PullContext so we can set
 	// Tags: NoTags — PullOptions does not expose a Tags field.
+	if plan.warnMoved {
+		span.SetAttributes(attribute.Bool("gitops.remote_override", true))
+	}
 	fetchErr := pullFetch(repo, ctx, &git.FetchOptions{
-		RemoteURL: overrideURL,
+		RemoteURL: plan.fetchURL,
 		Auth:      auth,
 		Depth:     p.depth,
 		Tags:      git.NoTags,
@@ -941,11 +1177,11 @@ func remoteURLDiffers(persisted, configured string) bool {
 
 // warnRemoteOverride logs once per URL pair that the configured URL is being
 // fetched instead of the persisted one. Callers hold p.mu.
-func (p *Puller) warnRemoteOverride(destPath, persisted, configured string, persistedCredsUnused bool) {
-	// The key is built from the raw URLs, held in memory and never logged. It has
-	// to tell two credentialed remotes apart: routing it through SanitizeURL would
-	// collapse "https://a:pw1@h/r" and "https://a:pw2@h/r" into one key, and the
-	// second switch would go unreported.
+func (p *Puller) warnRemoteOverride(destPath, persisted, configured string, persistedCredsUnused, replaceAdvice bool) {
+	// The key is built from the arguments as given, held in memory and never
+	// logged. pull() hands this function the saved URL with its userinfo stripped,
+	// so a scrub or a rotation of the saved credential does not produce a second
+	// warning for the same pair of remotes.
 	key := persisted + "\x00" + configured
 	if p.remoteOverrideWarned[key] {
 		return
@@ -960,12 +1196,14 @@ func (p *Puller) warnRemoteOverride(destPath, persisted, configured string, pers
 		"configured", SanitizeURL(configured),
 		"persisted", SanitizeURL(persisted),
 	}
+	msg := "sync.repo no longer matches the URL this checkout was cloned from; fetching from the configured URL"
 	if persistedCredsUnused {
-		p.logger.Warn("sync.repo no longer matches the URL this checkout was cloned from; fetching from the configured URL. "+
-			"Credentials stored only in .git/config are NOT sent to it — set BLOGFLOW_GIT_TOKEN or an SSH key for the new remote", args...)
-		return
+		msg += ". Credentials stored only in .git/config are NOT sent to it — set BLOGFLOW_GIT_TOKEN or an SSH key for the new remote"
 	}
-	p.logger.Warn("sync.repo no longer matches the URL this checkout was cloned from; fetching from the configured URL", args...)
+	if replaceAdvice {
+		msg += ". " + savedReplaceAdvice
+	}
+	p.logger.Warn(msg, args...)
 }
 
 // isNoSpace reports whether err is a wrapped ENOSPC from the filesystem.
