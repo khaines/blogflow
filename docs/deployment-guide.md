@@ -23,6 +23,7 @@ description: "How to deploy BlogFlow: local dev, K8s sidecar, K8s webhook, Docke
 - [Helm Chart Installation](#helm-chart-installation)
 - [Server timeout rules](#server-timeout-rules)
 - [Static asset rules](#static-asset-rules)
+- [Content-Security-Policy rules](#content-security-policy-rules)
 - [Metrics exposure rules](#metrics-exposure-rules)
 - [Authentication Reference](#authentication-reference)
 - [Environment Variable Reference](#environment-variable-reference)
@@ -1998,6 +1999,156 @@ Purge the whole CDN cache again after you return to the new version.
 
 ---
 
+## Content-Security-Policy rules
+
+BlogFlow sends a `Content-Security-Policy` header, which tells the browser what a page may
+load. You can change three lists:
+
+| Setting | Environment variable | Default | What it allows |
+|---|---|---|---|
+| `server.csp.img_src` | `BLOGFLOW_SERVER_CSP_IMG_SRC` | `'self',https:,data:` | Images |
+| `server.csp.font_src` | `BLOGFLOW_SERVER_CSP_FONT_SRC` | `'self',https:` | Fonts |
+| `server.csp.style_src` | `BLOGFLOW_SERVER_CSP_STYLE_SRC` | `'self'` | CSS files. Add `'unsafe-inline'` to allow inline styles |
+
+Pages with a Mermaid diagram and a `static:` homepage always allow inline styles.
+[Theme development](theme-development.md#content-security-policy) shows the whole policy.
+
+**If you still run v0.5.0 or older**, go to "Upgrading from v0.5.0 or older" below before
+you change a setting or restart BlogFlow.
+
+**What third-party images, fonts and embeds send to others**
+
+When a page uses an image, font, stylesheet, script or embed from another host, the
+visitor's browser contacts that host directly. The host receives the visitor's IP address,
+browser details and normally your site's address, and it may set or read cookies. Name
+these hosts in your privacy notice, and check whether you need the visitor's consent
+first. The default theme uses no other hosts, but your posts or a custom theme can.
+
+By default, images and fonts can come from any `https` host. To allow only your own site,
+set these variables and restart BlogFlow:
+
+```yaml
+env:
+  - name: BLOGFLOW_SERVER_CSP_IMG_SRC
+    value: "'self',data:"
+  - name: BLOGFLOW_SERVER_CSP_FONT_SRC
+    value: "'self'"
+```
+
+In a shell, write `export BLOGFLOW_SERVER_CSP_IMG_SRC="'self',data:"`. Add each host that
+you still need, such as `https://images.example.com`. If you added hosts to `style_src`,
+remove them too. In a custom theme, also delete `<link rel="preconnect">` and
+`<link rel="dns-prefetch">` tags, because the policy does not stop them.
+
+A `static:` homepage can still load scripts, stylesheets, embeds and media from any `https`
+host, and its scripts can send data to any `https` host. To stop that, remove them from the
+HTML file. If you need consent for an embed, load it only after the visitor agrees.
+
+The single quotes in `'self'` are part of the value, so keep both kinds of quotes.
+[Allowing other hosts](theme-development.md#allowing-other-hosts) has all the rules for
+the values.
+
+Prefer the variables: v0.5.0 and older ignore them, but do not start with `server.csp` in
+`site.yaml`. `deploy/azure` and the deployments listed in
+[Server timeout rules](#server-timeout-rules) do not read `site.yaml` and need them. The
+Helm chart and the `examples/k8s` manifests install BlogFlow 0.1.0 unless you change the
+image, and that version ignores the variables without an error.
+
+BlogFlow does not start if a list breaks those rules. The error names the setting or the
+variable. [Server timeout rules](#server-timeout-rules)
+says what happens then on each platform.
+
+**Changing a list**
+
+Restart BlogFlow after the change, and check the values in this log line:
+
+```
+level=INFO msg="content security policy" img_src="'self' data:" font_src='self' style_src='self' upgrade_insecure_requests=true
+```
+
+The line also has a `hint` while `img_src` or `font_src` allows any host. A content sync
+does not apply a change. It logs a WARN, `Content-Security-Policy change ignored until restart`.
+
+**Upgrading from v0.5.0 or older**
+
+Before you stop, restart or upgrade BlogFlow, first read "Upgrading from v0.5.0 or older"
+in [Metrics exposure rules](#metrics-exposure-rules), which says what to check and save
+before a restart. Then check your site while the old version is still running:
+
+1. In a clone of your theme repository, and of your content repository, run:
+
+   ```bash
+   echo "files searched: $(find . -type f \( -name '*.html' -o -name '*.js' -o -name '*.svg' \) | wc -l)"
+   grep -rlEi --include='*.html' --include='*.js' --include='*.svg' \
+     '<style|(^|[^[:alnum:]_-])style[[:space:]]*=|(createElement|setAttribute)\(.style' .
+   ```
+
+   The first line shows how many files were searched. If it is 0, or lower than you expect,
+   nothing is proven: go to the right directory and run it again. The lines after it name
+   the files that may use inline styles. If there are none, the search found none in those
+   files, but still do steps 2 and 3. Ignore `mermaid.min.js` and the file of a `static:`
+   homepage. An SVG file matters only if people open it directly, or if a `static:` homepage
+   shows it in a frame.
+2. Go through the table below.
+3. Start the new version on a test machine with a copy of your theme, content and
+   `site.yaml` and the same arguments, but without the git credential. Also set
+   `BLOGFLOW_SERVER_TLS_TERMINATED=false` and `BLOGFLOW_SITE_BASE_URL` to the `http://`
+   address that you open, or the page can load without its CSS. Open the homepage, a post and a page with a
+   table, and look for `Content Security Policy` in the browser console. If your current
+   site shows the same message, the upgrade does not cause it. To test pop-ups, open the
+   site at `http://localhost`: at other `http://` addresses, browsers ignore the header
+   that can break them, so the test proves nothing.
+
+These things work on v0.5.0 and **break with the upgrade**:
+
+| You have | After the upgrade | What to do |
+|---|---|---|
+| A theme with inline styles (`<style>` or `style="..."`) | The browser ignores them | Move them to a file in `static/css/`, which also works on v0.5.0. Or set `BLOGFLOW_SERVER_CSP_STYLE_SRC` to `'self','unsafe-inline'` together with the version |
+| A theme that has its own `main.css`, or whose pages do not load `/static/css/main.css`, and tables with centered or right-aligned columns | The columns are left-aligned | Add the [table alignment rules](theme-development.md#table-alignment) to the theme's CSS. You can do this first |
+| A `static:` homepage | It had no policy, and now has one. Scripts and styles written in the page still work, and so does most content from `https://` addresses. Other things can stop working, for example files from `http://` addresses on other sites, `data:` fonts, scripts that use `eval`, `<object>` and `<embed>`, and some sign-in and payment pop-ups | Read [Static homepages](theme-development.md#static-homepages), which says what the page can use. Then test it as in step 3. Also send its forms and use its pop-ups, because a lost pop-up connection shows no error |
+| An HTML or SVG file under `/static/` that people open directly, or that a `static:` homepage shows in a frame | Its inline styles are ignored. An SVG shown with `<img>` is not affected | Same as the first row |
+| Another site, or a second host name of your own, that loads images, scripts or stylesheets from BlogFlow | The browser blocks them | On your own pages, use addresses that start with `/static/`. Otherwise have your proxy or CDN remove `Cross-Origin-Resource-Policy` from those files |
+| A theme page that opens another site's login or payment window and waits for its answer | The answer does not arrive | Have your proxy remove `Cross-Origin-Opener-Policy` from that page, and from every page of your blog that the window shows |
+| `site.base_url` starts with `https://`, or `server.tls_terminated` is `true`, and someone opens the site over plain `http://`, for example at an IP address or a node port | The page can load without its CSS, scripts and images. In Safari this also affects `http://localhost` | Use the `https://` address. For a preview, set both variables as in step 3 |
+
+These things are **already blocked on v0.5.0** on pages with a theme, and the upgrade does
+not change that: inline scripts, `onclick=` and similar attributes, scripts and stylesheets
+from other hosts, `<iframe>`, `<video>` and `<audio>`. Versions before v0.4.0 also block
+inline styles, so the first table row does not apply to them.
+
+If your theme copied `base.html`, delete its
+`<meta http-equiv="Content-Security-Policy" ...>` tag, before or after the upgrade. The
+browser applies the tag and the header together, so a source that you add to a list can
+stay blocked. The same is true for a policy that your proxy adds.
+
+After the upgrade, check the log line above. When no old version is running, purge the
+**whole** CDN cache. Otherwise an old `main.css` can leave table columns left-aligned.
+
+**Rolling back to v0.5.0 or older**
+
+v0.5.0 does not know `server.csp` and sends its own policy. The variables have no effect,
+and there is no error. After the rollback:
+
+- Pages can load images and fonts from any `https` host again, also if you narrowed the
+  lists.
+- On pages with a theme, other sources that you added are blocked. v0.5.0 allows
+  stylesheets only from your own site, fonts from your own site and `https` hosts, and
+  images from your own site, `https` hosts and `data:`.
+- A `static:` homepage has no Content-Security-Policy.
+- Inline styles are allowed on every theme page.
+- `Cross-Origin-Opener-Policy`, `Cross-Origin-Resource-Policy` and
+  `upgrade-insecure-requests` are gone.
+
+**Before you roll back**, follow the rollback steps in
+[Repository URL rules](#repository-url-rules), in their order. They say how to keep other
+hosts blocked, what to do about sources that you added, and when to remove `server.csp`
+from `site.yaml`, because v0.5.0 does not start with it.
+
+After the rollback, purge the whole CDN cache. Otherwise table columns in cached pages can
+be left-aligned.
+
+---
+
 ## Metrics exposure rules
 
 `/metrics` shows how often each post, page and tag was viewed, request counts and
@@ -2330,17 +2481,56 @@ rollout will not start.
 
 **Rolling back to v0.5.0 or older**
 
-Before every rollback, do all four, in this order:
+Before every rollback, do all six, in this order:
 
 - **Remove hidden files.** Do step 1 under "Rolling back to v0.5.0 or older" in
   [Static asset rules](#static-asset-rules), if you have not done it yet, and then
   continue here: those versions publish hidden files again.
-- **Remove two keys from `site.yaml`.** Remove `sync.allow_insecure_repo` and
-  `server.metrics_public` if they are there, whatever their value. Those versions exit
-  with `field allow_insecure_repo not found` or `field metrics_public not found`.
-  `kubectl rollout undo` does not do this for you, because it does not restore
-  ConfigMaps. The environment variables for both can stay, because those versions ignore
-  them. For v0.5.0, these two keys are the only ones. Versions before v0.5.0 also exit on
+
+- **Replace files that the old version blocks.** Do this only if you added sources to
+  `server.csp` or its variables. On pages with a theme, those versions block stylesheets
+  from other hosts, fonts that are not from your own site or an `https` host, and images
+  that are not from your own site, an `https` host or `data:`. No added header can allow
+  them. Copy the files that you need to `static/` in your theme or content repository and
+  link to them there. This works in the new version too.
+
+- **Keep other hosts blocked.** Do this only if you narrowed `img_src` or `font_src` under
+  `server.csp`, or their variables. Those versions ignore the lists, so other hosts can see
+  your visitors' IP addresses again. Have your proxy or CDN add a second header with your
+  lists to every page now, for example
+  `Content-Security-Policy: img-src 'self' data:; font-src 'self'`. Put spaces between the
+  sources, not commas. Add it, and do not replace the header that BlogFlow sends: the
+  browser applies both. If you cannot add a header, put
+  `<meta http-equiv="Content-Security-Policy" content="img-src 'self' data:; font-src 'self'">`
+  first in the `<head>` of your theme's `base.html` and of a `static:` homepage. If you use
+  the default theme, remove the images of other hosts from your posts instead. When you
+  return to the new version, first set your lists again and check them in the startup log.
+  Then remove the header or the tag, because it also blocks sources that you add later.
+
+- **Keep `/metrics` private.** v0.5.0 serves it to everyone who can reach the site, unless
+  an ops port is set in the settings that it starts with. To keep the current settings
+  and change only the version, set the ops port in them now. To go back to old settings,
+  check that BlogFlow already listened on an ops port with them. In the v0.5.0 Helm
+  chart, `service.opsPort` alone did not do that. If you can do neither, or go back to a
+  version before v0.5.0, block `/metrics` at your proxy or ingress first. After the
+  rollback, check that `https://<your-site>/metrics` does not return `200`.
+
+- **Check the repository.** Check that it can be reached and that the credential works.
+  Set the credential with `BLOGFLOW_GIT_TOKEN` or `BLOGFLOW_GIT_SSH_KEY`, not in the URL.
+  v0.5.0 may delete the checkout when a fetch fails, and the site then has only the
+  embedded defaults until a clone succeeds.
+
+- **Remove three keys from `site.yaml`, last.** First read the rest of this section. Remove
+  the keys together with the version change, or just before you start the old version, and
+  do not restart the new version after it. Without the keys, the new version
+  uses the default lists, and it does not start if your repository URL needs
+  `sync.allow_insecure_repo`. Remove `sync.allow_insecure_repo`,
+  `server.metrics_public` and `server.csp`, with everything under it, if they are there,
+  whatever their value. Those versions exit with `field allow_insecure_repo not found`,
+  `field metrics_public not found` or `field csp not found`. `kubectl rollout undo` does not
+  do this for you, because it does not restore ConfigMaps. The environment variables for all
+  three can stay, because those versions ignore them. For v0.5.0, these three keys are the
+  only ones. Versions before v0.5.0 also exit on
   other settings and arguments that they do not know, such as `server.ops_port` and
   `search`, and name them in the error. Before you go back that far, start the old version
   on a test machine with a copy of your `site.yaml` and the same arguments, but without
@@ -2349,17 +2539,6 @@ Before every rollback, do all four, in this order:
   `sync.webhook.allowed_ips`. Make the same changes in the real settings together with
   the version. If your health probes use the ops port, point them to the main port in the
   same change.
-- **Keep `/metrics` private.** v0.5.0 serves it to everyone who can reach the site, unless
-  an ops port is set in the settings that it starts with. To keep the current settings
-  and change only the version, set the ops port in them now. To go back to old settings,
-  check that BlogFlow already listened on an ops port with them. In the v0.5.0 Helm
-  chart, `service.opsPort` alone did not do that. If you can do neither, or go back to a
-  version before v0.5.0, block `/metrics` at your proxy or ingress first. After the
-  rollback, check that `https://<your-site>/metrics` does not return `200`.
-- **Check the repository.** Check that it can be reached and that the credential works.
-  Set the credential with `BLOGFLOW_GIT_TOKEN` or `BLOGFLOW_GIT_SSH_KEY`, not in the URL.
-  v0.5.0 may delete the checkout when a fetch fails, and the site then has only the
-  embedded defaults until a clone succeeds.
 
 Then think of every repository URL that this deployment or its content volume has
 ever had, in `site.yaml`, `BLOGFLOW_SYNC_REPO`, `--content-repo`, or the `--repo`
@@ -2471,8 +2650,11 @@ and feed options, see the inline comments in the config examples above.
 | `BLOGFLOW_SERVER_PORT` | HTTP listen port | `8080` | All patterns |
 | `BLOGFLOW_SERVER_OPS_PORT` | Separate port for `/metrics` and health checks. See [Metrics exposure rules](#metrics-exposure-rules) | *(not set)* | All patterns |
 | `BLOGFLOW_SERVER_METRICS_PUBLIC` | Serve `/metrics` on the main port, to everyone who can reach the site | `false` | All patterns |
-| `BLOGFLOW_SERVER_TLS_TERMINATED` | Enable HSTS header | `false` | Production patterns |
+| `BLOGFLOW_SERVER_TLS_TERMINATED` | Enable the HSTS header and `upgrade-insecure-requests` (an `https://` `site.base_url` also turns on the second) | `false` | Production patterns |
 | `BLOGFLOW_SERVER_HSTS_MAX_AGE` | HSTS max-age in seconds | `63072000` | Production patterns |
+| `BLOGFLOW_SERVER_CSP_IMG_SRC` | Hosts that images may come from. See [Content-Security-Policy rules](#content-security-policy-rules) | `'self',https:,data:` | All patterns |
+| `BLOGFLOW_SERVER_CSP_FONT_SRC` | Hosts that fonts may come from. See [Content-Security-Policy rules](#content-security-policy-rules) | `'self',https:` | All patterns |
+| `BLOGFLOW_SERVER_CSP_STYLE_SRC` | Hosts that stylesheets may come from. See [Content-Security-Policy rules](#content-security-policy-rules) | `'self'` | All patterns |
 | `BLOGFLOW_SERVER_READ_TIMEOUT` | HTTP read timeout (Go duration, at least 1s) | `5s` | All patterns |
 | `BLOGFLOW_SERVER_WRITE_TIMEOUT` | HTTP write timeout (Go duration, at least 1s) | `10s` | All patterns |
 | `BLOGFLOW_SERVER_IDLE_TIMEOUT` | HTTP idle timeout (Go duration, at least 1s) | `120s` | All patterns |

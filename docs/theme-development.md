@@ -496,6 +496,25 @@ related classes:
 
 ---
 
+### Table Alignment
+
+A Markdown table can align its columns (`|:--|:-:|--:|`). BlogFlow marks each aligned
+cell with a class. If your theme has its own stylesheet, add these rules after your
+other table rules. Without them, the columns lose their alignment:
+
+```css
+.post-content .cell-align-left,   .page-content .cell-align-left   { text-align: left; }
+.post-content .cell-align-center, .page-content .cell-align-center { text-align: center; }
+.post-content .cell-align-right,  .page-content .cell-align-right  { text-align: right; }
+```
+
+If your templates use another wrapper than `.post-content` and `.page-content`, use its
+class instead. v0.5.0 ignores these rules, so you can add them before you upgrade.
+
+The class names `cell-align-left`, `cell-align-center` and `cell-align-right` are part of the theme contract. BlogFlow puts them on `<th>` and `<td>` when a Markdown table sets a column's alignment. A theme with its own stylesheet must define them. We will not rename them without a `[CHANGE]` entry in the changelog.
+
+---
+
 ## 8. Static Assets
 
 ### Serving Static Files
@@ -546,30 +565,182 @@ my-theme/
 
 ### Content-Security-Policy
 
-BlogFlow enforces a strict Content-Security-Policy via an **HTTP header** set
-in the server middleware (`internal/server/server.go`,
-`securityHeadersMiddleware`). The default policy is:
+A Content-Security-Policy (CSP) tells the browser what a page may load and run. The
+browser blocks everything else and writes an error to its developer console. BlogFlow
+logs nothing, so open your pages with the console visible when you test a theme.
 
-```
-default-src 'none'; script-src 'none'; object-src 'none';
-connect-src 'none'; style-src 'self'; img-src 'self' https: data:;
-font-src 'self' https:; base-uri 'self'; form-action 'self';
+BlogFlow sends the policy as an HTTP header. The only responses without it are the short
+404s on the main port for `/metrics`, when it is not public, and for the health
+endpoints, when `server.private_health` is on. A page that your theme renders gets:
+
+```text
+default-src 'none'; script-src 'self'; style-src 'self';
+img-src 'self' https: data:; font-src 'self' https:; connect-src 'none';
+object-src 'none'; base-uri 'self'; form-action 'self';
 frame-ancestors 'self'
 ```
 
-The `base.html` meta tag contains a similar CSP as **supplementary
-defense-in-depth**. However, when the HTTP header is present (which it always
-is when served by BlogFlow), browsers ignore the meta tag CSP entirely. The
-meta tag only matters if someone serves the HTML files through a different
-server that omits the header.
+If `site.base_url` starts with `https://` or `server.tls_terminated` is on, BlogFlow adds
+`upgrade-insecure-requests`. Browsers then load every `http://` file over `https://`. If
+you open such a site over plain `http://`, for example by its IP address, it can lose its
+styles and scripts.
 
-**To allow external resources** (CDN fonts, analytics scripts, etc.), you must
-modify the `securityHeadersMiddleware` in `internal/server/server.go` — editing
-the `base.html` meta tag alone has no effect.
+#### What this means for your theme
 
-> ⚠️ `frame-ancestors` **cannot** be set via a `<meta>` tag — the browser spec
-> forbids it. This directive is only effective in the HTTP header, which
-> BlogFlow already sets.
+| In your theme | Does it work? |
+|---|---|
+| CSS and JavaScript files under `static/` | Yes |
+| `<style>` blocks and `style="..."` attributes | No. Move the CSS to a file under `static/css/`, or [allow inline styles](#allowing-inline-styles) |
+| A script that adds a `<style>` element or a `style` attribute | No. Let it switch a class, or set a property such as `element.style.color`, which is allowed |
+| Code inside `<script>`, `onclick="..."` and similar attributes, `javascript:` links | No. Move the code to a file under `static/js/` |
+| A script from another host | No. Copy the file to `static/js/` |
+| A script that loads data, for example with `fetch` | No |
+| A stylesheet from another host, such as Google Fonts | Only if you [add the host](#allowing-other-hosts) to `style_src` |
+| Images and fonts from another host | Yes, over `https://` |
+| Fonts embedded as `data:` | Only if you add `data:` to `font_src` |
+| `<iframe>`, `<video>`, `<audio>`, a web app manifest | No. Link to the content instead |
+| A form that sends to another host | No |
+| A script that opens another site's sign-in or payment window and waits for its answer | No |
+
+Where the table gives no setting, there is none. v0.5.0 blocked the same things, except
+inline styles and the last row, which it allowed.
+
+A page with a Mermaid diagram also gets `'unsafe-inline'` in `style-src`, because Mermaid
+adds its styles in the browser. BlogFlow recognizes the diagram by
+`class="language-mermaid"` or `class="mermaid"`, with no other class in the attribute. The
+search page does not get this exception, so diagrams do not work there unless you
+[allow inline styles](#allowing-inline-styles) on every page.
+
+An HTML or SVG file under `/static/` gets the same policy as a theme page when you open it
+directly, or when a `static:` homepage shows it in a frame. Its inline styles then do not
+work. An SVG shown with `<img>` is not affected.
+
+#### Allowing other hosts
+
+| `site.yaml` | Environment variable | Default |
+|---|---|---|
+| `server.csp.img_src` | `BLOGFLOW_SERVER_CSP_IMG_SRC` | `'self'`, `https:`, `data:` |
+| `server.csp.font_src` | `BLOGFLOW_SERVER_CSP_FONT_SRC` | `'self'`, `https:` |
+| `server.csp.style_src` | `BLOGFLOW_SERVER_CSP_STYLE_SRC` | `'self'` |
+
+By default, a page can load images and fonts from any `https://` host, and those hosts
+see your readers' IP addresses. To limit that, allow only your own site and the hosts
+that you use:
+
+```bash
+export BLOGFLOW_SERVER_CSP_IMG_SRC="'self',data:,https://images.example.com"
+export BLOGFLOW_SERVER_CSP_FONT_SRC="'self'"
+```
+
+Prefer the variables. v0.5.0 and older ignore them, but do not start with `server.csp` in
+`site.yaml`, so you must remove that key before a rollback. The same lists in `site.yaml`:
+
+```yaml
+server:
+  csp:
+    img_src: ["'self'", "data:", "https://images.example.com"]
+    font_src: ["'self'"]
+```
+
+- A list replaces the default. Keep `'self'` in it, or your own files are blocked.
+- `'self'`, `'none'` and `'unsafe-inline'` need their single quotes. Put double quotes
+  around the value, as above, because YAML and shells otherwise remove them.
+- To allow no images or no fonts at all, use only `'none'`. An empty list is an error.
+- The schemes are `https:`, `http:`, `data:` and `blob:`, with the colon.
+- A host can start with `*.`. `https://*.example.com` allows all subdomains, but not
+  `example.com` itself. A host cannot contain `_`.
+- A path that ends with `/` allows everything in that folder. Any other path allows one
+  file. `*` does not work in a path.
+- Hashes and nonces are not supported.
+- A list can have 32 sources of up to 256 bytes each. All lists together can have 1536
+  bytes, because reverse proxies limit the size of response headers.
+
+BlogFlow does not start with a value that breaks these rules, and the error says what to
+change. It reads the lists only at startup, so restart it after a change. If a content
+sync reloads a changed `site.yaml`, BlogFlow logs
+`Content-Security-Policy change ignored until restart`. See
+[Content-Security-Policy rules](deployment-guide.md#content-security-policy-rules) before
+you restart or upgrade v0.5.0 or older.
+
+#### Allowing inline styles
+
+If you cannot move your theme's inline styles to a file, allow them on every page:
+
+```bash
+export BLOGFLOW_SERVER_CSP_STYLE_SRC="'self','unsafe-inline'"
+```
+
+This allows every inline style on every page, not only the ones in your theme. Inline
+scripts stay blocked.
+
+#### Themes with a CSP `<meta>` tag
+
+Older default themes had a `<meta http-equiv="Content-Security-Policy">` tag in
+`base.html`. If your theme was copied from one, delete the tag. Browsers apply it in
+addition to the header, so it cannot allow anything, but it can block a host that you add
+to `server.csp`. A tag with `script-src 'none'` also stops Mermaid diagrams.
+
+#### Static homepages
+
+`site.homepage: "static:<path>"` shows your own HTML file without the theme. It gets a
+more open policy:
+
+```text
+default-src 'self' https: data: blob:;
+script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https: data: blob:;
+style-src <style_src> 'unsafe-inline' https: data: blob:; img-src <img_src>;
+font-src <font_src>; connect-src 'self' https: wss: data: blob:;
+object-src 'none'; base-uri 'self'; form-action 'self' https: mailto:;
+frame-ancestors 'self'
+```
+
+The page can use:
+
+- scripts and styles written in the page itself
+- your own files. An HTML or SVG file that the page shows in a frame keeps
+  [the policy of a theme page](#what-this-means-for-your-theme)
+- anything from `https://` addresses, and `wss://` connections
+- content in `data:` and `blob:` addresses
+- forms that send to your own site, to an `https://` address or to `mailto:`
+
+Images and fonts are different: they follow `img_src` and `font_src`. A `blob:` image or a
+`data:` font, for example, must be in the list. These lists apply to every page of your
+site.
+
+The browser blocks everything else. Examples are `http://` addresses on other sites, also
+after a redirect from `https://`, scripts that use `eval`, a `<base>` tag that points to
+another site, and `<object>` and `<embed>`, even with your own files. The standard build of Alpine.js uses `eval`, so use its CSP
+build. To allow stylesheets, images or fonts from an `http://` address, add the address to
+`style_src`, `img_src` or `font_src`. For everything else there is no setting. If the policy contains `upgrade-insecure-requests`, the
+browser uses `https://` instead of `http://` for every file, and does not try `http://` if
+that fails.
+
+Two more things can stop working, and they do not show a policy error in the console:
+
+- **Pop-ups.** A sign-in or payment pop-up works if the other site sends the answer from its
+  own page. A pop-up loses its connection to this homepage when it shows anything on your
+  blog other than this homepage, or when it moves between your blog and another site, in
+  either direction. Many sign-in pop-ups do that at the end, when they return to your blog.
+  To keep the connection, have your proxy remove the `Cross-Origin-Opener-Policy` header
+  from this homepage and from every page of your blog that the pop-up shows.
+- **Sandboxed frames.** An `<iframe>` with `sandbox`, but without `allow-same-origin`,
+  cannot load images, scripts or styles from your own site.
+
+Before you upgrade from v0.5.0 or older, which sent no policy for this page,
+[test it with the new version](deployment-guide.md#content-security-policy-rules). Send its
+forms and use its pop-ups too.
+
+The third parties that you embed can see your readers' IP addresses and can set cookies,
+and narrowing the lists does not change that. See
+[what other hosts receive](deployment-guide.md#content-security-policy-rules). To make the
+policy of this page stricter, put your own `<meta http-equiv="Content-Security-Policy">`
+tag in the file: the browser applies both.
+
+#### Using your files on another site
+
+Browsers do not let another site load images, scripts or stylesheets directly from yours. This
+includes another host name of your own, such as a CDN host. Use the site's own host name,
+or have your proxy or CDN change the `Cross-Origin-Resource-Policy` header.
 
 ---
 

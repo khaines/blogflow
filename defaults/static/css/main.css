@@ -294,6 +294,15 @@ main {
     text-align: left;
 }
 
+/* Column alignment from a Markdown table (|:--|:-:|--:|). The renderer puts one
+   of these classes on the cell instead of a style attribute, because the
+   Content-Security-Policy allows no inline styles. Two classes win over the
+   `text-align: left` above. A theme with its own stylesheet must define them;
+   see docs/theme-development.md#table-alignment. */
+.post-content .cell-align-left,   .page-content .cell-align-left   { text-align: left; }
+.post-content .cell-align-center, .page-content .cell-align-center { text-align: center; }
+.post-content .cell-align-right,  .page-content .cell-align-right  { text-align: right; }
+
 .post-content th,
 .page-content th {
     background: var(--bg-secondary);

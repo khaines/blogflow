@@ -76,6 +76,17 @@ server:
                               # directly, so liveness/readiness keep working while the
                               # public internet cannot reach or flood these endpoints.
                               # Override: BLOGFLOW_SERVER_PRIVATE_HEALTH
+  # csp:                      # Where pages may load files from. These are the defaults.
+  #   img_src: ["'self'", "https:", "data:"]
+  #   font_src: ["'self'", "https:"]
+  #   style_src: ["'self'"]
+                              # Keep both pairs of quotes. To limit which hosts images
+                              # and fonts can come from, remove "https:" and add the
+                              # hosts that you use.
+                              # Restart BlogFlow after a change.
+                              # BlogFlow v0.5.0 and older do not start with this key.
+                              # Override: BLOGFLOW_SERVER_CSP_IMG_SRC, _FONT_SRC and
+                              # _STYLE_SRC (preferred, comma-separated)
   read_timeout: "5s"          # Max time to read request (Go duration, min 1s)
   write_timeout: "10s"        # Max time to write response (min 1s)
   idle_timeout: "120s"        # Max time for idle keep-alive connections (min 1s)

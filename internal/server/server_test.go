@@ -466,19 +466,105 @@ func TestCSPHeader(t *testing.T) {
 		"default-src 'none'",
 		"script-src 'self'",
 		"style-src 'self'",
+		"img-src 'self' https: data:",
+		"font-src 'self' https:",
+		"connect-src 'none'",
 		"frame-ancestors 'self'",
 		"object-src 'none'",
+		"base-uri 'self'",
+		"form-action 'self'",
 	}
 	for _, directive := range required {
 		if !strings.Contains(csp, directive) {
 			t.Errorf("CSP missing %q: %s", directive, csp)
 		}
 	}
-	if strings.Contains(csp, "script-src") && strings.Contains(csp, "script-src 'self' 'unsafe-inline'") {
+	if strings.Contains(csp, "script-src 'self' 'unsafe-inline'") {
 		t.Errorf("CSP script-src must not contain 'unsafe-inline': %s", csp)
 	}
-	if !strings.Contains(csp, "style-src 'self' 'unsafe-inline'") {
-		t.Errorf("CSP style-src must allow 'unsafe-inline' for Mermaid SVG styles: %s", csp)
+	// The default theme ships its CSS in /static/css/main.css, so themed pages
+	// must not need inline styles. Pages that render Mermaid upgrade this
+	// per-response (see handlers.renderTemplate).
+	if strings.Contains(csp, "'unsafe-inline'") {
+		t.Errorf("CSP must not allow 'unsafe-inline' by default: %s", csp)
+	}
+	// Plain-HTTP dev deployments must not upgrade same-origin subresources to
+	// https:// — that would break every asset.
+	if strings.Contains(csp, "upgrade-insecure-requests") {
+		t.Errorf("CSP must not upgrade insecure requests when not on TLS: %s", csp)
+	}
+}
+
+func TestCSPHeader_UpgradeInsecureRequestsWhenTLSTerminated(t *testing.T) {
+	cfg := defaultTestConfig()
+	cfg.Server.TLSTerminated = true
+
+	s := New(cfg, slog.Default())
+	s.RegisterRoutes(testRouteOptions())
+
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	rec := httptest.NewRecorder()
+	s.httpServer.Handler.ServeHTTP(rec, req)
+
+	if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "upgrade-insecure-requests") {
+		t.Errorf("CSP missing upgrade-insecure-requests on TLS-terminated site: %s", csp)
+	}
+}
+
+func TestCSPHeader_UpgradeInsecureRequestsWhenHTTPSBaseURL(t *testing.T) {
+	cfg := defaultTestConfig()
+	cfg.Site.BaseURL = "https://blog.example.com"
+
+	s := New(cfg, slog.Default())
+	s.RegisterRoutes(testRouteOptions())
+
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	rec := httptest.NewRecorder()
+	s.httpServer.Handler.ServeHTTP(rec, req)
+
+	if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "upgrade-insecure-requests") {
+		t.Errorf("CSP missing upgrade-insecure-requests for https base_url: %s", csp)
+	}
+}
+
+func TestCSPHeader_ConfigurableHosts(t *testing.T) {
+	cfg := defaultTestConfig()
+	cfg.Server.CSP.ImgSrc = []string{"'self'", "data:", "https://images.example.com"}
+	cfg.Server.CSP.FontSrc = []string{"'self'"}
+
+	s := New(cfg, slog.Default())
+	s.RegisterRoutes(testRouteOptions())
+
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	rec := httptest.NewRecorder()
+	s.httpServer.Handler.ServeHTTP(rec, req)
+
+	cspHeader := rec.Header().Get("Content-Security-Policy")
+	for _, want := range []string{"img-src 'self' data: https://images.example.com", "font-src 'self'"} {
+		if !strings.Contains(cspHeader, want) {
+			t.Errorf("CSP missing %q: %s", want, cspHeader)
+		}
+	}
+	// The tightened list must replace, not extend, the permissive default.
+	if strings.Contains(cspHeader, "font-src 'self' https:") {
+		t.Errorf("font-src should not allow any https host when configured: %s", cspHeader)
+	}
+}
+
+func TestCrossOriginIsolationHeaders(t *testing.T) {
+	s := newTestServer(t)
+
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	rec := httptest.NewRecorder()
+	s.httpServer.Handler.ServeHTTP(rec, req)
+
+	for key, want := range map[string]string{
+		"Cross-Origin-Opener-Policy":   "same-origin",
+		"Cross-Origin-Resource-Policy": "same-origin",
+	} {
+		if got := rec.Header().Get(key); got != want {
+			t.Errorf("%s = %q, want %q", key, got, want)
+		}
 	}
 }
 

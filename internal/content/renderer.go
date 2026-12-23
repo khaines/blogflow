@@ -84,6 +84,7 @@ func NewRenderer(opts ...Option) *Renderer {
 			parser.WithAutoHeadingID(),
 			parser.WithASTTransformers(
 				util.Prioritized(&linkSanitizer{}, 0),
+				util.Prioritized(&tableAlignClasses{}, 100),
 			),
 		),
 		goldmark.WithRendererOptions(rendererOpts...),

@@ -3,8 +3,7 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta http-equiv="Content-Security-Policy"
-          content="default-src 'none'; script-src 'self'; object-src 'none'; connect-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; font-src 'self' https:; base-uri 'self'; form-action 'self'">
+    {{/* The server sends the Content-Security-Policy as an HTTP header. Do not repeat it in a <meta> tag: browsers apply both, so a copy here can only block more. Change it with server.csp. */}}
     <title>{{block "title" .}}{{.Site.Title}}{{end}}</title>
     <meta name="description" content="{{block "meta_description" .}}{{.Site.Description}}{{end}}">
     <meta property="og:title" content="{{block "og_title" .}}{{.Site.Title}}{{end}}">

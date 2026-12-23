@@ -15,6 +15,7 @@ import (
 
 	"github.com/khaines/blogflow/internal/config"
 	"github.com/khaines/blogflow/internal/content"
+	"github.com/khaines/blogflow/internal/csp"
 	"github.com/khaines/blogflow/internal/overlayfs"
 	"github.com/khaines/blogflow/internal/search"
 	"github.com/khaines/blogflow/internal/theme"
@@ -65,11 +66,29 @@ type Deps struct {
 	// can change the answer, and the reason for the refusal is then worth
 	// repeating once.
 	staticHomeWarned atomic.Bool
+
+	// inlineCSP and staticCSP are the two policies that replace the middleware's
+	// strict one: pages with a Mermaid diagram, and a static: homepage. They are
+	// built once, from the startup configuration, because the policy is fixed at
+	// startup (server.csp.*, site.base_url, server.tls_terminated). SetConfig
+	// does not touch them: a reload that would change the policy logs a warning
+	// in cmd/blogflow and a restart applies it. Both are plain strings, so a
+	// request never rebuilds or joins a policy.
+	inlineCSP string
+	staticCSP string
 }
 
 // NewDeps creates a Deps with the given dependencies.
+//
+// The two policy strings are built here, once, from cfg. A nil cfg yields the
+// default configuration, so the strings are never empty: a header that a handler
+// sets is always a complete policy.
 func NewDeps(cfg *config.Config, idx *content.Index, themeEngine *theme.Engine) *Deps {
-	d := &Deps{Theme: themeEngine}
+	d := &Deps{
+		Theme:     themeEngine,
+		inlineCSP: csp.Policy(cfg, csp.InlineStyles),
+		staticCSP: csp.Policy(cfg, csp.StaticPage),
+	}
 	d.config.Store(cfg)
 	d.snap.Store(&SiteSnapshot{Generation: 0, Content: idx})
 	return d
@@ -80,6 +99,11 @@ func (d *Deps) LoadConfig() *config.Config { return d.config.Load() }
 
 // SetConfig atomically replaces the config and clears the cached static
 // homepage so a changed homepage path takes effect immediately.
+//
+// The policy strings are deliberately not rebuilt: the Content-Security-Policy
+// is fixed at startup for every response shape, so a reload cannot leave one
+// page class on an old policy and another on a new one. cmd/blogflow logs a
+// warning when a reload would have changed it.
 func (d *Deps) SetConfig(cfg *config.Config) {
 	d.config.Store(cfg)
 	d.staticHTML.Store(nil)         // invalidate; homepage path may have changed
@@ -236,7 +260,7 @@ func HomeHandler(deps *Deps) http.HandlerFunc {
 // index is replaced (content sync).
 func serveStaticHome(w http.ResponseWriter, r *http.Request, deps *Deps, hp string, fallback http.HandlerFunc) {
 	if cached := deps.staticHTML.Load(); cached != nil {
-		w.Header().Del("Content-Security-Policy")
+		setStaticHomeHeaders(w, deps)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write(*cached)
 		return
@@ -274,11 +298,35 @@ func serveStaticHome(w http.ResponseWriter, r *http.Request, deps *Deps, hp stri
 
 	deps.staticHTML.Store(&data)
 
-	// Static homepage pages manage their own CSP via <meta> tags or inline
-	// styles. Remove the server-set CSP so it does not block inline content.
-	w.Header().Del("Content-Security-Policy")
+	setStaticHomeHeaders(w, deps)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write(data)
+}
+
+// setStaticHomeHeaders replaces the strict default policy with the relaxed one a
+// static homepage needs. Such a page is hand-written operator HTML that may
+// carry its own inline <style>/<script>, load its own files from /static/, and
+// use anything from an https:, data: or blob: address, so the strict theme
+// policy (which allows no inline scripts or styles and little from other
+// addresses) would break it. The relaxed policy still
+// forbids plugins/objects, <base> rewriting and cross-origin framing, and keeps
+// the configurable img-src and font-src lists, which every page of the site
+// shares. Its form-action allows 'self', https: and mailto:, so a form may post
+// to another site over https or open a mail client; only an http:// target
+// elsewhere is blocked.
+func setStaticHomeHeaders(w http.ResponseWriter, deps *Deps) {
+	w.Header().Set("Content-Security-Policy", deps.staticCSP)
+	// A hand-written landing page may have a sign-in or payment button that
+	// opens the provider's window and waits for its answer, so the pop-up has to
+	// keep its reference to this page. Measured in Chrome: a pop-up keeps that
+	// reference while it stays on the other site, or shows only this homepage.
+	// It loses it when it shows anything else on this blog, or when it moves
+	// between this blog and another site, in either direction. With
+	// Cross-Origin-Opener-Policy: same-origin (the floor every other response
+	// carries) a pop-up that stays on the other site loses it too.
+	// same-origin-allow-popups avoids that, and still isolates this page from
+	// other sites that open it. It is set here and nowhere else.
+	w.Header().Set("Cross-Origin-Opener-Policy", "same-origin-allow-popups")
 }
 
 // PostsListHandler returns a handler for /posts (paginated post list).
@@ -575,9 +623,28 @@ func renderTemplate(w http.ResponseWriter, r *http.Request, deps *Deps, name str
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
+	// Only pages that actually contain a Mermaid diagram need inline styles:
+	// mermaid.js writes the diagram's CSS into a <style> element while it draws,
+	// in the browser, so the rule text does not exist when the header is sent and
+	// its hash cannot be known in advance. A nonce would have to match a value
+	// that changes with every response, and BlogFlow sends none. Every other page
+	// keeps the strict policy from securityHeadersMiddleware.
+	if hasMermaidDiagram(buf.Bytes()) {
+		w.Header().Set("Content-Security-Policy", deps.inlineCSP)
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(statusCode)
 	_, _ = buf.WriteTo(w)
+}
+
+// hasMermaidDiagram reports whether rendered HTML contains a Mermaid diagram
+// that the default theme's mermaid-init.js will turn into an SVG. The shipped
+// content pipeline emits <pre><code class="language-mermaid">; the plain
+// "mermaid" class is also matched so a theme or a raw-HTML post that emits the
+// pre-converted markup keeps working.
+func hasMermaidDiagram(html []byte) bool {
+	return bytes.Contains(html, []byte(`class="language-mermaid"`)) ||
+		bytes.Contains(html, []byte(`class="mermaid"`))
 }
 
 // queryInt reads an integer query parameter with a default value.

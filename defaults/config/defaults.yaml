@@ -41,6 +41,14 @@ server:
   read_timeout: "5s"
   write_timeout: "10s"
   idle_timeout: "120s"
+  # Where pages may load images, fonts and stylesheets from. Restart after a change.
+  # BlogFlow v0.5.0 and older do not start with this key. Prefer the variables
+  # BLOGFLOW_SERVER_CSP_IMG_SRC, _FONT_SRC and _STYLE_SRC (comma-separated).
+  # Keep both pairs of quotes. See docs/theme-development.md#allowing-other-hosts.
+  # csp:
+  #   img_src: ["'self'", "https:", "data:"]
+  #   font_src: ["'self'", "https:"]
+  #   style_src: ["'self'"]
 
 cache:
   enabled: true

@@ -254,6 +254,13 @@ type ServerConfig struct {
     TLSTerminated     bool          `yaml:"tls_terminated"     validate:"omitempty"`                   // true when behind a TLS-terminating LB/proxy
     HSTSMaxAge        int           `yaml:"hsts_max_age"       validate:"omitempty,min=0,max=63072000"` // 0 disables HSTS; max 63072000 = 2 years
     TrustedProxyCIDRs []string      `yaml:"trusted_proxy_cidrs" validate:"omitempty,dive,ip_or_cidr"`  // source-of-trust for X-Forwarded-For / X-Real-IP; resolution rules in deployment-guide.md "Client IP resolution"
+    CSP               CSPConfig     `yaml:"csp"`                                                      // startup-scoped; the three Content-Security-Policy source lists
+}
+
+type CSPConfig struct {
+    ImgSrc   []string `yaml:"img_src"`   // default ["'self'", "https:", "data:"]
+    FontSrc  []string `yaml:"font_src"`  // default ["'self'", "https:"]
+    StyleSrc []string `yaml:"style_src"` // default ["'self'"]
 }
 
 type CacheConfig struct {
@@ -297,6 +304,9 @@ type FeedConfig struct {
     Items   int    `yaml:"items" validate:"min=1,max=100"`
 }
 ```
+
+`server.csp` holds three source lists for the Content-Security-Policy: images, fonts and stylesheets. They are read once at startup. A reload that would change the policy logs `Content-Security-Policy change ignored until restart`. An invalid list stops startup: see [Allowing other hosts](../../theme-development.md#allowing-other-hosts) for the rules and limits, and [embedded-default-assets.md](embedded-default-assets.md) §5.4 for the policy itself.
+
 
 > **Server timeout bounds.** `server.read_timeout`, `server.write_timeout` and `server.idle_timeout` must be at least 1s. `config.MinServerTimeout` is the source of truth, and `config.Validate` applies it after `site.yaml` and the `BLOGFLOW_SERVER_*_TIMEOUT` overrides are merged. There is no upper bound and no rule between the fields: a very large value is accepted and in practice means no limit (§9, decision 7). The values are restart-scoped: `server.New` copies them into the public and ops listeners once, and a reload that changes one is logged and ignored (§7.1).
 
@@ -521,6 +531,9 @@ Environment variables use a `BLOGFLOW_` prefix with underscore-separated paths f
 | `server.idle_timeout` (restart-scoped) | `BLOGFLOW_SERVER_IDLE_TIMEOUT` | `BLOGFLOW_SERVER_IDLE_TIMEOUT=120s` |
 | `server.tls_terminated` | `BLOGFLOW_SERVER_TLS_TERMINATED` | `BLOGFLOW_SERVER_TLS_TERMINATED=true` |
 | `server.hsts_max_age` | `BLOGFLOW_SERVER_HSTS_MAX_AGE` | `BLOGFLOW_SERVER_HSTS_MAX_AGE=31536000` |
+| `server.csp.img_src` (startup-scoped) | `BLOGFLOW_SERVER_CSP_IMG_SRC` | `BLOGFLOW_SERVER_CSP_IMG_SRC="'self',data:"` |
+| `server.csp.font_src` (startup-scoped) | `BLOGFLOW_SERVER_CSP_FONT_SRC` | `BLOGFLOW_SERVER_CSP_FONT_SRC="'self'"` |
+| `server.csp.style_src` (startup-scoped) | `BLOGFLOW_SERVER_CSP_STYLE_SRC` | `BLOGFLOW_SERVER_CSP_STYLE_SRC="'self','unsafe-inline'"` |
 | `server.ops_port` | `BLOGFLOW_SERVER_OPS_PORT` | `BLOGFLOW_SERVER_OPS_PORT=9091` |
 | `server.metrics_public` | `BLOGFLOW_SERVER_METRICS_PUBLIC` | `BLOGFLOW_SERVER_METRICS_PUBLIC=true` |
 | `server.metrics_port` (deprecated alias) | `BLOGFLOW_SERVER_METRICS_PORT` | `BLOGFLOW_SERVER_METRICS_PORT=9091` |

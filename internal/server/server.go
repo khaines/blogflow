@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/khaines/blogflow/internal/config"
+	"github.com/khaines/blogflow/internal/csp"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
 
@@ -38,6 +39,7 @@ type Server struct {
 	readyCh        chan struct{}
 	readyOnce      sync.Once
 	ipResolver     *ClientIPResolver
+	strictCSP      string // Content-Security-Policy sent by securityHeadersMiddleware
 	contentChecker atomic.Pointer[ContentChecker]
 }
 
@@ -61,6 +63,10 @@ func New(cfg *config.Config, logger *slog.Logger) *Server {
 		logger:     logger,
 		readyCh:    make(chan struct{}),
 		ipResolver: ipResolver,
+		// The strict policy never changes for the life of the process (it is
+		// built from the startup config), so build it once instead of joining
+		// ten directives on every request.
+		strictCSP: csp.Policy(cfg, csp.Strict),
 	}
 
 	s.httpServer = &http.Server{
@@ -127,6 +133,24 @@ func New(cfg *config.Config, logger *slog.Logger) *Server {
 		logger.Info("metrics exposure", attrs...)
 	}
 
+	// One line, once per start, saying which source lists the policy in use
+	// carries. The values are the effective lists, resolved the same way the
+	// policy resolves them, so the line cannot disagree with the header. It is
+	// INFO even though the default allows images and fonts from any https host:
+	// the default is the correct one for this release, and warning on a correct
+	// default is how operators learn to ignore warnings. The hint is only added
+	// while a list really allows any host, so a narrowed site gets a quiet line.
+	cspAttrs := []any{
+		"img_src", csp.Sources(cfg, config.CSPImgSrc),
+		"font_src", csp.Sources(cfg, config.CSPFontSrc),
+		"style_src", csp.Sources(cfg, config.CSPStyleSrc),
+		"upgrade_insecure_requests", csp.UpgradeInsecureRequests(cfg),
+	}
+	if csp.WidestHostAllowed(cfg) {
+		cspAttrs = append(cspAttrs, "hint", cspAnyHostHint)
+	}
+	logger.Info("content security policy", cspAttrs...)
+
 	return s
 }
 
@@ -136,6 +160,10 @@ func New(cfg *config.Config, logger *slog.Logger) *Server {
 const (
 	noMetricsHint     = "/metrics is off; to scrape it, set server.ops_port and let only your scraper reach that port"
 	publicMetricsHint = "anyone who can open the site can read /metrics; use server.ops_port instead of server.metrics_public"
+
+	// cspAnyHostHint is added to the content security policy line while the
+	// image or font list still allows any host.
+	cspAnyHostHint = "visitors' browsers may load images or fonts from any host; to limit that, set BLOGFLOW_SERVER_CSP_IMG_SRC and BLOGFLOW_SERVER_CSP_FONT_SRC, then restart"
 )
 
 // RouteOptions holds the handler functions injected into the server.
@@ -444,11 +472,14 @@ func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
-		w.Header().Set("Content-Security-Policy",
-			"default-src 'none'; script-src 'self'; object-src 'none'; "+
-				"connect-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; "+
-				"font-src 'self' https:; base-uri 'self'; form-action 'self'; "+
-				"frame-ancestors 'self'")
+		// Isolate the browsing context and stop other origins from reading our
+		// responses as no-cors subresources (images, scripts, fonts).
+		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+		// The strict policy is the floor for every response. Handlers may raise
+		// it for the two shapes that need more (pages that render Mermaid, and
+		// operator-authored static HTML homepages); they never remove it.
+		w.Header().Set("Content-Security-Policy", s.strictCSP)
 		w.Header().Set("Permissions-Policy",
 			"camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=(), interest-cohort=()")
 		if s.config.Server.TLSTerminated {
