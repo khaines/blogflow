@@ -88,6 +88,18 @@ func New(cfg *config.Config, logger *slog.Logger) *Server {
 		}
 	}
 
+	// This is the one place the timeout values are bound into a listener, so it is
+	// also the one place that may say they are in effect. Both listeners take the
+	// same three values; a config reload cannot change them without a restart
+	// (cmd/blogflow warns when one changes). ReadHeaderTimeout is not configurable
+	// and stays fixed above.
+	logger.Info("server timeouts effective",
+		"read_timeout", s.httpServer.ReadTimeout,
+		"write_timeout", s.httpServer.WriteTimeout,
+		"idle_timeout", s.httpServer.IdleTimeout,
+		"minimum", config.MinServerTimeout,
+	)
+
 	return s
 }
 

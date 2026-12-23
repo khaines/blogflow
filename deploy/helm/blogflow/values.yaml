@@ -78,6 +78,10 @@ siteConfig:
     # ops_port: 9090
     # -- metrics_port is a deprecated alias for ops_port
     # metrics_port: 9090
+    # Timeouts are Go durations of at least 1s, such as "5s" or "2m". BlogFlow does
+    # not start with a lower value, including 0. Restart it after a change.
+    # See docs/deployment-guide.md#server-timeout-rules.
+    # The chart does not read these yet (#383). Set BLOGFLOW_SERVER_*_TIMEOUT in env.
     read_timeout: 5s
     write_timeout: 10s
     idle_timeout: 120s

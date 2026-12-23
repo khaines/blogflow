@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 )
 
 func TestEnvOverrideInvalidPort(t *testing.T) {
@@ -161,5 +162,52 @@ func TestEnvOverrideInvalidBool(t *testing.T) {
 		t.Error("expected error for non-boolean cache.enabled, got nil")
 	} else {
 		t.Logf("got expected error: %v", err)
+	}
+}
+
+// Env overrides feed Validate, so they cannot smuggle in a timeout below the
+// 1s floor, including one at or below zero. Regression test for #326.
+func TestEnvOverrideServerTimeoutBelowMinimum(t *testing.T) {
+	tests := []struct {
+		envVar string
+		value  string
+		field  string
+	}{
+		{"BLOGFLOW_SERVER_READ_TIMEOUT", "0s", "server.read_timeout"},
+		{"BLOGFLOW_SERVER_READ_TIMEOUT", "-1s", "server.read_timeout"},
+		{"BLOGFLOW_SERVER_READ_TIMEOUT", "500ms", "server.read_timeout"},
+		{"BLOGFLOW_SERVER_WRITE_TIMEOUT", "0", "server.write_timeout"},
+		{"BLOGFLOW_SERVER_WRITE_TIMEOUT", "250ms", "server.write_timeout"},
+		{"BLOGFLOW_SERVER_IDLE_TIMEOUT", "-2s", "server.idle_timeout"},
+		{"BLOGFLOW_SERVER_IDLE_TIMEOUT", "999ms", "server.idle_timeout"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.envVar+"="+tt.value, func(t *testing.T) {
+			t.Setenv(tt.envVar, tt.value)
+			loader := NewLoader(fstest.MapFS{})
+			_, err := loader.Load()
+			if err == nil {
+				t.Fatalf("expected error for %s=%s, got nil", tt.envVar, tt.value)
+			}
+			if !strings.Contains(err.Error(), tt.field) {
+				t.Errorf("expected error to name %s, got: %v", tt.field, err)
+			}
+			if !strings.Contains(err.Error(), "at least 1s") {
+				t.Errorf("expected error to state the 1s minimum, got: %v", err)
+			}
+		})
+	}
+}
+
+// A valid timeout override still applies and validates.
+func TestEnvOverrideServerTimeoutValid(t *testing.T) {
+	t.Setenv("BLOGFLOW_SERVER_READ_TIMEOUT", "7s")
+	loader := NewLoader(fstest.MapFS{})
+	cfg, err := loader.Load()
+	if err != nil {
+		t.Fatalf("unexpected error for valid read_timeout override: %v", err)
+	}
+	if cfg.Server.ReadTimeout != 7*time.Second {
+		t.Errorf("Server.ReadTimeout = %s, want 7s", cfg.Server.ReadTimeout)
 	}
 }

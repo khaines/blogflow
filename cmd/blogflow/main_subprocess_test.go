@@ -8,18 +8,10 @@ import (
 	"testing"
 )
 
-// TestMainRefusesBadContentRepoFlag is the F04 subprocess test: a refused
-// --content-repo must exit non-zero and say which flag it refused. That exit is
-// what stalls a bad rollout instead of replacing a healthy pod.
-//
-// What this does NOT cover, and what the comments in repooverride.go say: the
-// bootstrap credential refusal's exit is not exercised through main (the guard is
-// unreachable from a validated configuration), and neither is the OnChange
-// registration or the rest of main's flag plumbing.
-func TestMainRefusesBadContentRepoFlag(t *testing.T) {
-	if testing.Short() {
-		t.Skip("subprocess test")
-	}
+// buildBlogflowBinary builds the real command once per test so a subprocess test
+// exercises main() as shipped, not a test-only path.
+func buildBlogflowBinary(t *testing.T) string {
+	t.Helper()
 	bin := filepath.Join(t.TempDir(), "blogflow")
 	//nolint:gosec // G204: "go" is resolved from PATH and the only variable is the output path
 	build := exec.Command("go", "build", "-o", bin, ".")
@@ -27,6 +19,23 @@ func TestMainRefusesBadContentRepoFlag(t *testing.T) {
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
+	return bin
+}
+
+// TestMainRefusesBadContentRepoFlag: a refused --content-repo must exit non-zero
+// and say which flag it refused. That exit is what stalls a bad rollout instead
+// of replacing a healthy pod.
+//
+// What this does NOT cover, and what the comments in repooverride.go say: the
+// bootstrap credential refusal's exit is not exercised through main (the guard is
+// unreachable from a validated configuration), and neither is the rest of main's
+// flag plumbing. The config-reload registration is exercised by
+// TestMainLogsServerTimeoutsOnceAcrossAReload.
+func TestMainRefusesBadContentRepoFlag(t *testing.T) {
+	if testing.Short() {
+		t.Skip("subprocess test")
+	}
+	bin := buildBlogflowBinary(t)
 
 	cfgDir := t.TempDir()
 	site := "site:\n  title: \"T\"\n  base_url: \"http://localhost:8080\"\n"

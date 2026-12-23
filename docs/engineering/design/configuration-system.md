@@ -141,7 +141,7 @@ sequenceDiagram
 
 The config system uses a **two-phase unmarshal** to merge embedded defaults with user-supplied configuration:
 
-1. **Phase 1 — Load defaults**: The embedded `defaults.yaml` is unmarshalled into a `Config` struct. This populates every field with sensible default values.
+1. **Phase 1 — Load defaults**: The defaults are the `Default()` literal in `internal/config/config.go`, which populates every field with sensible default values. Today the loader does not read `defaults/config/defaults.yaml`: the file is embedded for documentation, and a test decodes it and compares the three server timeouts with 5s, 10s and 120s, the values `Default()` is tested to hold so the two cannot drift silently.
 2. **Phase 2 — Overlay user config**: If a disk `site.yaml` exists, it is unmarshalled **over the same `Config` struct**. Go's `yaml.v3` Decoder only overwrites fields present in the YAML document — fields absent from `site.yaml` retain their default values from Phase 1.
 
 This means a partial `site.yaml` (e.g., containing only `site.title`) is valid: the title comes from disk, and all other fields use embedded defaults. The overlay FS determines *which file* to read (disk wins if present); the two-phase unmarshal determines *how fields are merged*.
@@ -245,9 +245,9 @@ type ServerConfig struct {
     OpsPort           int           `yaml:"ops_port"           validate:"omitempty,min=0,max=65535"`   // 0 = disabled (ops endpoints on main port); 1-65535 = separate ops listener
     MetricsPort       int           `yaml:"metrics_port"       validate:"omitempty,min=0,max=65535"`   // DEPRECATED alias for ops_port (backward compatibility)
     PrivateHealth     bool          `yaml:"private_health"     validate:"omitempty"`                   // serve health/readiness only on the ops port
-    ReadTimeout       time.Duration `yaml:"read_timeout"       validate:"required,min=1s,max=60s"`
-    WriteTimeout      time.Duration `yaml:"write_timeout"      validate:"required,min=1s,max=300s"`
-    IdleTimeout       time.Duration `yaml:"idle_timeout"       validate:"required,min=1s,max=600s"`
+    ReadTimeout       time.Duration `yaml:"read_timeout"       validate:"required,min=1s"`
+    WriteTimeout      time.Duration `yaml:"write_timeout"      validate:"required,min=1s"`
+    IdleTimeout       time.Duration `yaml:"idle_timeout"       validate:"required,min=1s"`
     TLSTerminated     bool          `yaml:"tls_terminated"     validate:"omitempty"`                   // true when behind a TLS-terminating LB/proxy
     HSTSMaxAge        int           `yaml:"hsts_max_age"       validate:"omitempty,min=0,max=63072000"` // 0 disables HSTS; max 63072000 = 2 years
     TrustedProxyCIDRs []string      `yaml:"trusted_proxy_cidrs" validate:"omitempty,dive,ip_or_cidr"`  // source-of-trust for X-Forwarded-For / X-Real-IP; resolution rules in deployment-guide.md "Client IP resolution"
@@ -295,7 +295,9 @@ type FeedConfig struct {
 }
 ```
 
-> **IdleTimeout**: `IdleTimeout` controls how long keepalive connections remain open. Set independently from `ReadTimeout`/`WriteTimeout` to prevent slow-loris-style resource exhaustion. Default 120s is appropriate for most deployments.
+> **Server timeout bounds.** `server.read_timeout`, `server.write_timeout` and `server.idle_timeout` must be at least 1s. `config.MinServerTimeout` is the source of truth, and `config.Validate` applies it after `site.yaml` and the `BLOGFLOW_SERVER_*_TIMEOUT` overrides are merged. There is no upper bound and no rule between the fields: a very large value is accepted and in practice means no limit (§9, decision 7). The values are restart-scoped: `server.New` copies them into the public and ops listeners once, and a reload that changes one is logged and ignored (§7.1).
+
+> **IdleTimeout**: `IdleTimeout` controls how long keepalive connections remain open. Set independently from `ReadTimeout`/`WriteTimeout` to prevent slow-loris-style resource exhaustion; it is restart-scoped like the other two and must be at least 1s. `0` does not disable it — `net/http` then falls back to `ReadTimeout` — so the validator refuses `0` rather than accepting a value that means something else. Default 120s is appropriate for most deployments.
 
 > **Immutability convention**: The `Config` struct returned by `Get()` is treated as immutable by convention. Fields are exported for read access but consumers MUST NOT modify the returned struct. The `atomic.Pointer` swap ensures each `Get()` returns a consistent snapshot.
 
@@ -511,9 +513,9 @@ Environment variables use a `BLOGFLOW_` prefix with underscore-separated paths f
 | `site.base_url` | `BLOGFLOW_SITE_BASE_URL` | `BLOGFLOW_SITE_BASE_URL="https://blog.example.com"` |
 | `site.homepage` | `BLOGFLOW_SITE_HOMEPAGE` | `BLOGFLOW_SITE_HOMEPAGE="/about"` |
 | `server.port` | `BLOGFLOW_SERVER_PORT` | `BLOGFLOW_SERVER_PORT=9090` |
-| `server.read_timeout` | `BLOGFLOW_SERVER_READ_TIMEOUT` | `BLOGFLOW_SERVER_READ_TIMEOUT=10s` |
-| `server.write_timeout` | `BLOGFLOW_SERVER_WRITE_TIMEOUT` | `BLOGFLOW_SERVER_WRITE_TIMEOUT=10s` |
-| `server.idle_timeout` | `BLOGFLOW_SERVER_IDLE_TIMEOUT` | `BLOGFLOW_SERVER_IDLE_TIMEOUT=120s` |
+| `server.read_timeout` (restart-scoped) | `BLOGFLOW_SERVER_READ_TIMEOUT` | `BLOGFLOW_SERVER_READ_TIMEOUT=10s` |
+| `server.write_timeout` (restart-scoped) | `BLOGFLOW_SERVER_WRITE_TIMEOUT` | `BLOGFLOW_SERVER_WRITE_TIMEOUT=10s` |
+| `server.idle_timeout` (restart-scoped) | `BLOGFLOW_SERVER_IDLE_TIMEOUT` | `BLOGFLOW_SERVER_IDLE_TIMEOUT=120s` |
 | `server.tls_terminated` | `BLOGFLOW_SERVER_TLS_TERMINATED` | `BLOGFLOW_SERVER_TLS_TERMINATED=true` |
 | `server.hsts_max_age` | `BLOGFLOW_SERVER_HSTS_MAX_AGE` | `BLOGFLOW_SERVER_HSTS_MAX_AGE=31536000` |
 | `server.ops_port` | `BLOGFLOW_SERVER_OPS_PORT` | `BLOGFLOW_SERVER_OPS_PORT=9091` |
@@ -631,6 +633,9 @@ If any pattern is detected, config loading fails with a `SecretInYAMLError` dire
 | 27 | Credential on an unencrypted repository URL | `sync.repo: "http://user:token@host/org/content.git"`, or `git://user:pw@…` | Refused with or without the opt-in, and never sent. The same check runs on `--content-repo` and before the bootstrap clone. A later fetch relies on those checks for the configured URL |
 | 28 | Token over an unencrypted repository | `sync.repo: "http://host/…"` with `BLOGFLOW_GIT_TOKEN` or `BLOGFLOW_GIT_TOKEN_FILE` set | Refused with or without the opt-in; the message names the token variables, never the URL |
 | 29 | Empty env var for a bool field | `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO=` (rendered empty by a chart) | Treated as unset: the value from `site.yaml` or the default applies. A whitespace-only value is still an error |
+| 30 | Server timeout below the floor | `read_timeout: "200ms"` | `server.read_timeout: must be at least 1s (got 200ms)`; startup exits 1, or a reload keeps the running config |
+| 31 | Server timeouts changed on reload | `site.yaml` changes `idle_timeout` | Reload succeeds and `Get()` returns the new value, but both listeners keep the startup value. One WARN per changed field: `server.idle_timeout change ignored until restart` |
+| 32 | Empty env var for a timeout | `BLOGFLOW_SERVER_READ_TIMEOUT=` | Error `cannot parse env var BLOGFLOW_SERVER_READ_TIMEOUT as duration`; startup exits 1. Unlike row 29, empty does not mean unset |
 
 ### 3.3 Integration Test Boundaries
 
@@ -751,7 +756,7 @@ The config system does not handle authentication or authorization. It is an inte
 | 2 | Secret pattern scan | Regex scan of raw bytes before parsing | Accidental secret commit to config repo |
 | 3 | Strict unmarshalling | `yaml.Decoder.KnownFields(true)` | Typosquatting, unexpected field injection |
 | 4 | Struct tag validation | `validate:"required,min=1,max=65535"` etc. | Out-of-range values, missing required fields |
-| 5 | Semantic validation | Custom rules (e.g., `write_timeout ≥ read_timeout`) | Logically inconsistent configurations |
+| 5 | Semantic validation | Custom rules (e.g., `server.ops_port ≠ server.port`, `search.max_query_length ≥ search.min_query_length`) | Logically inconsistent configurations |
 | 6 | Repository transport and credential rule | `ValidateRepoURL` → `CheckRepoURLCredentials` over go-git's own `transport.NewEndpoint` | A git token or a URL credential sent over an unencrypted transport, and a URL that would silently be read as a local path |
 
 **Repository URL guarantee.** `sync.repo`, `BLOGFLOW_SYNC_REPO` and
@@ -937,6 +942,8 @@ All log entries include `component="config"` for filtering. Secret values are **
 | INFO | Config loaded successfully at startup | `"config loaded" source="/data/config/site.yaml" duration_ms=4 fields_overridden=2` |
 | INFO | Config loaded from embedded defaults | `"config loaded from embedded defaults" source="embed:defaults/config/defaults.yaml"` |
 | INFO | Config reloaded successfully | `"config reloaded" source="/data/config/site.yaml" changed_fields=["site.title","cache.ttl"]` |
+| INFO | Server timeouts bound by the listeners, once per process | `"server timeouts effective" read_timeout=5s write_timeout=10s idle_timeout=2m0s minimum=1s` |
+| WARN | A reload changed a timeout the running listeners cannot adopt | `"server.read_timeout change ignored until restart — server timeouts are fixed at startup" running_read_timeout=5s config_read_timeout=40s` |
 | INFO | Reload failed, keeping previous config | `"config reload failed, keeping previous config" error="validation failed: 1 error"` |
 | DEBUG | Env var scan results | `"env var scan complete" vars_found=3 vars_applied=3` |
 | DEBUG | YAML parse timing | `"yaml parsed" duration_us=1200 file_size_bytes=4096` |
@@ -1074,6 +1081,7 @@ graph LR
 | 4 | Should `Reload()` diff the old and new config and only notify subscribers of changed sections? | ✅ Resolved | Yes — `Reload()` computes a changed-fields diff (field paths only, no values) and includes it in the INFO log and reload trace span. All subscribers still receive the full new Config (granular per-section notification deferred). See §7.1 for the diff algorithm. |
 | 5 | Should the config system validate that `content.posts_dir` and related paths actually exist at startup? | ✅ Resolved | No. The config system validates the config schema. Directory existence is validated by the content pipeline when it initializes. Separation of concerns — config validates structure, consumers validate runtime preconditions. |
 | 6 | Should `defaults.yaml` be a separate file in `embed.FS` or should defaults be defined as Go struct literal zero-values? | ✅ Resolved | Separate YAML file in `defaults/config/defaults.yaml`. This keeps defaults human-readable, inspectable, and consistent with the overlay FS architecture. Go struct zero-values are not meaningful defaults (e.g., `int` zero is not a valid port). |
+| 7 | Should `server.*_timeout` have upper bounds or a `write_timeout ≥ read_timeout` rule? | ✅ Resolved | Not now. Only the 1s floor is enforced. The maxima this document used to list (60s, 300s, 600s) were never implemented and would refuse valid setups: some load balancers need a backend keep-alive above 600s, and large downloads to slow clients can need a write timeout above 300s. `net/http` does not require `write_timeout ≥ read_timeout`, but the write clock starts once the headers are read, so a handler that reads a slow body needs a write timeout that covers the body too. Upper bounds are tracked in #411. |
 
 ---
 

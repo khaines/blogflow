@@ -22,8 +22,8 @@ func countDrift(lines, field string) int {
 	return strings.Count(lines, field+" change ignored until restart")
 }
 
-// TestApplyRepoOverride_RefusesBadFlagValues is F05: the --content-repo check is
-// a tested function, not six lines inside main, and a refusal returns (nil, err)
+// TestApplyRepoOverride_RefusesBadFlagValues: the --content-repo check is a
+// tested function, not six lines inside main, and a refusal returns (nil, err)
 // so an ignored error cannot continue with a usable config.
 func TestApplyRepoOverride_RefusesBadFlagValues(t *testing.T) {
 	tests := []struct {
@@ -210,7 +210,7 @@ func TestReloadHandlerWarnings(t *testing.T) {
 
 	t.Run("insecure running target warns on every reload", func(t *testing.T) {
 		logs, logger := startupWarnLogger()
-		handler := newReloadHandler(func(*config.Config) {}, contentRepo, "main", "", "", logger)
+		handler := newReloadHandler(func(*config.Config) {}, contentRepo, "main", "", "", serverTimeoutsFrom(config.Default()), logger)
 		cfg := newCfg(contentRepo, true)
 		handler(cfg)
 		handler(cfg)
@@ -231,7 +231,7 @@ func TestReloadHandlerWarnings(t *testing.T) {
 
 	t.Run("url fixed and opt-in dropped", func(t *testing.T) {
 		logs, logger := startupWarnLogger()
-		handler := newReloadHandler(func(*config.Config) {}, contentRepo, "main", "", "", logger)
+		handler := newReloadHandler(func(*config.Config) {}, contentRepo, "main", "", "", serverTimeoutsFrom(config.Default()), logger)
 		fixed := newCfg(httpsRepo, false)
 		handler(fixed)
 		handler(fixed)
@@ -248,7 +248,7 @@ func TestReloadHandlerWarnings(t *testing.T) {
 
 	t.Run("insecure flag repo with the opt-in dropped", func(t *testing.T) {
 		logs, logger := startupWarnLogger()
-		handler := newReloadHandler(func(*config.Config) {}, contentRepo, "main", contentRepo, "", logger)
+		handler := newReloadHandler(func(*config.Config) {}, contentRepo, "main", contentRepo, "", serverTimeoutsFrom(config.Default()), logger)
 		// The file has no repo and no opt-in; the flag still supplies the target.
 		empty := config.Default()
 		handler(empty)
@@ -260,7 +260,7 @@ func TestReloadHandlerWarnings(t *testing.T) {
 
 	t.Run("secure running target is silent", func(t *testing.T) {
 		logs, logger := startupWarnLogger()
-		handler := newReloadHandler(func(*config.Config) {}, httpsRepo, "main", "", "", logger)
+		handler := newReloadHandler(func(*config.Config) {}, httpsRepo, "main", "", "", serverTimeoutsFrom(config.Default()), logger)
 		handler(newCfg(otherHTTPS, false))
 		if got := countInsecure(logs.String()); got != 0 {
 			t.Errorf("exception warnings = %d, want 0\n%s", got, logs.String())
@@ -270,7 +270,7 @@ func TestReloadHandlerWarnings(t *testing.T) {
 	t.Run("flag repo and branch produce no drift warning", func(t *testing.T) {
 		logs, logger := startupWarnLogger()
 		// The flag supplies both fields; the file names different values.
-		handler := newReloadHandler(func(*config.Config) {}, httpsRepo, "main", httpsRepo, "main", logger)
+		handler := newReloadHandler(func(*config.Config) {}, httpsRepo, "main", httpsRepo, "main", serverTimeoutsFrom(config.Default()), logger)
 		handler(newCfg(otherHTTPS, false)) // file branch is "" -> main after the merge rule
 		if got := countDrift(logs.String(), "sync.repo"); got != 0 {
 			t.Errorf("sync.repo drift warnings = %d, want 0 when the flag wins\n%s", got, logs.String())
@@ -282,7 +282,7 @@ func TestReloadHandlerWarnings(t *testing.T) {
 
 	t.Run("file values drift when no flag is set", func(t *testing.T) {
 		logs, logger := startupWarnLogger()
-		handler := newReloadHandler(func(*config.Config) {}, httpsRepo, "main", "", "", logger)
+		handler := newReloadHandler(func(*config.Config) {}, httpsRepo, "main", "", "", serverTimeoutsFrom(config.Default()), logger)
 		handler(newCfg(otherHTTPS, false))
 		if got := countDrift(logs.String(), "sync.repo"); got != 1 {
 			t.Errorf("sync.repo drift warnings = %d, want 1\n%s", got, logs.String())

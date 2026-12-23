@@ -329,7 +329,7 @@ var Defaults fs.FS
 | `internal/overlayfs` | Internal | Passed as lowest-priority layer | If overlay FS rejects the `fs.FS`, startup fails with clear error |
 | `html/template` (stdlib) | Library | Templates parsed by theme engine | Parse errors surface at startup |
 | goldmark | Library | Markdown parsed by content pipeline | Parse errors returned per-file |
-| `internal/config` | Internal | Reads `config/defaults.yaml` directly | Falls back to hardcoded zero-values if `defaults.yaml` is malformed |
+| `internal/config` | Internal | Does not read `config/defaults.yaml`: defaults are the `Default()` literal in `config.go`, and the file is embedded as documentation | Nothing to fail at runtime; a test decodes the file strictly and compares the three server timeouts with 5s, 10s and 120s, the values `Default()` is tested to hold |
 | `internal/theme` | Internal | Reads templates via overlay FS | Template parse failure at startup → process exits with error |
 
 ### 2.7 Content Integrity & Isolation
@@ -388,8 +388,8 @@ var Defaults fs.FS
 | 6 | Concurrent reads of embedded assets | 100 goroutines read `main.css` simultaneously | Thread-safe — `embed.FS` is immutable and inherently safe for concurrent reads |
 | 7 | Very large embedded asset | A static file > 1 MB embedded | Binary size increases; `embed.FS` handles large files correctly |
 | 8 | Binary size audit | All defaults embedded | Total embedded size < 100 KB (templates + CSS + config + favicon + about page) |
-| 9 | defaults.yaml with unknown fields | Future config key added but not yet supported | Config loader with strict unmarshalling rejects unknown fields; falls back to hardcoded defaults |
-| 10 | User overrides `defaults.yaml` in config layer | Custom `config/defaults.yaml` in `/data/config/` | Config system loads user's file; overlay FS serves it from config layer instead of embedded |
+| 9 | defaults.yaml with unknown fields | Future config key added but not yet supported | No runtime effect: the loader does not read this file. The test that decodes it strictly fails, so the key is caught before release |
+| 10 | User overrides `defaults.yaml` in config layer | Custom `config/defaults.yaml` in `/data/config/` | No effect: the loader opens only `site.yaml`, and defaults come from the `Default()` literal. Set the values in `site.yaml` instead |
 
 ### 3.3 Integration Test Boundaries
 
