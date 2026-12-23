@@ -24,6 +24,9 @@ theme:
 
 server:
   port: 8080
+  # Timeouts are Go durations of at least 1s, such as "5s" or "2m". BlogFlow does
+  # not start with a lower value, including 0. Restart it after a change.
+  # See docs/deployment-guide.md#server-timeout-rules.
   read_timeout: "5s"
   write_timeout: "10s"
   idle_timeout: "120s"

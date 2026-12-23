@@ -226,3 +226,88 @@ func TestLoad_NoDeprecationWarningWhenOpsPortAlsoSet(t *testing.T) {
 		t.Errorf("did not expect deprecation warning when ops_port is set, got:\n%s", out)
 	}
 }
+
+// Loading and reloading a config must not claim that the server timeouts are in
+// effect: the listeners bind them once, in server.New, which is the only place
+// that logs "server timeouts effective". Load() runs on every content sync, so
+// a line here would describe values the running process never adopts. #326
+func TestLoad_DoesNotLogServerTimeouts(t *testing.T) {
+	check := func(t *testing.T, label, out string) {
+		t.Helper()
+		if strings.Contains(out, "server timeouts effective") {
+			t.Errorf("%s logged the effective timeouts; only server.New may:\n%s", label, out)
+		}
+		// A silent logger would make the check above pass by accident.
+		if !strings.Contains(out, "config validation passed") {
+			t.Errorf("%s did not log \"config validation passed\"; the logger is not capturing output:\n%s", label, out)
+		}
+	}
+
+	t.Run("load", func(t *testing.T) {
+		var buf bytes.Buffer
+		fsys := fstest.MapFS{
+			"site.yaml": &fstest.MapFile{
+				Data: []byte("server:\n  read_timeout: \"6s\"\n  write_timeout: \"11s\"\n  idle_timeout: \"90s\"\n"),
+			},
+		}
+		loader := NewLoader(fsys, WithLogger(testLogger(&buf)))
+		if _, err := loader.Load(); err != nil {
+			t.Fatalf("Load() error: %v", err)
+		}
+		check(t, "Load", buf.String())
+	})
+
+	t.Run("reload", func(t *testing.T) {
+		var buf bytes.Buffer
+		fsys := fstest.MapFS{
+			"site.yaml": &fstest.MapFile{
+				Data: []byte("server:\n  read_timeout: \"6s\"\n"),
+			},
+		}
+		loader := NewLoader(fsys, WithLogger(testLogger(&buf)))
+		if _, err := loader.Load(); err != nil {
+			t.Fatalf("Load() error: %v", err)
+		}
+		fsys["site.yaml"] = &fstest.MapFile{
+			Data: []byte("server:\n  read_timeout: \"40s\"\n  idle_timeout: \"1s\"\n"),
+		}
+		if _, err := loader.Reload(); err != nil {
+			t.Fatalf("Reload() error: %v", err)
+		}
+		if !strings.Contains(buf.String(), "config validation passed") {
+			t.Fatal("the logger captured nothing")
+		}
+		check(t, "Reload", buf.String())
+	})
+
+	t.Run("defaults", func(t *testing.T) {
+		var buf bytes.Buffer
+		loader := NewLoader(fstest.MapFS{}, WithLogger(testLogger(&buf)))
+		if _, err := loader.Load(); err != nil {
+			t.Fatalf("Load() error: %v", err)
+		}
+		check(t, "Load with defaults", buf.String())
+	})
+}
+
+// A timeout below the minimum is rejected at load time over the YAML path, and
+// the rejection is logged.
+func TestLoad_RejectsSubSecondTimeoutFromYAML(t *testing.T) {
+	var buf bytes.Buffer
+	fsys := fstest.MapFS{
+		"site.yaml": &fstest.MapFile{
+			Data: []byte("server:\n  read_timeout: \"100ms\"\n"),
+		},
+	}
+	loader := NewLoader(fsys, WithLogger(testLogger(&buf)))
+	_, err := loader.Load()
+	if err == nil {
+		t.Fatal("expected Load() to reject read_timeout: 100ms")
+	}
+	if !strings.Contains(err.Error(), "server.read_timeout") {
+		t.Errorf("expected error to name server.read_timeout, got: %v", err)
+	}
+	if !strings.Contains(buf.String(), "config validation failed") {
+		t.Errorf("expected 'config validation failed' log, got:\n%s", buf.String())
+	}
+}

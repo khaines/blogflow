@@ -90,6 +90,19 @@ type ServerConfig struct {
 	TrustedProxyCIDRs []string      `yaml:"trusted_proxy_cidrs"`
 }
 
+// MinServerTimeout is the smallest value accepted for server.read_timeout,
+// server.write_timeout and server.idle_timeout. Validate rejects any value
+// below it, including zero and negative values, rather than clamping: clamping
+// would run the server with a configuration different from the one the operator
+// wrote, while rejection fails fast and says exactly what the minimum is.
+//
+// This is the only bound: there is no maximum and no rule between the fields,
+// so a very large value is accepted and in practice means no limit
+// (docs/engineering/design/configuration-system.md §2.4 and §9, decision 7).
+// server.New copies the values into both listeners once, so a config reload
+// cannot change them.
+const MinServerTimeout = 1 * time.Second
+
 // EffectiveOpsPort returns the resolved internal ops/observability port,
 // preferring OpsPort and falling back to the deprecated MetricsPort alias.
 // A return value of 0 means no dedicated ops port is configured (ops

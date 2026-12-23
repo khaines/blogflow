@@ -215,7 +215,9 @@ func main() {
 	// an empty branch means "main"), so a reload never reports a change that a
 	// restart would not apply.
 	runningRepo, runningBranch := effectiveSyncTarget(*contentRepo, *contentBranch, cfg)
-	cfgLoader.OnChange(newReloadHandler(deps.SetConfig, runningRepo, runningBranch, *contentRepo, *contentBranch, logger))
+	// The running timeouts come from the same cfg given to server.New: those are
+	// the values the listeners bound, and a reload cannot change them.
+	cfgLoader.OnChange(newReloadHandler(deps.SetConfig, runningRepo, runningBranch, *contentRepo, *contentBranch, serverTimeoutsFrom(cfg), logger))
 
 	// 8. Content reloader for sync strategies. A pull, when the strategy has one,
 	// runs on the strategy's own worker (gitops.WebhookStrategy / PollStrategy),

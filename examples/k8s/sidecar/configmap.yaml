@@ -34,6 +34,11 @@ data:
       path: /data/theme
 
     # HTTP server
+    # Timeouts are Go durations of at least 1s, such as "5s" or "2m". BlogFlow does
+    # not start with a lower value, including 0. Restart it after a change.
+    # See docs/deployment-guide.md#server-timeout-rules.
+    # This file is not read yet (#387). To change a timeout, create a ConfigMap named
+    # blogflow-config-env with BLOGFLOW_SERVER_*_TIMEOUT keys, then restart the pods.
     server:
       port: 8080
       read_timeout: 5s

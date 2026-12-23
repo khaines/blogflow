@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -84,6 +85,84 @@ func TestNew_CreatesServer(t *testing.T) {
 	}
 	if s.httpServer.ReadHeaderTimeout != 5*time.Second {
 		t.Errorf("ReadHeaderTimeout = %v, want %v", s.httpServer.ReadHeaderTimeout, 5*time.Second)
+	}
+}
+
+// logTimePrefix matches the leading "time=… " that slog's text handler puts in
+// front of every line, so the rest of the line can be compared exactly.
+var logTimePrefix = regexp.MustCompile(`^time=\S+ `)
+
+// serverTestTimeouts returns a config whose three timeouts are distinct and are
+// none of the defaults, so a swapped, dropped or constant field cannot pass.
+func serverTestTimeouts() *config.Config {
+	cfg := defaultTestConfig()
+	cfg.Server.ReadTimeout = 6 * time.Second
+	cfg.Server.WriteTimeout = 11 * time.Second
+	cfg.Server.IdleTimeout = 30 * time.Second
+	return cfg
+}
+
+// The one line that says the timeouts are in effect must be emitted here, where
+// the values are bound into the listeners, exactly once, with the whole line
+// spelled out. #326
+func TestNew_LogsEffectiveServerTimeoutsOnce(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	_ = New(serverTestTimeouts(), logger)
+
+	want := `level=INFO msg="server timeouts effective" read_timeout=6s write_timeout=11s idle_timeout=30s minimum=1s`
+	var lines []string
+	for _, line := range strings.Split(strings.TrimRight(buf.String(), "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		lines = append(lines, logTimePrefix.ReplaceAllString(line, ""))
+	}
+	var matches []string
+	for _, line := range lines {
+		if line == want {
+			matches = append(matches, line)
+		}
+	}
+	if len(matches) != 1 {
+		t.Fatalf("whole line %q appears %d times, want exactly 1\nlog:\n%s", want, len(matches), buf.String())
+	}
+	if got := strings.Count(buf.String(), "server timeouts effective"); got != 1 {
+		t.Errorf("\"server timeouts effective\" appears %d times, want 1\n%s", got, buf.String())
+	}
+}
+
+// Both listeners take the same three values from the config, each one on its own
+// field, with distinct non-default values. #326
+func TestNew_BindsTimeoutsOnBothListeners(t *testing.T) {
+	cfg := serverTestTimeouts()
+	cfg.Server.OpsPort = 19095
+
+	s := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	if s.httpServer == nil || s.opsServer == nil {
+		t.Fatal("expected both listeners to be configured")
+	}
+	for _, l := range []struct {
+		name string
+		srv  *http.Server
+	}{
+		{"public", s.httpServer},
+		{"ops", s.opsServer},
+	} {
+		if l.srv.ReadTimeout != 6*time.Second {
+			t.Errorf("%s ReadTimeout = %v, want 6s", l.name, l.srv.ReadTimeout)
+		}
+		if l.srv.WriteTimeout != 11*time.Second {
+			t.Errorf("%s WriteTimeout = %v, want 11s", l.name, l.srv.WriteTimeout)
+		}
+		if l.srv.IdleTimeout != 30*time.Second {
+			t.Errorf("%s IdleTimeout = %v, want 30s", l.name, l.srv.IdleTimeout)
+		}
+		if l.srv.ReadHeaderTimeout != 5*time.Second {
+			t.Errorf("%s ReadHeaderTimeout = %v, want the fixed 5s", l.name, l.srv.ReadHeaderTimeout)
+		}
 	}
 }
 

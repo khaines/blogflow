@@ -1,13 +1,19 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"strings"
 	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
+
+	blogflow "github.com/khaines/blogflow"
+
+	"gopkg.in/yaml.v3"
 )
 
 // --- Defaults ---
@@ -630,6 +636,157 @@ func TestValidate_ZeroTimeouts(t *testing.T) {
 				t.Errorf("expected %s field error", tt.field)
 			}
 		})
+	}
+}
+
+// --- #326: server timeouts below the 1s minimum are rejected ---
+
+// Every rejected value and its complete message, written out as a literal: no
+// assertion here is derived from MinServerTimeout or from the strings the
+// validator itself uses, so a change to either shows up as a failure rather
+// than moving the oracle with the code.
+func TestValidate_ServerTimeoutMessages(t *testing.T) {
+	tests := []struct {
+		name  string
+		field string
+		value time.Duration
+		want  string // empty means "accepted"
+	}{
+		// read_timeout
+		{"read/zero", "server.read_timeout", 0, "must be at least 1s (got 0s) \u2014 zero or negative means no limit, so a slow client could hold a connection open indefinitely"},
+		{"read/negative", "server.read_timeout", -1 * time.Second, "must be at least 1s (got -1s) \u2014 zero or negative means no limit, so a slow client could hold a connection open indefinitely"},
+		{"read/1ns", "server.read_timeout", 1 * time.Nanosecond, "must be at least 1s (got 1ns)"},
+		{"read/200ms", "server.read_timeout", 200 * time.Millisecond, "must be at least 1s (got 200ms)"},
+		{"read/999ms", "server.read_timeout", 999 * time.Millisecond, "must be at least 1s (got 999ms)"},
+		{"read/999999999ns", "server.read_timeout", 999999999 * time.Nanosecond, "must be at least 1s (got 999.999999ms)"},
+		{"read/1s", "server.read_timeout", 1 * time.Second, ""},
+		{"read/default", "server.read_timeout", 5 * time.Second, ""},
+		// write_timeout
+		{"write/zero", "server.write_timeout", 0, "must be at least 1s (got 0s) \u2014 zero or negative means no limit, so a slow client could hold a connection open indefinitely"},
+		{"write/negative", "server.write_timeout", -1 * time.Second, "must be at least 1s (got -1s) \u2014 zero or negative means no limit, so a slow client could hold a connection open indefinitely"},
+		{"write/1ns", "server.write_timeout", 1 * time.Nanosecond, "must be at least 1s (got 1ns)"},
+		{"write/200ms", "server.write_timeout", 200 * time.Millisecond, "must be at least 1s (got 200ms)"},
+		{"write/999ms", "server.write_timeout", 999 * time.Millisecond, "must be at least 1s (got 999ms)"},
+		{"write/999999999ns", "server.write_timeout", 999999999 * time.Nanosecond, "must be at least 1s (got 999.999999ms)"},
+		{"write/1s", "server.write_timeout", 1 * time.Second, ""},
+		{"write/default", "server.write_timeout", 10 * time.Second, ""},
+		// idle_timeout
+		{"idle/zero", "server.idle_timeout", 0, "must be at least 1s (got 0s) \u2014 0 does not turn the limit off, it reuses server.read_timeout"},
+		{"idle/negative", "server.idle_timeout", -1 * time.Second, "must be at least 1s (got -1s) \u2014 a negative value means no limit, so a client could hold an idle connection open indefinitely"},
+		{"idle/1ns", "server.idle_timeout", 1 * time.Nanosecond, "must be at least 1s (got 1ns)"},
+		{"idle/200ms", "server.idle_timeout", 200 * time.Millisecond, "must be at least 1s (got 200ms)"},
+		{"idle/999ms", "server.idle_timeout", 999 * time.Millisecond, "must be at least 1s (got 999ms)"},
+		{"idle/999999999ns", "server.idle_timeout", 999999999 * time.Nanosecond, "must be at least 1s (got 999.999999ms)"},
+		{"idle/1s", "server.idle_timeout", 1 * time.Second, ""},
+		{"idle/default", "server.idle_timeout", 120 * time.Second, ""},
+	}
+	setters := map[string]func(*Config, time.Duration){
+		"server.read_timeout":  func(c *Config, d time.Duration) { c.Server.ReadTimeout = d },
+		"server.write_timeout": func(c *Config, d time.Duration) { c.Server.WriteTimeout = d },
+		"server.idle_timeout":  func(c *Config, d time.Duration) { c.Server.IdleTimeout = d },
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Default()
+			setters[tt.field](cfg, tt.value)
+			err := Validate(cfg)
+
+			if tt.want == "" {
+				if err != nil {
+					t.Fatalf("expected %s = %s to be accepted, got: %v", tt.field, tt.value, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("expected %s = %s to be rejected", tt.field, tt.value)
+			}
+			cfgErr, ok := err.(*ConfigError)
+			if !ok {
+				t.Fatalf("expected *ConfigError, got %T", err)
+			}
+			var found *FieldError
+			for i := range cfgErr.Errors {
+				if cfgErr.Errors[i].Field == tt.field {
+					found = &cfgErr.Errors[i]
+					break
+				}
+			}
+			if found == nil {
+				t.Fatalf("expected %s field error, got: %v", tt.field, err)
+			}
+			if found.Message != tt.want {
+				t.Errorf("%s message = %q, want %q", tt.field, found.Message, tt.want)
+			}
+			// The wrapped error names the field too: that is what an operator
+			// greps for in the log of the pod that did not start.
+			if !strings.Contains(err.Error(), tt.field+": "+tt.want) {
+				t.Errorf("wrapped error does not carry %q: %v", tt.field+": "+tt.want, err)
+			}
+		})
+	}
+}
+
+func TestValidate_ServerTimeoutAtOrAboveMinimum(t *testing.T) {
+	// Literal durations: the floor is checked against 1s itself, not against the
+	// constant the validator uses, so raising the constant fails this test.
+	for _, d := range []time.Duration{1 * time.Second, 2 * time.Second, 5 * time.Second, 10 * time.Second, 120 * time.Second} {
+		t.Run(d.String(), func(t *testing.T) {
+			cfg := Default()
+			cfg.Server.ReadTimeout = d
+			cfg.Server.WriteTimeout = d
+			cfg.Server.IdleTimeout = d
+			if err := Validate(cfg); err != nil {
+				t.Fatalf("expected %s to be accepted, got: %v", d, err)
+			}
+		})
+	}
+}
+
+// The shipped defaults file is what a reader of defaults/config/defaults.yaml
+// believes the server will run with. The loader does not read it (defaults come
+// from the Default() literal), so nothing else would notice the two disagreeing:
+// this test decodes the real embedded file and compares the three timeouts with
+// literal values, then checks that decoding the file over Default() still
+// validates.
+func TestValidate_EmbeddedDefaultsYAMLServerTimeouts(t *testing.T) {
+	data, err := fs.ReadFile(blogflow.Defaults, "config/defaults.yaml")
+	if err != nil {
+		t.Fatalf("reading embedded config/defaults.yaml: %v", err)
+	}
+
+	var fromYAML Config
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&fromYAML); err != nil {
+		t.Fatalf("decoding embedded config/defaults.yaml: %v", err)
+	}
+
+	for _, tt := range []struct {
+		name string
+		got  time.Duration
+		want time.Duration
+	}{
+		{"read_timeout", fromYAML.Server.ReadTimeout, 5 * time.Second},
+		{"write_timeout", fromYAML.Server.WriteTimeout, 10 * time.Second},
+		{"idle_timeout", fromYAML.Server.IdleTimeout, 120 * time.Second},
+	} {
+		if tt.got != tt.want {
+			t.Errorf("config/defaults.yaml %s = %s, want %s", tt.name, tt.got, tt.want)
+		}
+	}
+
+	over := Default()
+	dec = yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(over); err != nil {
+		t.Fatalf("decoding embedded config/defaults.yaml over Default(): %v", err)
+	}
+	if err := Validate(over); err != nil {
+		t.Fatalf("defaults decoded over Default() must validate, got: %v", err)
+	}
+	if over.Server.ReadTimeout != 5*time.Second || over.Server.WriteTimeout != 10*time.Second || over.Server.IdleTimeout != 120*time.Second {
+		t.Errorf("after decoding defaults: read=%s write=%s idle=%s, want 5s/10s/120s",
+			over.Server.ReadTimeout, over.Server.WriteTimeout, over.Server.IdleTimeout)
 	}
 }
 

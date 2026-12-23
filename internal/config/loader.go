@@ -538,6 +538,17 @@ var (
 	}
 )
 
+// What a zero and a negative server timeout mean to net/http. They are appended
+// to the validation error so the operator sees why the value is refused. For
+// reads and writes: "A zero or negative value means there will be no timeout."
+// For the idle timeout: "If zero, the value of ReadTimeout is used. If
+// negative … there is no timeout."
+const (
+	readWriteNoLimit    = "zero or negative means no limit, so a slow client could hold a connection open indefinitely"
+	idleZeroReusesRead  = "0 does not turn the limit off, it reuses server.read_timeout"
+	idleNegativeNoLimit = "a negative value means no limit, so a client could hold an idle connection open indefinitely"
+)
+
 // Validate checks a Config for structural and semantic correctness.
 func Validate(cfg *Config) error {
 	var errs []FieldError
@@ -595,26 +606,38 @@ func Validate(cfg *Config) error {
 		})
 	}
 
-	// Server timeouts: must be > 0
-	if cfg.Server.ReadTimeout <= 0 {
+	// Server timeouts: every value must be at least MinServerTimeout. A sub-second
+	// value is below any realistic request budget, and zero or negative values
+	// have their own meaning in net/http, spelled out per field below. All of them
+	// are rejected rather than clamped, so the running listeners never silently
+	// differ from the configuration an operator wrote.
+	for _, tc := range []struct {
+		field string
+		value time.Duration
+		// atZero and belowZero say what this field's value means to net/http at
+		// and below zero; they differ because idle_timeout: 0 falls back to
+		// read_timeout instead of turning the limit off.
+		atZero    string
+		belowZero string
+	}{
+		{"server.read_timeout", cfg.Server.ReadTimeout, readWriteNoLimit, readWriteNoLimit},
+		{"server.write_timeout", cfg.Server.WriteTimeout, readWriteNoLimit, readWriteNoLimit},
+		{"server.idle_timeout", cfg.Server.IdleTimeout, idleZeroReusesRead, idleNegativeNoLimit},
+	} {
+		if tc.value >= MinServerTimeout {
+			continue
+		}
+		msg := fmt.Sprintf("must be at least %s (got %s)", MinServerTimeout, tc.value)
+		switch {
+		case tc.value == 0:
+			msg += " — " + tc.atZero
+		case tc.value < 0:
+			msg += " — " + tc.belowZero
+		}
 		errs = append(errs, FieldError{
-			Field:   "server.read_timeout",
-			Value:   cfg.Server.ReadTimeout,
-			Message: "must be greater than 0",
-		})
-	}
-	if cfg.Server.WriteTimeout <= 0 {
-		errs = append(errs, FieldError{
-			Field:   "server.write_timeout",
-			Value:   cfg.Server.WriteTimeout,
-			Message: "must be greater than 0",
-		})
-	}
-	if cfg.Server.IdleTimeout <= 0 {
-		errs = append(errs, FieldError{
-			Field:   "server.idle_timeout",
-			Value:   cfg.Server.IdleTimeout,
-			Message: "must be greater than 0",
+			Field:   tc.field,
+			Value:   tc.value,
+			Message: msg,
 		})
 	}
 

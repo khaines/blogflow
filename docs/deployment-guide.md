@@ -21,6 +21,7 @@ description: "How to deploy BlogFlow: local dev, K8s sidecar, K8s webhook, Docke
 - [Health & Readiness Endpoints](#health--readiness-endpoints)
 - [Observability](#observability)
 - [Helm Chart Installation](#helm-chart-installation)
+- [Server timeout rules](#server-timeout-rules)
 - [Authentication Reference](#authentication-reference)
 - [Environment Variable Reference](#environment-variable-reference)
 
@@ -1690,6 +1691,96 @@ helm upgrade blogflow deploy/helm/blogflow/ --set sync.sidecar.repo=https://gith
 
 ---
 
+## Server timeout rules
+
+| Setting | Environment variable | Default | What it limits |
+|---|---|---|---|
+| `server.read_timeout` | `BLOGFLOW_SERVER_READ_TIMEOUT` | `5s` | Receiving a whole request, including the body. Headers have their own fixed 5s limit, which applies even when this value is lower |
+| `server.write_timeout` | `BLOGFLOW_SERVER_WRITE_TIMEOUT` | `10s` | The time from the end of the request headers until the response is sent, including the time to build it. A response that takes longer is cut off |
+| `server.idle_timeout` | `BLOGFLOW_SERVER_IDLE_TIMEOUT` | `120s` | Waiting for the next request on an open connection |
+
+Each value must be a duration of at least `1s`, with a unit, such as `5s` or `2m`.
+BlogFlow does not start with a lower value, including `0`. There is no maximum: a
+very long timeout is accepted but protects no better than no timeout. The values
+apply to the main port and to `server.ops_port`.
+
+An environment variable overrides `site.yaml`. One that is set but empty also
+stops BlogFlow from starting: remove it, or give it a value.
+
+BlogFlow reads `site.yaml` only when it is started with `--config`. The Helm chart
+([#383](https://github.com/khaines/blogflow/issues/383)) and `examples/k8s/sidecar`
+([#387](https://github.com/khaines/blogflow/issues/387)) do not pass it yet. The
+Compose example in Pattern 4 does, but BlogFlow ignores it there, because `serve`
+comes first in `command`
+([#407](https://github.com/khaines/blogflow/issues/407)). In all three, only the
+environment variables count. For the chart, set them under `env` in your values.
+Correct low values in the unread files too, because they will apply once `--config`
+takes effect.
+
+**If BlogFlow does not start**
+
+Look for this line in the log of the new pod, container or revision:
+
+```
+level=ERROR msg="failed to load configuration" error="config validation failed (1 errors): server.read_timeout: must be at least 1s (got 200ms)"
+```
+
+The error names the `site.yaml` setting even if the value came from the environment
+variable, so check both. Raise the value to at least `1s`. You do not need to roll
+back. In `site.yaml`, a number without a unit, including a bare `0`, is refused
+earlier: the error then starts with `parsing site.yaml` and gives the line number.
+Write the value with a unit, such as `5s`.
+
+- **Kubernetes:** with the default rolling update, the new pod crash-loops, the
+  previous pod keeps serving, and the rollout stalls. A plain `helm upgrade` still
+  reports success, so check `kubectl rollout status`. Correct the value and apply
+  it. If you changed only a ConfigMap from `examples/k8s`, also restart the pods:
+  `kubectl rollout restart deployment/blogflow -n blogflow`.
+- **Docker Compose:** the site is down, and the container restarts until the value
+  is fixed. After a change to `site.yaml`, run `docker compose restart blogflow`.
+  After a change to an environment variable, run `docker compose up -d`.
+- **Azure Container Apps:** the new revision does not become healthy, and traffic
+  stays on the previous one. The `Deploy` workflow in this repository fails. Correct
+  the variable where you set it. If that is `container-app.bicep`, run a full Bicep
+  deployment: with the `Deploy` workflow, push the change to `main`, or select
+  `full_deploy` in a manual run. An image-only update keeps the old value.
+
+**Changing a timeout**
+
+Restart BlogFlow after the change and check the `server timeouts effective` line,
+which it logs once at each successful start. Don't leave the restart for later: a
+refused value can go unnoticed until the next restart, and then BlogFlow does not
+start.
+
+A content sync also reloads the config, but it does not change the running timeouts:
+
+- A changed timeout logs a WARN, `server.<name>_timeout change ignored until restart`,
+  with the running and the configured value.
+- A timeout below `1s` logs `config reload failed`. Nothing from the new config is
+  applied, but content still updates. Fix it before the next restart.
+
+**Upgrading from v0.5.0 or older**
+
+Those versions accept values between `0` and `1s`. Raise them before the upgrade or
+together with it: v0.5.0 accepts the higher values too.
+
+If you also move to the current `examples/k8s/webhook` manifest, check your existing
+ConfigMap first. The v0.5.0 manifest did not pass `--config`, so BlogFlow never read
+that file, and now it does. Raise low timeouts, and remove `theme.path: /data/theme`,
+which the v0.5.0 example contained: BlogFlow does not start with an absolute
+`theme.path`.
+
+**Rolling back to v0.5.0 or older**
+
+The timeouts need no change, because those versions accept every value that this one
+accepts. The rollback itself is not always safe. `helm rollback`,
+`kubectl rollout undo` or an old Azure Container Apps revision can bring back an old
+repository URL, and v0.5.0 can then send the current git credential to it, even over
+`http://`. Follow the rollback steps in
+[Repository URL rules](#repository-url-rules) first.
+
+---
+
 ## Authentication Reference
 
 BlogFlow loads git authentication from environment variables at startup via
@@ -1945,9 +2036,9 @@ and feed options, see the inline comments in the config examples above.
 | `BLOGFLOW_SERVER_PORT` | HTTP listen port | `8080` | All patterns |
 | `BLOGFLOW_SERVER_TLS_TERMINATED` | Enable HSTS header | `false` | Production patterns |
 | `BLOGFLOW_SERVER_HSTS_MAX_AGE` | HSTS max-age in seconds | `63072000` | Production patterns |
-| `BLOGFLOW_SERVER_READ_TIMEOUT` | HTTP read timeout | `5s` | All patterns |
-| `BLOGFLOW_SERVER_WRITE_TIMEOUT` | HTTP write timeout | `10s` | All patterns |
-| `BLOGFLOW_SERVER_IDLE_TIMEOUT` | HTTP idle timeout | `120s` | All patterns |
+| `BLOGFLOW_SERVER_READ_TIMEOUT` | HTTP read timeout (Go duration, at least 1s) | `5s` | All patterns |
+| `BLOGFLOW_SERVER_WRITE_TIMEOUT` | HTTP write timeout (Go duration, at least 1s) | `10s` | All patterns |
+| `BLOGFLOW_SERVER_IDLE_TIMEOUT` | HTTP idle timeout (Go duration, at least 1s) | `120s` | All patterns |
 | `BLOGFLOW_SITE_BASE_URL` | Canonical site URL | `http://localhost:8080` | All patterns |
 | `BLOGFLOW_CACHE_ENABLED` | Enable/disable render cache | `true` | All patterns |
 | `BLOGFLOW_SYNC_WEBHOOK_RATE_LIMIT` | Per-IP webhook budgets per minute (rejected and verified, counted separately) | `10` | Webhook patterns (3, 4) |

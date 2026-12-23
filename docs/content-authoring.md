@@ -650,9 +650,9 @@ theme:
 # ─── Server ───────────────────────────────────────────────────
 server:
   port: 8080                         # int      — listen port (1–65535)
-  read_timeout: "5s"                 # duration — HTTP read timeout
-  write_timeout: "10s"               # duration — HTTP write timeout
-  idle_timeout: "120s"               # duration — keep-alive idle timeout
+  read_timeout: "5s"                 # duration — HTTP read timeout (min 1s)
+  write_timeout: "10s"               # duration — HTTP write timeout (min 1s)
+  idle_timeout: "120s"               # duration — keep-alive idle timeout (min 1s)
 
 # ─── Cache ────────────────────────────────────────────────────
 cache:
@@ -683,7 +683,7 @@ feed:
 | Field                | Constraint                                    |
 |----------------------|-----------------------------------------------|
 | `server.port`        | 1–65535                                       |
-| `server.*_timeout`   | Must be > 0                                   |
+| `server.*_timeout`   | Go duration, at least 1s; 0/negative rejected |
 | `site.base_url`      | Valid HTTP/HTTPS URL with non-empty host       |
 | `content.*_dir`      | Relative paths only; no `..` or absolute paths |
 | `content.posts_per_page` | 1–100                                     |
@@ -704,9 +704,9 @@ All environment variables use the `BLOGFLOW_` prefix:
 | `BLOGFLOW_SITE_DESCRIPTION`        | `site.description`           | string   |
 | `BLOGFLOW_SITE_BASE_URL`           | `site.base_url`              | string   |
 | `BLOGFLOW_SERVER_PORT`             | `server.port`                | int      |
-| `BLOGFLOW_SERVER_READ_TIMEOUT`     | `server.read_timeout`        | duration |
-| `BLOGFLOW_SERVER_WRITE_TIMEOUT`    | `server.write_timeout`       | duration |
-| `BLOGFLOW_SERVER_IDLE_TIMEOUT`     | `server.idle_timeout`        | duration |
+| `BLOGFLOW_SERVER_READ_TIMEOUT`     | `server.read_timeout`        | duration (at least 1s) |
+| `BLOGFLOW_SERVER_WRITE_TIMEOUT`    | `server.write_timeout`       | duration (at least 1s) |
+| `BLOGFLOW_SERVER_IDLE_TIMEOUT`     | `server.idle_timeout`        | duration (at least 1s) |
 | `BLOGFLOW_CACHE_ENABLED`           | `cache.enabled`              | bool     |
 | `BLOGFLOW_SYNC_STRATEGY`           | `sync.strategy`              | string   |
 | `BLOGFLOW_SYNC_REPO`               | `sync.repo`                  | string   |
