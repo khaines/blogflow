@@ -231,7 +231,24 @@ func NewFromEmbed(defaults embed.FS, prefix string) (*OverlayFS, error) {
 // layer that contains it, or fs.ErrNotExist if no layer has it.
 // Only fs.ErrNotExist triggers fallthrough; other errors (EACCES, EIO)
 // are returned immediately.
-func (o *OverlayFS) Open(name string) (fs.File, error) {
+func (o *OverlayFS) Open(name string) (fs.File, error) { return o.open(name, nil, true) }
+
+// open is Open with an optional resolved-path policy. allow is called with the
+// path name resolves to inside the layer that serves it, slash-separated and
+// relative to that layer's root; false refuses the name with fs.ErrPermission.
+// A nil allow is the historical behaviour exactly, and is what every caller
+// outside PublicSub uses.
+//
+// The policy is decided from the same layer snapshot and the same open that
+// produced the handle, so the layer that is checked is the layer that is served:
+// there is no second lookup that could pick a different layer. A refusal closes
+// the handle and never falls through to a lower layer.
+//
+// remember false resolves the name in the same way but records nothing in the
+// negative cache, so a reader that must not change what a later request sees (the
+// static scan) leaves the cache alone. The lookup still happens: a reader sees the
+// same layer that a request before it would get.
+func (o *OverlayFS) open(name string, allow func(rel string) bool, remember bool) (fs.File, error) {
 	if !fs.ValidPath(name) {
 		if o.metrics != nil {
 			o.metrics.pathRejected.WithLabelValues(classifyInvalidPath(name)).Inc()
@@ -272,17 +289,27 @@ func (o *OverlayFS) Open(name string) (fs.File, error) {
 	}
 
 	for i := startLayer; i < len(layers); i++ {
+		if allow != nil && i < len(o.layerMeta) && o.layerMeta[i].isDisk {
+			// Opening a named pipe blocks until a writer appears, and a device can
+			// block or stream forever. Refuse anything that is neither a directory
+			// nor a regular file before opening it; errors are left for Open to
+			// report. fs.Stat follows a link, so a link to a pipe is refused too.
+			if info, statErr := fs.Stat(layers[i], name); statErr == nil &&
+				!info.IsDir() && !info.Mode().IsRegular() {
+				return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrPermission}
+			}
+		}
 		f, err := layers[i].Open(name)
 		if err == nil {
-			// S1: Check symlink escape for disk layers
-			if i < len(o.layerMeta) && o.layerMeta[i].isDisk {
-				if symlinkErr := checkSymlinkSafe(o.layerMeta[i].rootPath, name); symlinkErr != nil {
-					_ = f.Close()
-					return nil, symlinkErr
-				}
+			// S1: refuse a symlink escape; with allow set, also apply the
+			// caller's policy to the path resolved in this layer. Both are
+			// decided here, after this layer's own open.
+			if checkErr := o.checkLayer(i, name, allow, false); checkErr != nil {
+				_ = f.Close()
+				return nil, checkErr
 			}
 			// Cache: record that layers [0, i) don't have this path
-			if i > 0 && (!negCacheHit || i != cachedFirstCandidateLayer) {
+			if remember && i > 0 && (!negCacheHit || i != cachedFirstCandidateLayer) {
 				o.negCacheStoreWithGeneration(name, negCacheEntry{firstCandidateLayer: i}, negCacheGen)
 			}
 			if o.metrics != nil {
@@ -295,6 +322,15 @@ func (o *OverlayFS) Open(name string) (fs.File, error) {
 			return f, nil
 		}
 		if !isNotExist(err) {
+			if allow != nil {
+				// The policy still decides a refused name when this layer answered
+				// with another error: a link to an unreadable hidden file must
+				// answer like a link to a readable one. Only a refusal replaces the
+				// layer's error; a fault is the layer's to report.
+				if checkErr := o.checkLayer(i, name, allow, true); checkErr != nil && IsRefusal(checkErr) {
+					return nil, checkErr
+				}
+			}
 			return nil, err // EACCES, EIO — propagate immediately
 		}
 	}
@@ -900,27 +936,82 @@ func readAll(f fs.File) ([]byte, error) {
 // directory. Content layers are git clones, and .git/config can hold the
 // remote URL; a symlink committed to the content repo (e.g.
 // static/x -> ../.git/config) must not be able to publish it.
+//
+// A path this layer does not have is not a symlink problem, so the caller may
+// still fall through to a lower layer; that part of the contract is unchanged.
 func checkSymlinkSafe(root, name string) error {
 	if root == "" {
 		return nil // non-disk layer, skip check
 	}
+	_, err := resolveInLayer(root, name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// resolveInLayer resolves name inside the layer rooted at root and returns the
+// slash-separated path relative to root. A denied component is refused with
+// fs.ErrPermission and a path that resolves outside root with fs.ErrInvalid;
+// errors from the resolution itself are returned unchanged.
+func resolveInLayer(root, name string) (string, error) {
 	if hasDeniedComponent(name) {
-		return &fs.PathError{Op: "open", Path: name, Err: fs.ErrPermission}
+		return "", &fs.PathError{Op: "open", Path: name, Err: fs.ErrPermission}
 	}
 	fullPath := filepath.Join(root, filepath.FromSlash(name))
 	resolved, err := filepath.EvalSymlinks(fullPath)
 	if err != nil {
-		// Path doesn't exist in this layer — not a symlink issue, allow fallthrough
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		return err
+		return "", err
 	}
-	// Verify resolved path is still under root
+	// Verify the resolved path is still under root
 	if !strings.HasPrefix(resolved, root+string(filepath.Separator)) && resolved != root {
-		return &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
+		return "", &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
 	}
-	if rel, relErr := filepath.Rel(root, resolved); relErr == nil && hasDeniedComponent(filepath.ToSlash(rel)) {
+	rel, relErr := filepath.Rel(root, resolved)
+	if relErr != nil {
+		return "", relErr
+	}
+	relSlash := filepath.ToSlash(rel)
+	if hasDeniedComponent(relSlash) {
+		return "", &fs.PathError{Op: "open", Path: name, Err: fs.ErrPermission}
+	}
+	return relSlash, nil
+}
+
+// checkLayer applies the rules of layer i to name. With allow nil it is
+// checkSymlinkSafe, unchanged: the historical contract every other reader relies
+// on. With allow set the path is resolved once inside this layer and the policy
+// decides. Resolution failures are closed rather than ignored, and a permission
+// error while resolving is a refusal, so a refused name answers the same whether
+// or not the file it points at happens to be readable.
+func (o *OverlayFS) checkLayer(i int, name string, allow func(rel string) bool, openFailed bool) error {
+	root := ""
+	if i < len(o.layerMeta) && o.layerMeta[i].isDisk {
+		root = o.layerMeta[i].rootPath
+	}
+	if allow == nil {
+		return checkSymlinkSafe(root, name)
+	}
+	rel := name // a non-disk layer has no links to resolve
+	if root != "" {
+		resolved, err := resolveInLayer(root, name)
+		if err != nil {
+			if !isHostPermissionErr(err) {
+				return err // already a refusal, or the filesystem's own error
+			}
+			// A permission error while resolving is the host's own error only when
+			// the request path names no link, the walk stopped on an unreadable
+			// directory, and policy allows the requested name. Every other outcome
+			// is a refusal: a hidden request name stays a 404, and an error after a
+			// successful open stays a refusal.
+			if openFailed && allow(name) && blockedByHost(root, name) {
+				return err // the caller keeps the original Open error
+			}
+			return &fs.PathError{Op: "open", Path: name, Err: fs.ErrPermission}
+		}
+		rel = resolved
+	}
+	if !allow(rel) {
 		return &fs.PathError{Op: "open", Path: name, Err: fs.ErrPermission}
 	}
 	return nil
@@ -982,6 +1073,12 @@ func hasDeniedComponent(name string) bool {
 	}
 	return false
 }
+
+// IsDeniedEntryName reports whether a single path element is one the overlay
+// never publishes: ".git" (case-insensitive) or an element inside the reserved
+// ".blogflow-" namespace. Callers that walk a layer use it to skip the entries a
+// request can never reach.
+func IsDeniedEntryName(name string) bool { return isDeniedName(name) }
 
 // isDeniedName reports whether a single path element must not be published.
 func isDeniedName(name string) bool {

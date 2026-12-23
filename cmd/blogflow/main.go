@@ -194,7 +194,17 @@ func main() {
 
 	// 7. Build handler dependencies
 	deps := handlers.NewDeps(cfg, idx, themeEngine)
-	deps.Overlay = contentOverlay
+	// The static homepage reads one file that configuration names, so it gets the
+	// resolved-path rule through a view of the overlay root, without the
+	// requested-name and directory rules that belong to the /static/ mount (see
+	// internal/server.safeStaticFS for which rule lives where).
+	homepageFS, homepageErr := contentOverlay.PublicSub(".")
+	if homepageErr != nil {
+		logger.Warn("homepage overlay view unavailable — the static homepage falls back to the post list",
+			"error", homepageErr)
+	} else {
+		deps.Overlay = homepageFS
+	}
 	deps.SetSearchEnabled(cfg.Search.Enabled)
 
 	// Build the initial search index (when enabled) and publish the
@@ -219,10 +229,27 @@ func main() {
 	// the values the listeners bound, and a reload cannot change them.
 	cfgLoader.OnChange(newReloadHandler(deps.SetConfig, runningRepo, runningBranch, *contentRepo, *contentBranch, serverTimeoutsFrom(cfg), logger))
 
+	// 7b. The static asset view. PublicSub holds the resolved-path rule; the
+	// requested-name, regular-file and error-mapping rules are applied by
+	// RegisterRoutes through server.safeStaticFS.
+	staticFS, fsErr := contentOverlay.PublicSub("static")
+	if fsErr != nil {
+		logger.Warn("static directory not available — /static/ routes will 404", "error", fsErr)
+		staticFS = nil
+	}
+	var staticScanner *server.StaticScanner
+	if staticFS != nil {
+		staticScanner = server.NewStaticScanner(contentOverlay, staticFS, logger)
+	}
+
 	// 8. Content reloader for sync strategies. A pull, when the strategy has one,
 	// runs on the strategy's own worker (gitops.WebhookStrategy / PollStrategy),
 	// never on the request path.
 	reloader := newContentReloader(scanner, contentOverlay, deps, renderCache, cfgLoader, themeEngine, logger)
+	if staticScanner != nil {
+		// The static check runs after a reload that succeeded, never before it.
+		reloader = withStaticScan(reloader, staticScanner.Trigger)
+	}
 
 	// 9. Initialize and wire the sync strategy. One unconditional call keeps every
 	// wiring decision inside buildSyncStrategy, where it is testable.
@@ -233,12 +260,6 @@ func main() {
 	}
 
 	// 10. Register routes
-	staticFS, fsErr := fs.Sub(contentOverlay, "static")
-	if fsErr != nil {
-		logger.Warn("static directory not available — /static/ routes will 404", "error", fsErr)
-		staticFS = nil
-	}
-
 	feedHandler := handlers.NewFeedHandler(deps)
 	sitemapHandler := handlers.NewSitemapHandler(deps)
 
@@ -261,6 +282,12 @@ func main() {
 	}
 	srv.RegisterRoutes(routeOpts)
 	srv.SetContentChecker(deps)
+
+	// Report what /static/ refuses: once now, and once after each content reload.
+	// It runs in the background so it never delays startup or readiness.
+	if staticScanner != nil {
+		staticScanner.Trigger()
+	}
 
 	// 11. Start sync strategy (non-fatal: a blog with embedded defaults has nothing to watch)
 	syncCtx, syncCancel := context.WithCancel(context.Background())

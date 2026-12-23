@@ -272,14 +272,16 @@ content/
 ├── pages/                    # Static pages (configurable: content.pages_dir)
 │   ├── about.md
 │   └── contact.md
-└── media/                    # Images and assets (configurable: content.media_dir)
-    └── images/
-        ├── hero.png
-        └── diagram.svg
+└── static/                   # Served at /static/ (images, CSS, JS)
+    └── media/
+        └── images/
+            ├── hero.png
+            └── diagram.svg
 ```
 
-**Directory names** (`posts`, `pages`, `media`) are configurable in `site.yaml`
-but the defaults above are conventional.
+**Directory names** (`posts`, `pages`) are configurable in `site.yaml`; the
+defaults above are conventional. `content.media_dir` has no effect yet (#418):
+put images under `static/`.
 
 **Content scanning**:
 
@@ -395,8 +397,9 @@ blog-content/
 │   └── hello-world.md
 ├── pages/
 │   └── about.md
-└── media/
-    └── images/
+└── static/
+    └── media/
+        └── images/
 
 # Theme repo (designers own this)
 blog-theme/
@@ -573,21 +576,23 @@ sudo systemctl restart blogflow
 
 ### Where to Put Images
 
-Place images in the `media/` directory (configurable via `content.media_dir`):
+Place images in `static/media/` in your content directory:
 
 ```
 content/
-└── media/
-    └── images/
-        ├── hero.png
-        ├── architecture-diagram.svg
-        └── screenshot.jpg
+└── static/
+    └── media/
+        └── images/
+            ├── hero.png
+            ├── architecture-diagram.svg
+            └── screenshot.jpg
 ```
 
 ### Referencing Images in Markdown
 
-All static assets — including media — are served under the `/static/` URL
-prefix by the HTTP server. Use that prefix when referencing images:
+Files under `static/` are served under the `/static/` URL prefix. Use that
+prefix when referencing images. Directories, and names that start with `.`,
+return 404 ([Static asset rules](deployment-guide.md#static-asset-rules)):
 
 ```markdown
 ![Architecture diagram](/static/media/images/architecture-diagram.svg)
@@ -601,12 +606,14 @@ Images are resolved through the overlay filesystem. The resolution order
 (highest priority first):
 
 1. **Theme layer** — theme-provided images
-2. **Content layer** — your `media/` directory (most common)
+2. **Content layer** — your `static/` directory (most common)
 3. **Config layer** — configuration-level assets
 4. **Defaults layer** — embedded default assets (e.g., `favicon.svg`)
 
-Files placed in `content/media/` are served at `/static/media/…` by the HTTP
-server via the overlay FS.
+A file at `content/static/media/images/hero.png` is served at
+`/static/media/images/hero.png`. Files in a top-level `content/media/`
+directory are not served: move them to `content/static/media/`. The
+`content.media_dir` setting has no effect yet (#418).
 
 ---
 
@@ -637,7 +644,7 @@ site:
 content:
   posts_dir: "posts"                 # string — relative path to posts directory
   pages_dir: "pages"                 # string — relative path to pages directory
-  media_dir: "media"                 # string — relative path to media directory
+  media_dir: "media"                 # string — not used yet; put images in static/media/ (#418)
   posts_per_page: 10                 # int    — posts per listing page (1–100)
   date_format: "January 2, 2006"    # string — Go time layout for display
   summary_length: 200               # int    — auto-summary character count (50–1000)

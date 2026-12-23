@@ -317,7 +317,7 @@ var Defaults fs.FS
 | Theme engine | `templates/*.html` | `templates/base.html` |
 | Theme engine | `templates/partials/*.html` | `templates/partials/header.html` |
 | Config system | `config/defaults.yaml` | `config/defaults.yaml` |
-| HTTP server (static) | `static/**` | `static/css/main.css` |
+| HTTP server (static) | `static/**` — a regular file with a public name; no directory, no dot-prefixed element | `static/css/main.css` |
 | Content pipeline | `content/pages/*.md` | `content/pages/about.md` |
 
 ### 2.6 Dependencies

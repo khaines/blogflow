@@ -15,6 +15,7 @@ import (
 
 	"github.com/khaines/blogflow/internal/config"
 	"github.com/khaines/blogflow/internal/content"
+	"github.com/khaines/blogflow/internal/overlayfs"
 	"github.com/khaines/blogflow/internal/search"
 	"github.com/khaines/blogflow/internal/theme"
 )
@@ -56,6 +57,14 @@ type Deps struct {
 	// staticHTML caches the rendered static homepage content.
 	// Cleared on content sync (SetSnapshot/SetIndex).
 	staticHTML atomic.Pointer[[]byte]
+
+	// staticHomeWarned records that the refusal of the configured static
+	// homepage has already been logged. Every visitor to "/" would otherwise
+	// produce the same WARN, and an unauthenticated request must not be able to
+	// fill the log. Cleared with staticHTML: a content reload or a config change
+	// can change the answer, and the reason for the refusal is then worth
+	// repeating once.
+	staticHomeWarned atomic.Bool
 }
 
 // NewDeps creates a Deps with the given dependencies.
@@ -73,7 +82,8 @@ func (d *Deps) LoadConfig() *config.Config { return d.config.Load() }
 // homepage so a changed homepage path takes effect immediately.
 func (d *Deps) SetConfig(cfg *config.Config) {
 	d.config.Store(cfg)
-	d.staticHTML.Store(nil) // invalidate; homepage path may have changed
+	d.staticHTML.Store(nil)         // invalidate; homepage path may have changed
+	d.staticHomeWarned.Store(false) // a new config may be refused for a new reason
 }
 
 // NextGeneration returns the next monotonic snapshot generation. Reloaders call
@@ -113,7 +123,8 @@ func (d *Deps) LoadSearch() *search.SearchIndex {
 // the cached static homepage.
 func (d *Deps) SetSnapshot(gen uint64, idx *content.Index, si *search.SearchIndex) {
 	d.snap.Store(&SiteSnapshot{Generation: gen, Content: idx, Search: si})
-	d.staticHTML.Store(nil) // invalidate static homepage cache
+	d.staticHTML.Store(nil)         // invalidate static homepage cache
+	d.staticHomeWarned.Store(false) // new content may be refused for a new reason
 }
 
 // SetIndex atomically replaces the content index with a new generation that has
@@ -241,6 +252,20 @@ func serveStaticHome(w http.ResponseWriter, r *http.Request, deps *Deps, hp stri
 
 	data, err := fs.ReadFile(deps.Overlay, filePath)
 	if err != nil {
+		if overlayfs.IsRefusal(err) {
+			// Refused by the resolved-path rule: the configured path is, or goes
+			// through, a link to a hidden file or directory. Warn once until the
+			// next content reload or config change, because every visitor to "/"
+			// would otherwise log the same line.
+			if deps.staticHomeWarned.CompareAndSwap(false, true) {
+				slog.Warn("static homepage refused, falling back to post list",
+					"path", filePath, "homepage", hp)
+			}
+			fallback(w, r)
+			return
+		}
+		// Not a refusal: the file is missing, unreadable, or the filesystem
+		// faulted. An unreadable file must not be reported as refused.
 		slog.Warn("static homepage file not found, falling back to post list",
 			"path", filePath, "homepage", hp, "error", err)
 		fallback(w, r)

@@ -500,7 +500,7 @@ related classes:
 
 ### Serving Static Files
 
-All files under `static/` in your theme (or the defaults) are served at the
+Files under `static/` in your theme (or the defaults) are served at the
 `/static/` URL prefix:
 
 | File Path                       | Served At                     |
@@ -508,6 +508,11 @@ All files under `static/` in your theme (or the defaults) are served at the
 | `static/css/main.css`           | `/static/css/main.css`        |
 | `static/images/favicon.svg`     | `/static/images/favicon.svg`  |
 | `static/js/app.js`              | `/static/js/app.js`           |
+
+Directories are not served, so link to each file by its full URL and do not
+name a file `index.html`. Files and directories whose names start with `.`,
+and links to them, return 404. See
+[Static asset rules](deployment-guide.md#static-asset-rules).
 
 ### Referencing in Templates
 

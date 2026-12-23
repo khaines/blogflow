@@ -22,6 +22,7 @@ description: "How to deploy BlogFlow: local dev, K8s sidecar, K8s webhook, Docke
 - [Observability](#observability)
 - [Helm Chart Installation](#helm-chart-installation)
 - [Server timeout rules](#server-timeout-rules)
+- [Static asset rules](#static-asset-rules)
 - [Authentication Reference](#authentication-reference)
 - [Environment Variable Reference](#environment-variable-reference)
 
@@ -1778,6 +1779,201 @@ accepts. The rollback itself is not always safe. `helm rollback`,
 repository URL, and v0.5.0 can then send the current git credential to it, even over
 `http://`. Follow the rollback steps in
 [Repository URL rules](#repository-url-rules) first.
+
+---
+
+## Static asset rules
+
+BlogFlow serves files from `static/` under `/static/`. It looks in the theme, the
+content directory, the config directory and the embedded defaults, in that order,
+and the first match wins. It never serves a directory or a hidden file. A file is
+hidden if its name, or the name of a directory above it, starts with `.`.
+
+| Request | Response |
+|---|---|
+| `/static/css/main.css` | The file |
+| `/static/`, `/static/css`, `/static/css/` | 404. Directories are not listed |
+| `/static/docs/index.html` | Redirects to `/static/docs/`, which returns 404. Give the file another name |
+| `/static/.env`, `/static/.well-known/security.txt` | 404 |
+| A symbolic link to a hidden file, into `.git`, or to a file outside the theme, content or config directory that holds the link | 404 |
+| A file that BlogFlow has no permission to read, or any public name in a directory that it has no permission to enter | 403. Fix the permissions. If the path goes through a link into such a directory, the response is 404 |
+
+Every refused request gets the same 404 as a missing file. A link to any other file in
+the same directory tree is followed, so that file is public. File types are not
+restricted: a file with a public name, such as `static/backup.sql`, is served. Files
+mounted from a Kubernetes ConfigMap or Secret work as usual, although Kubernetes links
+them through hidden directories.
+
+`site.homepage: "static:<path>"` may name an `index.html`. If the file is a link to a
+hidden file, BlogFlow shows the post list and logs `static homepage refused`. This
+includes a path that goes through git-sync's link, such as
+`static:current/docs/index.html`, because git-sync keeps its checkouts in a hidden
+directory. Use one of these instead:
+
+- `page:<slug>` shows a Markdown page from your pages directory.
+- `static:home.html` shows an HTML file that you save as `home.html` in the directory
+  that you pass with `--config`, for example as a second key in the ConfigMap that
+  holds `site.yaml`. This file does not update from the repository.
+
+After you change `site.homepage` in `site.yaml`, or this file, BlogFlow can show the old
+homepage until the next content reload or restart. `BLOGFLOW_SITE_HOMEPAGE` overrides
+`site.yaml`, and a new value takes effect only when BlogFlow starts with it.
+
+Do not point `--content` at git-sync's link to keep the old path. BlogFlow follows that
+link only at startup ([#319](https://github.com/khaines/blogflow/issues/319)), so your
+posts can disappear at the next git-sync update.
+
+At startup and after each content reload, BlogFlow checks `static/` and logs the
+hidden files and refused links that it finds, naming the first 20:
+
+```
+level=WARN msg="static file refused" path=static/.env
+level=INFO msg="static scan completed" refused=1 unreadable=0 linked_dirs_skipped=0 complete=true
+```
+
+These lines are a notice. They do not replace the `find` command below. Only `refused=0`
+together with `complete=true` means that BlogFlow found nothing to refuse when the check
+ran. `complete=false` means that there can be more files that it did not report: it
+stopped at 10,000 entries, could not read a file or directory, or skipped a directory
+that is a link (`linked_dirs_skipped`), as it does on every check. Check those
+directories and files yourself, as described under "Upgrading from v0.5.0 or older"
+below.
+
+The totals count every file found, also those not named. A hidden directory is reported
+once, without the files in it. The check does not report a file only because it is named
+`index.html`, although it cannot be opened under `/static/`. It also does not report
+`.gitkeep` files, `.git`, names that start with `.blogflow-` or, in a directory that has
+a `..data` link, `..data` itself and names like `..2026_01_31_10_00_00.123`, which
+Kubernetes creates for a mount. With the `watch` strategy, only a change to a `.md`,
+`.html`, `.css` or `.yaml` file starts a reload, so a new `static/.env` alone is not
+reported until the next reload or restart.
+
+**Publishing a security.txt file**
+
+Save it as `static/security.txt`. Then set up your proxy, ingress or CDN to answer
+`/.well-known/security.txt` with `/static/security.txt`, or to redirect to it.
+
+**Upgrading from v0.5.0 or older**
+
+Those versions list directories and publish hidden files and the targets of links to
+them. This applies if BlogFlow ran with `--content`, `--theme` or `--config`. The
+v0.5.0 Helm chart and `examples/k8s` manifests passed none of them, so they served
+only the built-in static files unless you added one. The current
+`examples/k8s/webhook` manifest passes `--content`, so it publishes your repository's
+`static/` directory.
+
+Do the steps below before the upgrade. Do not stop, restart or upgrade BlogFlow until
+you have done step 1. If it shows that personal data was public, or if you removed such
+a file earlier, also save the log entries (step 4) before you stop, restart or upgrade.
+Personal data includes the names and email addresses in the history in `.git`.
+
+1. In a clone of your content repository, and of your theme repository if you have
+   one, go to the directory that contains `static/` and run:
+
+   ```bash
+   ls -ld static
+   find static/ \( -name '.*' -o -name index.html -o -type l \) -ls
+   ```
+
+   Do the same in the source directory of a bind mount or ConfigMap. The BlogFlow
+   image has no shell, so you cannot run it in the container.
+
+   If the first command shows `static -> …`, `static` itself is a link: check where it
+   leads. If it is not a link and `find` prints nothing, `static/` needs no changes now,
+   but still do the homepage check below and read steps 2 to 4. For each link, check
+   the final target and every directory on the way to it. For a hidden directory, or a
+   link to a directory, check the files in it too.
+
+   If `site.homepage` starts with `static:`, check whether that file, or a directory in
+   its path, is a link.
+2. Handle each result. More than one row can apply:
+
+   | Found | What to do |
+   |---|---|
+   | A hidden file, or a link to one, that contains a password, token or key, personal data or other private data | It was public. Remove the file or link now. Replace each password, token or key (step 3). For personal data, also start step 4 now: there can be a legal deadline |
+   | A link into `.git` | Remove it. If the repository URL ever contained a username, password or token, replace that credential (step 3). If the link was to the whole `.git` directory and the repository is private, its history can have been public too, with removed files and the names and email addresses of authors. Check it as in steps 3 and 4 |
+   | `static` itself, or something in it, is a link to a hidden file or directory, or leads through one, and your pages need it | Replace the link with a copy that has a public name, without any private files. Otherwise those files return 404 after the upgrade |
+   | Another hidden file that a page, app or service uses by its URL, such as `.well-known/security.txt` | If it contains nothing private, save it under a public name and update the URL. If the URL must stay the same, have your proxy or CDN answer it from the new name, as described above for `security.txt` |
+   | `index.html` | Rename it, for example to `guide.html`, and update links to it and to its directory |
+   | `site.homepage` goes through git-sync's link, such as `static:current/docs/index.html` | Change it before the upgrade to one of the two replacements described above; both also work in v0.5.0. Otherwise the homepage becomes the post list |
+   | Any other hidden file with nothing private in it, such as `.gitkeep` | Nothing. It returns 404 after the upgrade |
+
+   Step 1 does not show a `static` link that you made on the content volume yourself.
+   If that link goes through git-sync's link, such as `static -> current/static`,
+   BlogFlow refuses it, and the files behind it return 404 after the upgrade. Before you
+   upgrade, serve those files from a real `static/` directory that is still there when
+   the pod or container is replaced, for example `static/` inside the directory that you
+   pass with `--theme`. Do not make it by hand on an `emptyDir` volume.
+
+3. Replace every disclosed secret at the service that issued it, revoke the old one,
+   and do not put the new one in the repository. Steps 2 and 3 also apply to a file that
+   was removed earlier: it was public while it was there, and it is still in the git
+   history.
+
+   The git credential that BlogFlow uses is the exception, because v0.5.0 can expose
+   the new one too. If it was disclosed, anyone who has it can use it until you revoke
+   it, so upgrade now. As soon as no old version is running, give BlogFlow the new
+   credential and restart it, as in step 4 of the upgrade steps in
+   [Repository URL rules](#repository-url-rules). Check that the log then says
+   `content bootstrap: repository already up to date` or
+   `content bootstrap: repository cloned successfully`, and revoke the old credential.
+
+   If you cannot upgrade now, stop v0.5.0 and revoke the credential. Then start the
+   new version with a new credential. Never start v0.5.0 with the new one. If the
+   repository URL has ever been `http://`, also follow all the upgrade steps in
+   [Repository URL rules](#repository-url-rules).
+4. If a disclosed file contained personal data, this can be a data breach that you
+   must report, even if you removed the file earlier.
+
+   - Before you stop, restart or upgrade BlogFlow, save the access log entries for the
+     file and for any link to it, from BlogFlow and from your proxy or CDN. Otherwise
+     the container logs can be lost. The entries can show who opened the file, but BlogFlow
+     does not log requests that a CDN answered from its cache. They contain IP
+     addresses, so save only the entries that you need, limit who can read them, and
+     delete them when you no longer need them.
+   - Find out now whether you must tell a data protection authority or the people
+     affected, but do not wait for the answer before you upgrade: v0.5.0 can keep the
+     file public. The rules and deadlines depend on the laws that apply to you. For
+     example, the GDPR requires many breaches to be reported to the authority within
+     72 hours after you become aware of them.
+   - The data is still in the git history. If people who must not see it can read the
+     repository, remove it from the history too.
+
+Then upgrade. v0.5.0 does not pull when a webhook arrives, so it can keep publishing a
+removed file until the upgrade replaces it. When the rollout is finished and no old
+version is running, purge the **whole** CDN cache. In Azure Container Apps, deactivate
+every older revision first: in `Multiple` mode they keep running. Without the purge,
+the CDN can keep serving a hidden file that it has cached.
+
+To check the result, open `/static/` on your site: it must return 404. Then look for
+`static file refused` and `static scan completed` in the log. Handle each file named
+there as in steps 2 to 4: v0.5.0 may have published it.
+
+**Rolling back to v0.5.0 or older**
+
+Those versions publish hidden files, link targets and directory listings again, and
+do not log `static file refused`. Before you roll back:
+
+1. Remove hidden files that contain private data, and links to them, from the content
+   and theme repositories, or from the source of a bind mount or ConfigMap. Clean the
+   repository, not only the volume: with an `emptyDir` volume, the old version makes a
+   fresh clone. Run the `find` command above again. Rely on its result, because the log
+   names only the first 20 files and does not check every directory.
+
+   Then restart BlogFlow and check that the change has arrived. If BlogFlow pulls the
+   content, the log must say `content bootstrap: repository already up to date` or
+   `content bootstrap: repository cloned successfully`. If git-sync fetches it, the
+   git-sync log must show your new commit. No `static file refused` line may name a
+   file that you removed. Harmless hidden files can stay.
+
+   After the rollback, v0.5.0 does not pull when a webhook arrives, so a file you
+   remove then stays public until a restart.
+2. Follow the rollback steps in [Repository URL rules](#repository-url-rules).
+   `helm rollback`, `kubectl rollout undo` or an old Azure Container Apps revision
+   can bring back an old repository URL, and v0.5.0 can then send the current git
+   credential to it.
+
+Purge the whole CDN cache again after you return to the new version.
 
 ---
 
