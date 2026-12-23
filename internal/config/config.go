@@ -110,13 +110,27 @@ type CacheConfig struct {
 
 // SyncConfig holds content sync strategy settings.
 type SyncConfig struct {
-	Strategy     string        `yaml:"strategy"`
-	Repo         string        `yaml:"repo"`
-	Branch       string        `yaml:"branch"`
-	CloneDepth   int           `yaml:"clone_depth"`   // git clone/pull depth; default 1, recommended 10
-	PollInterval string        `yaml:"poll_interval"` // Go duration (e.g. "5m"); empty = disabled
-	SparseDirs   []string      `yaml:"sparse_dirs"`   // limit checkout to these dirs; empty = full checkout
-	Webhook      WebhookConfig `yaml:"webhook"`
+	Strategy string `yaml:"strategy"`
+	// Repo is the content repository. Only encrypted transports are accepted
+	// by default: https://, ssh:// and the scheme-less scp-style user@host:path.
+	// Plaintext (http://, git://) and local sources (file://, filesystem paths)
+	// require AllowInsecureRepo. Plaintext is refused even then when the URL has
+	// a username or password, or a git token is configured.
+	//
+	// All of that is enforced by Validate before anything is fetched, and again
+	// for --content-repo in cmd/blogflow. The fetch path does not re-refuse this
+	// value: it checks the URL the checkout was cloned from instead.
+	Repo         string   `yaml:"repo"`
+	Branch       string   `yaml:"branch"`
+	CloneDepth   int      `yaml:"clone_depth"`   // git clone/pull depth; default 1, recommended 10
+	PollInterval string   `yaml:"poll_interval"` // Go duration (e.g. "5m"); empty = disabled
+	SparseDirs   []string `yaml:"sparse_dirs"`   // limit checkout to these dirs; empty = full checkout
+	// AllowInsecureRepo, when true, permits plaintext (http://, git://) and
+	// local (file://, bare path) repo sources for development. It does NOT
+	// permit sending credentials over a plaintext transport.
+	// Env: BLOGFLOW_SYNC_ALLOW_INSECURE_REPO. Default false.
+	AllowInsecureRepo bool          `yaml:"allow_insecure_repo"`
+	Webhook           WebhookConfig `yaml:"webhook"`
 }
 
 // WebhookConfig holds webhook receiver settings.
@@ -239,12 +253,19 @@ func Default() *Config {
 	}
 }
 
-// LogValue implements slog.LogValuer, redacting sensitive fields.
+// LogValue implements slog.LogValuer, redacting sensitive fields. The repository
+// URL is redacted whenever it is set: an accepted value may carry a username and
+// password (https://user:token@host/...), so logging the config must not be a way
+// to print one. An empty value stays empty, because "no content repository" is
+// worth seeing in a log line.
 func (c Config) LogValue() slog.Value {
 	type noMethods Config // break recursion
 	r := noMethods(c)
 	if r.Sync.Webhook.Secret != "" {
 		r.Sync.Webhook.Secret = "[REDACTED]"
+	}
+	if r.Sync.Repo != "" {
+		r.Sync.Repo = "[REDACTED]"
 	}
 	return slog.AnyValue(r)
 }

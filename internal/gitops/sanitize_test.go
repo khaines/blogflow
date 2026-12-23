@@ -344,9 +344,9 @@ func TestWarnRemoteOverride_DedupesOnRawURLs(t *testing.T) {
 	first := "https://u:pw-one@h/o/r.git"     //nolint:gosec // G101: test fixtures, not credentials
 	second := "https://u:pw-two@h/o/r.git"    //nolint:gosec // G101: test fixtures, not credentials
 
-	p.warnRemoteOverride(destPath, persisted, first, false)
-	p.warnRemoteOverride(destPath, persisted, first, false)
-	p.warnRemoteOverride(destPath, persisted, second, false)
+	p.warnRemoteOverride(destPath, persisted, first, false, false)
+	p.warnRemoteOverride(destPath, persisted, first, false, false)
+	p.warnRemoteOverride(destPath, persisted, second, false, false)
 
 	if got, want := strings.Count(logs.String(), "sync.repo no longer matches"), 2; got != want {
 		t.Fatalf("warned %d times for two distinct remotes, want %d; log:\n%s", got, want, logs.String())

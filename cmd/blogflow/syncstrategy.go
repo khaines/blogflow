@@ -128,33 +128,48 @@ func noPullEffect(strategy string) string {
 // syncTargetDriftWarner reports, once per distinct configured value, that a hot
 // reload changed a sync field the running process cannot apply. The pull target is
 // captured at startup; only a restart re-points it.
-func syncTargetDriftWarner(runningRepo, runningBranch string, logger *slog.Logger) func(*config.Config) {
+//
+// The comparison applies the same merge rule as startup to the reloaded config
+// (a flag wins over the file and an empty branch means "main"), so a difference
+// here is exactly what a restart would change. With --content-repo or --content-branch set, the flag still wins
+// after a restart, so a file value that differs — or is missing — is not drift and
+// is not reported. The transport arguments annotate the line when the repository
+// the process is still pulling is unencrypted or local; the exception warning
+// logged immediately before this one carries the same transport.
+func syncTargetDriftWarner(runningRepo, runningBranch, flagRepo, flagBranch string, logger *slog.Logger) func(*config.Config, string, bool) {
 	var mu sync.Mutex
 	reported := make(map[string]bool)
 
-	return func(newCfg *config.Config) {
+	return func(newCfg *config.Config, transportName string, insecure bool) {
 		mu.Lock()
 		defer mu.Unlock()
 
-		if newCfg.Sync.Repo != runningRepo {
-			key := "repo\x00" + newCfg.Sync.Repo
+		repo, branch := effectiveSyncTarget(flagRepo, flagBranch, newCfg)
+
+		if repo != runningRepo {
+			key := "repo\x00" + repo
 			if !reported[key] {
 				reported[key] = true
-				logger.Warn("sync.repo change ignored until restart — the pull target is fixed at startup",
+				args := []any{
 					"running_repo", safeRepoURL(runningRepo),
-					"config_repo", safeRepoURL(newCfg.Sync.Repo),
-				)
+					"config_repo", safeRepoURL(repo),
+				}
+				if insecure {
+					args = append(args, "running_transport", transportName)
+				}
+				logger.Warn("sync.repo change ignored until restart — the pull target is fixed at startup", args...)
 			}
 		}
 
-		if newCfg.Sync.Branch != runningBranch {
-			key := "branch\x00" + newCfg.Sync.Branch
+		if branch != runningBranch {
+			key := "branch\x00" + branch
 			if !reported[key] {
 				reported[key] = true
-				logger.Warn("sync.branch change ignored until restart — the pull target is fixed at startup",
+				args := []any{
 					"running_branch", runningBranch,
-					"config_branch", newCfg.Sync.Branch,
-				)
+					"config_branch", branch,
+				}
+				logger.Warn("sync.branch change ignored until restart — the pull target is fixed at startup", args...)
 			}
 		}
 	}

@@ -884,8 +884,15 @@ func TestCloneOrPull_PersistedCredentialsNotForwarded(t *testing.T) {
 		t.Fatalf("error leaked the persisted credential: %v", err)
 	}
 	logs := buf.String()
-	if !strings.Contains(logs, "BLOGFLOW_GIT_TOKEN") {
-		t.Errorf("expected the override warning to name BLOGFLOW_GIT_TOKEN when persisted credentials are unusable, got: %s", logs)
+	// The configured URL here is http://, so the saved credential is ignored and
+	// the operator is told so. Advising BLOGFLOW_GIT_TOKEN would be wrong on an
+	// unencrypted transport: config validation refuses a token with http:// and
+	// the next start would fail.
+	if !strings.Contains(logs, "ignoring credentials saved in .git/config") {
+		t.Errorf("expected the ignoring-credentials warning, got: %s", logs)
+	}
+	if strings.Contains(logs, "NOT sent to it") || strings.Contains(logs, "set BLOGFLOW_GIT_TOKEN") {
+		t.Errorf("the token advice must not be given for an unencrypted configured URL, got: %s", logs)
 	}
 	if strings.Contains(logs, secret) {
 		t.Fatalf("logs leaked the persisted credential")

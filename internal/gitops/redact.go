@@ -64,45 +64,46 @@ func splitHTTPCredentials(raw string) (string, transport.AuthMethod) {
 	return u.String(), auth
 }
 
-// scrubRemoteCredentials rewrites any http(s) remote URL in the repository
-// config that carries userinfo, removing the credentials. Repositories cloned
-// before credentials were split out of the URL have the token persisted in
-// .git/config; leaving it there would expose it in go-git fetch errors and to
-// anything that can read the file. It reports whether anything was changed.
-// Callers must only scrub when other credentials are configured.
-func scrubRemoteCredentials(repo *git.Repository) (bool, error) {
+// updateSavedRemotes brings the checkout's saved remote URLs up to date in one
+// write. When newOrigin is non-empty it makes the origin's URL list exactly that
+// one entry: both go-git versions fetch URLs[0], and replacing the whole list is the
+// only shape they write back unchanged. A second url entry is dropped from the list
+// deliberately — nothing fetches from it, and keeping it lets go-git reorder the
+// list so a different URL ends up in position 0. An operator's pushurl line is left
+// where it is: go-git keeps that option in .git/config and reads it back into the
+// URL list, so it survives a rewrite that cleans the origin. When scrub is true,
+// credentials are removed from every remote's http(s) URL entries, origin's
+// included.
+//
+// The caller verifies the result by reading the config back: go-git writes the
+// pre-rewrite URLs when an insteadOf rule matches, and a pushurl keeps its own line,
+// so a successful write can still leave a credential on disk.
+func updateSavedRemotes(repo *git.Repository, newOrigin string, scrub bool) (bool, error) {
 	cfg, err := repo.Config()
 	if err != nil {
 		return false, err
 	}
-	scrubbed := false
-	for _, rc := range cfg.Remotes {
-		for i, u := range rc.URLs {
-			if clean, auth := splitHTTPCredentials(u); auth != nil {
-				rc.URLs[i] = clean
-				scrubbed = true
+	changed := false
+	if newOrigin != "" {
+		if rc, ok := cfg.Remotes["origin"]; ok {
+			if len(rc.URLs) != 1 || rc.URLs[0] != newOrigin {
+				rc.URLs = []string{newOrigin}
+				changed = true
 			}
 		}
 	}
-	if !scrubbed {
+	if scrub {
+		for _, rc := range cfg.Remotes {
+			for i, u := range rc.URLs {
+				if clean, auth := splitHTTPCredentials(u); auth != nil {
+					rc.URLs[i] = clean
+					changed = true
+				}
+			}
+		}
+	}
+	if !changed {
 		return false, nil
 	}
 	return true, repo.SetConfig(cfg)
-}
-
-// hasPersistedCredentials reports whether any http(s) remote URL in the
-// repository config carries userinfo.
-func hasPersistedCredentials(repo *git.Repository) bool {
-	cfg, err := repo.Config()
-	if err != nil {
-		return false
-	}
-	for _, rc := range cfg.Remotes {
-		for _, u := range rc.URLs {
-			if _, auth := splitHTTPCredentials(u); auth != nil {
-				return true
-			}
-		}
-	}
-	return false
 }

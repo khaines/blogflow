@@ -708,6 +708,12 @@ BLOGFLOW_GIT_TOKEN=ghp_YourTokenHere
 
 go-git uses this as `x-access-token` basic auth (GitHub convention).
 
+> **Repo URL transport:** use `https://`, `ssh://` or `user@host:path`.
+> BlogFlow refuses `http://`, `git://`, `file://` and local paths at startup
+> unless a development opt-in is set, and never sends a git token over an
+> unencrypted connection. See
+> [Repository URL rules](#repository-url-rules).
+>
 > **Credentials in the repo URL:** prefer `BLOGFLOW_GIT_TOKEN` over
 > embedding credentials in `BLOGFLOW_SYNC_REPO`
 > (`https://user:token@host/...`). If you do embed them, BlogFlow moves them
@@ -727,9 +733,20 @@ go-git uses this as `x-access-token` basic auth (GitHub convention).
 >   it is removed on the next pull. If `.git/config` is not writable (for
 >   example a read-only volume), a WARN line is logged once and sync
 >   continues; remove the credential by hand.
-> - If nothing else is configured, it is the only credential BlogFlow has,
->   so it is left in place and a WARN line is logged once. Set
->   `BLOGFLOW_GIT_TOKEN` so it can be removed.
+> - If nothing else is configured and both the saved and the configured URL are
+>   `https://`, the saved credential is the only one BlogFlow has, so it is left
+>   in place and a WARN line is logged once. Set `BLOGFLOW_GIT_TOKEN` so it can
+>   be removed.
+> - If either URL is `http://` or `git://`, the saved credential is never used.
+>   BlogFlow fetches from the configured URL without it and logs a WARN line.
+>   Where `.git/config` is writable, a saved `http://` or `git://` URL is replaced
+>   with the configured one, unless that is also `http://` or `git://`; in that
+>   case a credential saved in an `http://` URL is removed. If a credential was
+>   saved in an `http://` URL, replace it, because it may have been sent
+>   unencrypted, and follow the order in
+>   [Repository URL rules](#repository-url-rules). If the server needs a login,
+>   sync fails and the site keeps its current content. Use an `https://` URL with
+>   `BLOGFLOW_GIT_TOKEN`, or an `ssh://` URL with `BLOGFLOW_GIT_SSH_KEY`.
 
 **Option B: SSH deploy key**
 
@@ -1149,6 +1166,7 @@ Set credentials via environment variables in `.env`:
 | Variable | Purpose |
 |---|---|
 | `BLOGFLOW_GIT_TOKEN` | PAT or GitHub App token for private content repos |
+| `BLOGFLOW_GIT_TOKEN_FILE` | Path to a file holding that token, for mounted secrets |
 | `BLOGFLOW_GIT_SSH_KEY` | Path to SSH deploy key (mount into container) |
 | `BLOGFLOW_WEBHOOK_SECRET` | HMAC-SHA256 shared secret (min 32 chars) |
 
@@ -1680,8 +1698,8 @@ BlogFlow loads git authentication from environment variables at startup via
 | Priority | Environment variable | Auth method | Use case |
 |---|---|---|---|
 | 1 | `BLOGFLOW_GIT_SSH_KEY` | SSH public key | Deploy keys, machine users |
-| 2 | `BLOGFLOW_GIT_TOKEN` | Token (basic auth) | PATs, GitHub App installation tokens |
-| — | *(neither set)* | None | Public repositories |
+| 2 | `BLOGFLOW_GIT_TOKEN_FILE` or `BLOGFLOW_GIT_TOKEN` (the file wins if both are set) | Token (basic auth) | PATs, GitHub App installation tokens |
+| — | *(none set)* | None | Public repositories |
 
 ### SSH key requirements
 
@@ -1697,6 +1715,209 @@ BlogFlow loads git authentication from environment variables at startup via
 - For GitHub Apps: generate an installation access token and set it as
   `BLOGFLOW_GIT_TOKEN`. Tokens expire (typically 1 hour), so use a sidecar or
   cron job to refresh them.
+
+### Repository URL rules
+
+These rules apply to `sync.repo`, `BLOGFLOW_SYNC_REPO` and `--content-repo`, for
+every `sync.strategy`. BlogFlow exits at startup if the value is refused. A value
+in `site.yaml` is refused even when `--content-repo` overrides it, because the
+config file is validated first. If a config reload is refused, it logs
+`config reload failed` and keeps the running configuration.
+
+| Repository URL | Default | With `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO=true` |
+|---|---|---|
+| `https://`, `ssh://`, `user@host:path` | Allowed | Allowed |
+| `http://`, `git://` | Refused | Allowed, unless a git token is configured or the URL contains a username or password |
+| `file://`, a local path | Refused | Allowed, also with a git token, because nothing is sent over a network |
+| Another scheme, a URL that cannot be read, or a value that is blank or has whitespace around it | Refused | Refused |
+
+"A git token is configured" means `BLOGFLOW_GIT_TOKEN` or
+`BLOGFLOW_GIT_TOKEN_FILE` is set, even if `BLOGFLOW_GIT_SSH_KEY` is set too. A
+git token works only with `https://`. For `ssh://` or `user@host:path`, use
+`BLOGFLOW_GIT_SSH_KEY`.
+
+`user@host:path` is refused if the user name contains `:` or the path contains
+`@`, because a token typed without `https://` looks like that. Use an `https://`
+or `ssh://` URL instead, and write `@` in the path as `%40`.
+
+The opt-in is for local development only. While an unencrypted or local
+repository is in use, BlogFlow logs a WARN that starts with
+`insecure content repository` at startup and after every successful config
+reload. A local source also needs the `git` command, so it does not work in the
+published container image. Restart BlogFlow after changing `sync.repo` or
+`sync.allow_insecure_repo`.
+
+On Linux and macOS, and in the container, git reads `C:/content` as an SSH
+address on a host named `C`, not as a Windows folder. BlogFlow accepts it and the
+clone then fails.
+
+**Upgrading from v0.5.0 or older**
+
+Check `sync.repo` in `site.yaml`, `BLOGFLOW_SYNC_REPO` and the `--content-repo`
+argument. Then find your row. If more than one fits, use the lowest one:
+
+| Repository URL, now or at any time in the past | What to do |
+|---|---|
+| Not set, or always `https://`, `ssh://` or `user@host:path` | Nothing. Upgrade as usual |
+| `file://`, a local path, or a value with whitespace around it | Correct it together with the version |
+| `git://`, or `http://` if no git token, username or password has been used then or since | Change it to `https://`, `ssh://` or `user@host:path` together with the version. For `ssh://` or `user@host:path`, add `BLOGFLOW_GIT_SSH_KEY` in the same change. Do not add a git token until the upgrade is finished |
+| `http://`, if a git token, or a username, password or token in the URL, was used then or at any time since | Follow the steps below |
+
+The steps are needed because v0.5.0 ignores a changed repository URL when it
+already has a checkout. It keeps fetching from the URL that the checkout was
+cloned from, and sends the configured git token there. **During the upgrade, v0.5.0 must never
+start with the new credential.**
+
+1. Keep the current credential. Do not change or revoke it yet, because v0.5.0
+   may delete the checkout when a fetch fails. If you must revoke it now, stop
+   v0.5.0 first, revoke the credential, and start the new version with the new URL
+   and a new credential.
+2. Change the URL and the version together. If you move to `ssh://` or
+   `user@host:path`, add `BLOGFLOW_GIT_SSH_KEY` in this step too.
+   - **Kubernetes:** use one rollout. Wait for
+     `kubectl rollout status deployment/blogflow` to finish, then check with
+     `kubectl get pods` that only new pods are left. Add `-n <namespace>` to both
+     commands; the `examples/k8s` manifests use `-n blogflow`.
+   - **Docker Compose:** edit the image and the URL, then run
+     `docker compose up -d`.
+   - **Bare metal:** stop BlogFlow, replace the binary and the URL, and start it.
+   - **Azure Container Apps:** deploy the new image and the URL together, in one new
+     revision. In `Multiple` revision mode, which `deploy/azure` uses, older
+     revisions keep running, and a changed secret can reach them too. List the
+     revisions with the command in
+     [`SETUP.md`](../deploy/azure/SETUP.md#7-first-deploy). When the new revision is
+     healthy and receives all traffic, deactivate every older one that is still
+     active, then list them again to check. The `Deploy` workflow in this repository
+     deactivates them for you once the new revision is healthy, so there you only
+     need to check.
+
+     ```bash
+     az containerapp revision deactivate --name <app-name> \
+       --resource-group <rg-name> --revision <old-revision>
+     ```
+3. Check the startup log. `content bootstrap: repository already up to date` or
+   `content bootstrap: repository cloned successfully`, with the new URL, means
+   that the sync worked. If it says `pull failed` or `clone failed`, fix that
+   before you continue.
+4. Set the new credential, restart BlogFlow, and check the log again. With Docker
+   Compose, use `docker compose up -d`, because `docker compose restart` does not
+   read a changed `.env` file.
+
+   In Azure Container Apps, restart the active revision after you change a secret,
+   because the change alone does not restart it:
+
+   ```bash
+   az containerapp revision restart --name <app-name> \
+     --resource-group <rg-name> --revision <new-revision>
+   ```
+5. Revoke the old credential. It was sent unencrypted.
+
+If BlogFlow refuses a value after the upgrade:
+
+- **Kubernetes, with the default rolling update:** the new pod crash-loops, the
+  previous pod keeps serving, and the rollout stalls.
+- **Docker or Compose:** the site is down until the value is fixed.
+
+If you need the development opt-in, set `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO` rather
+than the `site.yaml` key. You can set it before the upgrade, because v0.5.0
+ignores it. With the key in a ConfigMap, an older pod that restarts during the
+rollout will not start.
+
+**Rolling back to v0.5.0 or older**
+
+Before every rollback:
+
+1. Remove `sync.allow_insecure_repo` from `site.yaml` if it is there. Those
+   versions exit with `field allow_insecure_repo not found`.
+   `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO` can stay, because they ignore it.
+2. Check that the repository can be reached and that the credential works. Set the
+   credential with `BLOGFLOW_GIT_TOKEN` or `BLOGFLOW_GIT_SSH_KEY`, not in the URL.
+   v0.5.0 may delete the checkout when a fetch fails, and the site then has only
+   the embedded defaults until a clone succeeds.
+
+Then think of every repository URL that this deployment or its content volume has
+ever had, in `site.yaml`, `BLOGFLOW_SYNC_REPO`, `--content-repo`, or the `--repo`
+argument of a git-sync sidecar. Ignore a username, password or token in the URL
+when you compare.
+
+- **There was never one, or it was always the same `https://`, `ssh://` or
+  `user@host:path` URL:** go back to the old version as usual. `helm rollback` and
+  `kubectl rollout undo` also bring back a credential written directly in the old
+  settings, so check that it still works. A credential in a Kubernetes Secret that
+  you manage separately is not changed.
+- **Anything else, however long ago it changed:** follow all the steps below.
+
+In the second case, v0.5.0 can send the current credential to the old URL, even
+over `http://`. The old URL can come back from the old settings or from the old
+checkout. Emptying the volume does not protect you from the old settings, and
+correct settings do not protect you from the old checkout.
+
+1. **Keep the current settings, and change only the version.** Do not use
+   `helm rollback`, `kubectl rollout undo`, an old Azure Container Apps revision,
+   a reverted Git commit, or an old manifest, values, Compose, `.env` or unit
+   file, even if the content volume is empty. They can bring back the old URL.
+   Make sure that every place that sets the URL has the current one, and that it
+   is `https://`, `ssh://` or `user@host:path`. If Argo CD or Flux manages the
+   deployment, pause its sync first, and commit the version change before you
+   resume it.
+2. **Remove the old checkout,** even if the log says that the saved URL was
+   replaced. When v0.5.0 already has a checkout, it ignores the configured URL and
+   fetches from the URL saved in the checkout.
+
+   With `emptyDir` in Kubernetes or Azure Container Apps there is nothing to do: the
+   pod or replica created in step 3 starts with an empty volume. In every other case, stop BlogFlow (with Docker
+   Compose, `docker compose down`) and empty the content volume, including hidden
+   files. Never put an old copy back. The site is down until v0.5.0 finishes its
+   clone in step 3.
+   - **Kubernetes, PVC:** follow PVC steps 1 to 5 in
+     [Recovering from an interrupted re-clone](#recovering-from-an-interrupted-re-clone).
+     Skip step 3, the copy. Before you delete the helper pod, check that `ls -A` on
+     the content directory prints nothing. Do not scale up yet.
+   - **Docker Compose, named volume:** find the full volume name with
+     `docker volume ls`, then run the commands below. Keep the volume itself,
+     because BlogFlow may not be able to write to a new one.
+
+     ```bash
+     docker compose down
+     docker volume inspect <volume> && \
+       docker run --rm -v <volume>:/v busybox find /v -mindepth 1 -delete
+     ```
+
+   - **Bind mount or bare metal:** on the host, run
+     `find <content>/ -mindepth 1 -delete`, where `<content>` is the content
+     directory. Keep the `/` at the end: without it, nothing is deleted if
+     `<content>` is a symbolic link. `ls -A <content>/` must then print nothing.
+   - **If the files are read-only:** do the same as their owner or as root. If the
+     volume cannot be written at all, attach a new, empty one that BlogFlow can
+     write to.
+3. Change the version in the current settings, and start BlogFlow:
+   - **kubectl** (add `-n <namespace>` to both commands; the second one is only
+     needed if you scaled to 0, with your own replica count):
+
+     ```bash
+     kubectl set image deployment/blogflow blogflow=ghcr.io/khaines/blogflow:0.5.0
+     kubectl scale deployment/blogflow --replicas=1
+     ```
+
+   - **Helm** (this also restores the replica count; add `-n <namespace>` if you use
+     one, and add `--force-conflicts` if Helm reports a conflict on
+     `.spec.replicas`):
+
+     ```bash
+     helm upgrade blogflow deploy/helm/blogflow/ --reuse-values --set image.tag=0.5.0
+     ```
+
+   - **Azure Container Apps** (this changes only the image, in a new revision):
+
+     ```bash
+     az containerapp update --name <app-name> --resource-group <rg-name> \
+       --container-name blogflow --image ghcr.io/khaines/blogflow:0.5.0
+     ```
+
+   - **Docker Compose:** set the old image, then run `docker compose up -d`.
+   - **Bare metal:** put the old binary back and start it.
+4. Check the log for `clone complete` with the current repository URL. If a
+   git-sync sidecar fetches the content, check the git-sync log instead.
 
 ### Webhook secret
 
@@ -1715,8 +1936,11 @@ and feed options, see the inline comments in the config examples above.
 | Variable | Description | Default | Used by |
 |---|---|---|---|
 | `BLOGFLOW_SYNC_STRATEGY` | Sync strategy: `watch`, `webhook`, `sidecar` | `watch` | All patterns |
+| `BLOGFLOW_SYNC_REPO` | Content repo URL: `https://`, `ssh://` or `user@host:path`. See [Repository URL rules](#repository-url-rules) | — | Patterns with a content repo |
+| `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO` | Allow plaintext (`http://`, `git://`) and local (`file://`, bare path) repo URLs — development only | `false` | Local development |
 | `BLOGFLOW_WEBHOOK_SECRET` | HMAC-SHA256 webhook secret (≥ 32 bytes) | *(required for webhook)* | Webhook patterns (3, 4) |
 | `BLOGFLOW_GIT_TOKEN` | Git PAT or GitHub App token | — | Webhook patterns (3, 4) |
+| `BLOGFLOW_GIT_TOKEN_FILE` | Path to a file holding the git token, for mounted secrets. Used instead of `BLOGFLOW_GIT_TOKEN` if both are set | — | Webhook patterns (3, 4) |
 | `BLOGFLOW_GIT_SSH_KEY` | Path to SSH private key file | — | Webhook patterns (3, 4) |
 | `BLOGFLOW_SERVER_PORT` | HTTP listen port | `8080` | All patterns |
 | `BLOGFLOW_SERVER_TLS_TERMINATED` | Enable HSTS header | `false` | Production patterns |

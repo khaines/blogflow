@@ -53,7 +53,7 @@ func main() {
 	port := flag.Int("port", 0, "HTTP port (overrides config)")
 	dev := flag.Bool("dev", false, "Development mode (verbose logging)")
 	showVersion := flag.Bool("version", false, "Print version and exit")
-	contentRepo := flag.String("content-repo", "", "Git repository URL for content bootstrap")
+	contentRepo := flag.String("content-repo", "", "Git repository URL for content bootstrap (https://, ssh:// or user@host:path)")
 	contentBranch := flag.String("content-branch", "", "Branch to clone for content bootstrap (default: main)")
 	flag.Parse()
 
@@ -129,23 +129,21 @@ func main() {
 	}
 	cfg := cfgLoader.Get()
 
-	// CLI flag overrides
+	// CLI flag overrides. applyRepoOverride runs unconditionally: it applies the
+	// content flags and emits the one startup warning for the effective
+	// repository, whichever source supplied it.
 	if *port > 0 {
 		// Copy to avoid mutating the atomic-pointer-backed config
 		cfgCopy := *cfg
 		cfgCopy.Server.Port = *port
 		cfg = &cfgCopy
 	}
-	if *contentRepo != "" || *contentBranch != "" {
-		cfgCopy := *cfg
-		if *contentRepo != "" {
-			cfgCopy.Sync.Repo = *contentRepo
-		}
-		if *contentBranch != "" {
-			cfgCopy.Sync.Branch = *contentBranch
-		}
-		cfg = &cfgCopy
+	overridden, overrideErr := applyRepoOverride(cfg, *contentRepo, *contentBranch, logger)
+	if overrideErr != nil {
+		logger.Error("invalid --content-repo value", "error", overrideErr)
+		os.Exit(1)
 	}
+	cfg = overridden
 	logger.Info("configuration loaded", "port", cfg.Server.Port, "theme", cfg.Theme.Name)
 
 	// 2b. Content bootstrap: clone repo before scanning
@@ -155,7 +153,14 @@ func main() {
 		repoDest        string
 	)
 	if cfg.Sync.Repo != "" {
-		bootstrapPuller, repoBranch, repoDest = bootstrapContent(cfg, *contentPath, logger)
+		var bootstrapErr error
+		bootstrapPuller, repoBranch, repoDest, bootstrapErr = bootstrapContent(cfg, *contentPath, logger)
+		if bootstrapErr != nil {
+			// The refusal is permanent, so exit instead of serving an empty site as
+			// Ready. A transient clone or pull failure still degrades (bootstrap
+			// logs it and keeps the existing checkout).
+			os.Exit(1)
+		}
 	}
 
 	// 3. Initialize content pipeline
@@ -205,20 +210,12 @@ func main() {
 	// sync.repo and sync.branch are restart-scoped for the sync path: the pull
 	// target and the bootstrap clone are fixed at startup. A reload that changes
 	// them is applied to the handlers but not to the puller, so say so instead of
-	// letting an operator believe deliveries now fetch the new repository.
-	runningBranch := repoBranch
-	if runningBranch == "" {
-		runningBranch = cfg.Sync.Branch
-	}
-	warnSyncDrift := syncTargetDriftWarner(cfg.Sync.Repo, runningBranch, logger)
-	cfgLoader.OnChange(func(newCfg *config.Config) {
-		deps.SetConfig(newCfg)
-		logger.Info("handlers config updated after reload",
-			"site_title", newCfg.Site.Title,
-			"base_url", newCfg.Site.BaseURL,
-		)
-		warnSyncDrift(newCfg)
-	})
+	// letting an operator believe deliveries now fetch the new repository. The
+	// comparison uses the same merge rule as startup (a flag wins over the file,
+	// an empty branch means "main"), so a reload never reports a change that a
+	// restart would not apply.
+	runningRepo, runningBranch := effectiveSyncTarget(*contentRepo, *contentBranch, cfg)
+	cfgLoader.OnChange(newReloadHandler(deps.SetConfig, runningRepo, runningBranch, *contentRepo, *contentBranch, logger))
 
 	// 8. Content reloader for sync strategies. A pull, when the strategy has one,
 	// runs on the strategy's own worker (gitops.WebhookStrategy / PollStrategy),
