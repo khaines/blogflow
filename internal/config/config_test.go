@@ -790,6 +790,38 @@ func TestValidate_EmbeddedDefaultsYAMLServerTimeouts(t *testing.T) {
 	}
 }
 
+// The shipped defaults file must not advertise a metrics exposure the binary does
+// not have. The loader does not read it (defaults come from the Default() literal),
+// so nothing else would notice the two disagreeing: this decodes the real embedded
+// file, as a reader of defaults/config/defaults.yaml would, and requires /metrics
+// to be off and the ops port to be unset. TestValidate_EmbeddedDefaultsYAMLServerTimeouts
+// does the same for the three timeouts. #310
+func TestEmbeddedDefaultsYAML_MetricsNotServed(t *testing.T) {
+	data, err := fs.ReadFile(blogflow.Defaults, "config/defaults.yaml")
+	if err != nil {
+		t.Fatalf("reading embedded config/defaults.yaml: %v", err)
+	}
+
+	var fromYAML Config
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&fromYAML); err != nil {
+		t.Fatalf("decoding embedded config/defaults.yaml: %v", err)
+	}
+
+	if fromYAML.Server.MetricsPublic {
+		t.Error("config/defaults.yaml sets metrics_public; the file advertises /metrics on the public port, which the binary does not serve by default")
+	}
+	if got := fromYAML.Server.EffectiveOpsPort(); got != 0 {
+		t.Errorf("config/defaults.yaml EffectiveOpsPort() = %d, want 0 (no ops port by default)", got)
+	}
+
+	// And the value the binary actually runs with agrees.
+	if Default().Server.MetricsPublic {
+		t.Error("config.Default().Server.MetricsPublic is true, want false: /metrics must be off by default")
+	}
+}
+
 // --- M1: field validation bounds ---
 
 func TestValidate_FieldBounds(t *testing.T) {

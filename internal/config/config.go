@@ -65,9 +65,10 @@ type ThemeConfig struct {
 // ServerConfig holds HTTP server settings.
 type ServerConfig struct {
 	Port int `yaml:"port"`
-	// OpsPort is the internal ops/observability listener. When > 0 it serves
-	// /metrics, /healthz, /readyz and /readyz/content on a dedicated port,
-	// separate from the public content port. Env: BLOGFLOW_SERVER_OPS_PORT.
+	// OpsPort is the ops/observability listener. When > 0 it serves /metrics,
+	// /healthz, /readyz and /readyz/content on a dedicated port, separate from
+	// the public content port. It listens on every interface and has no
+	// authentication. Env: BLOGFLOW_SERVER_OPS_PORT.
 	OpsPort int `yaml:"ops_port"`
 	// MetricsPort is the deprecated alias for OpsPort, retained for backward
 	// compatibility. Prefer OpsPort/ops_port. When OpsPort is unset and
@@ -77,11 +78,25 @@ type ServerConfig struct {
 	MetricsPort int `yaml:"metrics_port"`
 	// PrivateHealth, when true, removes the /healthz, /readyz and
 	// /readyz/content endpoints from the public listener and serves them only
-	// on the internal ops-port listener. Requires the ops port (OpsPort, or the
+	// on the ops-port listener. Requires the ops port (OpsPort, or the
 	// deprecated MetricsPort alias) to be set. Use this so orchestrator probes
 	// (which reach the container port directly) keep working while the public
 	// internet cannot reach or flood these endpoints.
-	PrivateHealth     bool          `yaml:"private_health"`
+	// Restart-scoped: a reload that changes it logs a warning and has no effect
+	// until the process restarts.
+	PrivateHealth bool `yaml:"private_health"`
+	// MetricsPublic, when true, exposes /metrics on the public content port.
+	// It defaults to false, so the public content port does not serve metrics
+	// unless an operator opts in. This does not protect the ops listener, which
+	// has no authentication. With OpsPort set, /metrics is also served on the
+	// ops listener; MetricsPublic adds the public listener on top of that. With
+	// OpsPort unset and MetricsPublic false, /metrics is not served at all —
+	// configure OpsPort (recommended) or opt in here.
+	// Read once at startup: a reload that changes it logs a warning and has no
+	// effect until the process restarts.
+	// Env: BLOGFLOW_SERVER_METRICS_PUBLIC.
+	MetricsPublic bool `yaml:"metrics_public"`
+
 	ReadTimeout       time.Duration `yaml:"read_timeout"`
 	WriteTimeout      time.Duration `yaml:"write_timeout"`
 	IdleTimeout       time.Duration `yaml:"idle_timeout"`
@@ -103,10 +118,10 @@ type ServerConfig struct {
 // cannot change them.
 const MinServerTimeout = 1 * time.Second
 
-// EffectiveOpsPort returns the resolved internal ops/observability port,
-// preferring OpsPort and falling back to the deprecated MetricsPort alias.
-// A return value of 0 means no dedicated ops port is configured (ops
-// endpoints are served on the main port).
+// EffectiveOpsPort returns the resolved ops/observability port, preferring
+// OpsPort and falling back to the deprecated MetricsPort alias.
+// A return value of 0 means no separate ops listener: health and readiness stay
+// on the main port, and /metrics is not served unless MetricsPublic is true.
 func (s ServerConfig) EffectiveOpsPort() int {
 	if s.OpsPort != 0 {
 		return s.OpsPort
@@ -152,6 +167,15 @@ type SyncConfig struct {
 // nil means no filtering — this mirrors the old note about infrastructure-layer allowlists
 // still being recommended for defense-in-depth (reverse proxy, K8s NetworkPolicy).
 type WebhookConfig struct {
+	// Path is where the Git provider posts. It must start with "/", and with
+	// sync.strategy webhook it must not be /metrics: the public listener answers
+	// that path with a 404 before any handler runs unless metrics are published,
+	// and a delivery routed there is the wrong fix for that. The rule ignores
+	// metrics_public on purpose: publishing metrics is not a reason to send
+	// deliveries through that endpoint, and turning metrics_public off later —
+	// the safe direction — would otherwise stop the next start on a path that
+	// worked before. Slash variants and percent-encoded forms are refused too,
+	// because they reach the same route.
 	Path          string   `yaml:"path"`
 	Secret        string   `yaml:"-"` // never from YAML — env var only
 	AllowedEvents []string `yaml:"allowed_events"`

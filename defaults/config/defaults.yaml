@@ -1,5 +1,9 @@
 # BlogFlow default configuration
 # Override by placing site.yaml in /data/config/ or setting BLOGFLOW_* env vars
+# This file is documentation and a starting point for your own site.yaml. BlogFlow does
+# not read it: its defaults come from config.Default(), and it opens only site.yaml. A
+# test compares only the server timeouts, ops_port and metrics_public with the real
+# defaults.
 
 site:
   title: "My Blog"
@@ -24,6 +28,13 @@ theme:
 
 server:
   port: 8080
+  # Separate port for /metrics, for example 9090. 0 = no ops port, and /metrics is not
+  # served unless metrics_public is true. The port has no authentication: let only your
+  # scraper reach it.
+  ops_port: 0
+  # Serve /metrics on the main port, to everyone who can reach the site. Off by default.
+  # BlogFlow v0.5.0 and older do not start with this key. Restart BlogFlow after a change.
+  # metrics_public: false
   # Timeouts are Go durations of at least 1s, such as "5s" or "2m". BlogFlow does
   # not start with a lower value, including 0. Restart it after a change.
   # See docs/deployment-guide.md#server-timeout-rules.

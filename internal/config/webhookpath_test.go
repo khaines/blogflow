@@ -1,0 +1,146 @@
+package config
+
+import (
+	"strings"
+	"testing"
+)
+
+// webhookConfig returns a config that passes every other webhook check, so a
+// failure in these tests can only come from the path rule.
+func webhookConfig(path string) *Config {
+	cfg := Default()
+	cfg.Sync.Strategy = "webhook"
+	cfg.Sync.Webhook.Secret = "this-is-a-very-long-secret-that-is-at-least-32-bytes"
+	cfg.Sync.Webhook.Path = path
+	return cfg
+}
+
+// pathErrors returns the errors that name sync.webhook.path.
+func pathErrors(err error) []FieldError {
+	cfgErr, ok := err.(*ConfigError)
+	if !ok {
+		return nil
+	}
+	var out []FieldError
+	for _, fe := range cfgErr.Errors {
+		if fe.Field == "sync.webhook.path" {
+			out = append(out, fe)
+		}
+	}
+	return out
+}
+
+// With the webhook strategy, a path that reaches /metrics is refused, because the
+// public listener answers that path with a 404 before any handler runs: a delivery
+// there is never accepted, so the site would silently stop syncing. Every form the
+// guard would block counts, whether or not metrics are published, because the
+// operator's fix is a different path, not a public metrics endpoint.
+// Neighbouring paths and every other strategy are untouched. #310 #355
+func TestValidate_WebhookPathRefusedWhenItReachesMetrics(t *testing.T) {
+	tests := []struct {
+		name     string
+		path     string
+		public   bool
+		strategy string
+		refused  bool
+	}{
+		{name: "exact", path: "/metrics", refused: true},
+		{name: "trailing slash", path: "/metrics/", refused: true},
+		{name: "double leading slash", path: "//metrics", refused: true},
+		{name: "percent-encoded letter", path: "/%6Detrics", refused: true},
+		{name: "encoded slash", path: "/metrics%2F", refused: true},
+		{name: "metrics published too", path: "/metrics", public: true, refused: true},
+		{name: "ordinary path", path: "/api/webhook"},
+		{name: "prefix only", path: "/metrics-hook"},
+		{name: "under metrics", path: "/metrics/hook"},
+		{name: "suffix only", path: "/api/metrics"},
+		{name: "watch strategy ignores the rule", path: "/metrics", strategy: "watch"},
+		{name: "undecodable escape is checked as written", path: "/metr%zzics"},
+		{name: "undecodable escape whose raw path still cleans to /metrics", path: "/metrics/%zz/..", refused: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := webhookConfig(tt.path)
+			cfg.Server.MetricsPublic = tt.public
+			if tt.strategy != "" {
+				cfg.Sync.Strategy = tt.strategy
+				if tt.strategy != "webhook" {
+					cfg.Sync.Webhook.Secret = ""
+				}
+			}
+
+			got := pathErrors(Validate(cfg))
+			if tt.refused && len(got) == 0 {
+				t.Fatalf("path %q was accepted, want refused", tt.path)
+			}
+			if !tt.refused && len(got) != 0 {
+				t.Fatalf("path %q was refused with %v, want accepted", tt.path, got)
+			}
+			if tt.refused && len(got) != 1 {
+				t.Fatalf("path %q: %d errors for sync.webhook.path, want exactly 1: %v", tt.path, len(got), got)
+			}
+		})
+	}
+}
+
+// The whole message, so a rewording is a visible change: it names the setting, the
+// path and what to do, and it does not mention publishing metrics — the fix is a
+// different path, never a public /metrics. #355
+func TestValidate_WebhookPathMetricsErrorWording(t *testing.T) {
+	err := Validate(webhookConfig("/metrics"))
+	if err == nil {
+		t.Fatal("expected a validation error for sync.webhook.path = /metrics")
+	}
+	want := "sync.webhook.path: must not be /metrics, which is reserved for metrics; " +
+		"use another path, for example /api/webhook, and change the webhook URL at your Git provider too"
+	got := pathErrors(err)
+	if len(got) != 1 {
+		t.Fatalf("got %d errors for the field, want 1: %v", len(got), got)
+	}
+	if got[0].Error() != want {
+		t.Errorf("error message:\n got: %s\nwant: %s", got[0].Error(), want)
+	}
+	if strings.Contains(got[0].Message, "metrics_public") {
+		t.Error("the message mentions metrics_public; publishing metrics must never look like the fix")
+	}
+}
+
+// A path without a leading slash is one error, not two: the reserved-path rule is
+// an else-if on the shape check.
+func TestValidate_WebhookPathWithoutLeadingSlashIsOneError(t *testing.T) {
+	err := Validate(webhookConfig("api/webhook"))
+	if err == nil {
+		t.Fatal("expected a validation error for a path without a leading slash")
+	}
+	got := pathErrors(err)
+	if len(got) != 1 {
+		t.Fatalf("got %d errors for sync.webhook.path, want exactly 1: %v", len(got), got)
+	}
+	if got[0].Message != "must start with /" {
+		t.Errorf("message = %q, want %q", got[0].Message, "must start with /")
+	}
+}
+
+// webhookPathAsGuardSees is the one place that decides which path the guard will
+// see, so the validator and the guard cannot disagree. A value that does not decode
+// is compared as written — the check runs for every path, it is never skipped.
+func TestWebhookPathAsGuardSees(t *testing.T) {
+	tests := []struct{ configured, want string }{
+		{"/metrics", "/metrics"},
+		{"/metrics/", "/metrics"},
+		{"//metrics", "/metrics"},
+		{"///metrics//", "/metrics"},
+		{"/%6Detrics", "/metrics"},
+		{"/metrics%2F", "/metrics"},
+		{"/metrics%2f", "/metrics"},
+		{"/metrics%zz", "/metrics%zz"},
+		{"/metrics/%zz/..", "/metrics"},
+		{"/api/webhook", "/api/webhook"},
+		{"/metrics/hook", "/metrics/hook"},
+	}
+	for _, tt := range tests {
+		if got := webhookPathAsGuardSees(tt.configured); got != tt.want {
+			t.Errorf("webhookPathAsGuardSees(%q) = %q, want %q", tt.configured, got, tt.want)
+		}
+	}
+}

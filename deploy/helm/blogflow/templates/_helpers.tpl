@@ -92,3 +92,43 @@ deprecated service.metricsPort alias. Returns 0 when neither is set.
 0
 {{- end -}}
 {{- end -}}
+
+{{/*
+Non-empty when `env` already sets the ops port, under either name. A valueFrom
+entry counts: the chart cannot read the value, so it trusts it.
+*/}}
+{{- define "blogflow.opsPortInEnv" -}}
+{{- range .Values.env }}{{- if has .name (list "BLOGFLOW_SERVER_OPS_PORT" "BLOGFLOW_SERVER_METRICS_PORT") }}true{{- end }}{{- end }}
+{{- end -}}
+
+{{/*
+Refuse ops port values that would stop BlogFlow, publish a dead port, or publish
+an unauthenticated port to the internet.
+*/}}
+{{- define "blogflow.validateOpsPort" -}}
+{{- $port := int (include "blogflow.opsPort" .) -}}
+{{- if gt $port 0 -}}
+{{- $key := ternary "service.opsPort" "service.metricsPort" (gt (int .Values.service.opsPort) 0) -}}
+{{- if gt $port 65535 -}}
+{{- fail (printf "%s is %d. It must be between 1 and 65535." $key $port) -}}
+{{- end -}}
+{{- if eq $port 8080 -}}
+{{- fail (printf "%s must not be 8080, because BlogFlow serves the site on that port. Use another port, for example 9090." $key) -}}
+{{- end -}}
+{{- if eq $port (int .Values.service.port) -}}
+{{- fail (printf "%s and service.port are both %d. They must differ." $key $port) -}}
+{{- end -}}
+{{- $type := .Values.service.type | default "ClusterIP" -}}
+{{- if ne $type "ClusterIP" -}}
+{{- fail (printf "%s cannot be used with service.type %s, because it would publish /metrics without authentication. Use service.type ClusterIP with an ingress for the site, or set service.opsPort and service.metricsPort to 0, set BLOGFLOW_SERVER_OPS_PORT in env, and scrape the pod directly or through your own ClusterIP Service." $key $type) -}}
+{{- end -}}
+{{- range .Values.env -}}
+{{- if and (has .name (list "BLOGFLOW_SERVER_OPS_PORT" "BLOGFLOW_SERVER_METRICS_PORT")) (not .valueFrom) -}}
+{{- $value := .value | default "" | toString -}}
+{{- if ne $value (toString $port) -}}
+{{- fail (printf "%s is %d, but env sets %s to %q. Use the same port in both, or remove the env entry." $key $port .name $value) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}

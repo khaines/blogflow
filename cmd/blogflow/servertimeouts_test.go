@@ -46,12 +46,12 @@ func countWholeLines(out, want string) int {
 }
 
 // runningTimeoutsFor builds the value a process would have bound at startup.
-func runningTimeoutsFor(read, write, idle time.Duration) serverTimeouts {
+func runningTimeoutsFor(read, write, idle time.Duration) startupServerConfig {
 	cfg := config.Default()
 	cfg.Server.ReadTimeout = read
 	cfg.Server.WriteTimeout = write
 	cfg.Server.IdleTimeout = idle
-	return serverTimeoutsFrom(cfg)
+	return startupServerConfigFrom(cfg)
 }
 
 // withTimeouts returns a config whose three timeouts are set, so a reload can
@@ -167,6 +167,150 @@ func TestReloadHandler_DistinctValuesEachReportedOnce(t *testing.T) {
 	if got := strings.Count(logs.String(), "change ignored until restart"); got != 2 {
 		t.Errorf("drift warnings = %d, want 2 (B and C, C only once)\n%s", got, logs.String())
 	}
+}
+
+// runningServerFor builds the startup value a process would have read.
+func runningServerFor(metricsPublic, privateHealth bool) startupServerConfig {
+	cfg := config.Default()
+	cfg.Server.MetricsPublic = metricsPublic
+	cfg.Server.PrivateHealth = privateHealth
+	if privateHealth {
+		// private_health requires an ops port; without it a reload would be
+		// refused by config validation and never reach the handler.
+		cfg.Server.OpsPort = 9090
+	}
+	return startupServerConfigFrom(cfg)
+}
+
+// withExposure returns a reload config carrying the two exposure flags.
+func withExposure(metricsPublic, privateHealth bool) *config.Config {
+	cfg := config.Default()
+	cfg.Server.MetricsPublic = metricsPublic
+	cfg.Server.PrivateHealth = privateHealth
+	if privateHealth {
+		cfg.Server.OpsPort = 9090
+	}
+	return cfg
+}
+
+// metricsDriftLine and healthDriftLine are the two whole lines the warner must
+// emit, with the running and configured values substituted. #355
+func metricsDriftLine(running, configured bool) string {
+	return fmt.Sprintf(`level=WARN msg="server.metrics_public change ignored until restart — /metrics exposure is fixed at startup" running_metrics_public=%t config_metrics_public=%t`, running, configured)
+}
+
+func healthDriftLine(running, configured bool) string {
+	return fmt.Sprintf(`level=WARN msg="server.private_health change ignored until restart — health endpoint exposure is fixed at startup" running_private_health=%t config_private_health=%t`, running, configured)
+}
+
+// A reload that changes metrics_public or private_health says so, once per
+// value, and forgets a value that returns to the running one — the same rule the
+// three timeouts follow. Searching a config that reloads on every sync must not
+// repeat the warning. #355
+func TestReloadHandler_WarnsOnExposureDrift(t *testing.T) {
+	tests := []struct {
+		name        string
+		running     startupServerConfig
+		reloads     []*config.Config
+		wantMetrics int
+		wantHealth  int
+		wantLine    []string
+	}{
+		{
+			name:        "metrics_public turned off is reported",
+			running:     runningServerFor(true, false),
+			reloads:     []*config.Config{withExposure(false, false)},
+			wantMetrics: 1,
+			wantLine:    []string{metricsDriftLine(true, false)},
+		},
+		{
+			name:        "metrics_public turned on is reported",
+			running:     runningServerFor(false, false),
+			reloads:     []*config.Config{withExposure(true, false)},
+			wantMetrics: 1,
+			wantLine:    []string{metricsDriftLine(false, true)},
+		},
+		{
+			name:        "repeated reloads of the same value report once",
+			running:     runningServerFor(true, false),
+			reloads:     []*config.Config{withExposure(false, false), withExposure(false, false), withExposure(false, false)},
+			wantMetrics: 1,
+			wantLine:    []string{metricsDriftLine(true, false)},
+		},
+		{
+			name:        "a value that returns to the running one is reported again when it changes away",
+			running:     runningServerFor(true, false),
+			reloads:     []*config.Config{withExposure(false, false), withExposure(true, false), withExposure(false, false)},
+			wantMetrics: 2,
+			wantLine:    []string{metricsDriftLine(true, false)},
+		},
+		{
+			name:        "unchanged values say nothing",
+			running:     runningServerFor(true, false),
+			reloads:     []*config.Config{withExposure(true, false), withExposure(true, false)},
+			wantMetrics: 0,
+		},
+		{
+			name:       "private_health turned on is reported",
+			running:    runningServerFor(false, false),
+			reloads:    []*config.Config{withExposure(false, true)},
+			wantHealth: 1,
+			wantLine:   []string{healthDriftLine(false, true)},
+		},
+		{
+			name:       "private_health turned off is reported",
+			running:    runningServerFor(false, true),
+			reloads:    []*config.Config{withExposure(false, false)},
+			wantHealth: 1,
+			wantLine:   []string{healthDriftLine(true, false)},
+		},
+		{
+			name:       "repeated private_health reloads report once",
+			running:    runningServerFor(false, true),
+			reloads:    []*config.Config{withExposure(false, false), withExposure(false, false)},
+			wantHealth: 1,
+			wantLine:   []string{healthDriftLine(true, false)},
+		},
+		{
+			name:        "an exposure change and a timeout change are reported separately",
+			running:     startupServerConfigFrom(changedIdleAndExposure(30*time.Second, true)),
+			reloads:     []*config.Config{changedIdleAndExposure(45*time.Second, false)},
+			wantMetrics: 1,
+			wantLine: []string{
+				metricsDriftLine(true, false),
+				`level=WARN msg="server.idle_timeout change ignored until restart — server timeouts are fixed at startup" running_idle_timeout=30s config_idle_timeout=45s`,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logs, logger := driftLogger()
+			handler := newReloadHandler(func(*config.Config) {}, "", "main", "", "", tt.running, logger)
+			for _, cfg := range tt.reloads {
+				handler(cfg)
+			}
+			if got := strings.Count(logs.String(), "server.metrics_public change ignored"); got != tt.wantMetrics {
+				t.Errorf("metrics_public warnings = %d, want %d\nlog:\n%s", got, tt.wantMetrics, logs.String())
+			}
+			if got := strings.Count(logs.String(), "server.private_health change ignored"); got != tt.wantHealth {
+				t.Errorf("private_health warnings = %d, want %d\nlog:\n%s", got, tt.wantHealth, logs.String())
+			}
+			for _, want := range tt.wantLine {
+				if got := countWholeLines(logs.String(), want); got < 1 {
+					t.Errorf("whole line missing (%d times):\n%s\nlog:\n%s", got, want, logs.String())
+				}
+			}
+		})
+	}
+}
+
+// changedIdleAndExposure returns a reload config with the idle timeout and
+// metrics_public changed from the values the test process started with.
+func changedIdleAndExposure(idle time.Duration, metricsPublic bool) *config.Config {
+	cfg := withExposure(metricsPublic, false)
+	cfg.Server.IdleTimeout = idle
+	return cfg
 }
 
 // lockedBuffer is a bytes.Buffer safe to write from the exec goroutine while the
