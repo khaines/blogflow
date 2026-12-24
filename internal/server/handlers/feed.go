@@ -3,10 +3,10 @@ package handlers
 
 import (
 	"encoding/xml"
+	"log/slog"
 	"net/http"
 	"time"
 
-	"github.com/khaines/blogflow/internal/config"
 	"github.com/khaines/blogflow/internal/content"
 	"github.com/khaines/blogflow/internal/urlpath"
 )
@@ -85,8 +85,14 @@ type RSSGUID struct {
 }
 
 // FeedHandler serves an Atom or RSS 2.0 feed from the content index.
+//
+// The document is built once per published state - one content+search
+// generation and one configuration generation - and its bytes and ETag are
+// reused until one of them changes, so anonymous feed requests cannot force
+// repeated XML encoding and hashing of the whole post list.
 type FeedHandler struct {
-	deps *Deps
+	deps  *Deps
+	cache xmlCache
 }
 
 // NewFeedHandler creates a FeedHandler backed by the shared Deps.
@@ -95,36 +101,51 @@ func NewFeedHandler(deps *Deps) *FeedHandler {
 }
 
 func (h *FeedHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	cfg := h.deps.LoadConfig()
-	posts := h.limitedPosts(cfg)
-
-	if cfg.Feed.Type == "rss" {
-		h.serveRSS(w, r, cfg, posts)
+	doc, err := h.cache.get(h.deps.loadSiteState, buildFeed)
+	if err != nil {
+		slog.ErrorContext(r.Context(), "XML encode failed", "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
-	h.serveAtom(w, r, cfg, posts)
+	writeCachedXML(w, r, doc)
 }
 
-func (h *FeedHandler) limitedPosts(cfg *config.Config) []*content.Post {
-	limit := cfg.Feed.Items
+// buildFeed serializes the feed in the format the published configuration asks
+// for. The format, the content type and every field come from st, the same
+// state the cached document is keyed on.
+func buildFeed(st siteState) ([]byte, string, error) {
+	if st.cfg.Feed.Type == "rss" {
+		return buildRSS(st)
+	}
+	return buildAtom(st)
+}
+
+// limitedPosts returns the newest posts admitted to the feed, capped by
+// feed.items. The slice is a view of the snapshot's immutable post list.
+func limitedPosts(st siteState) []*content.Post {
+	limit := st.cfg.Feed.Items
 	if limit <= 0 {
 		limit = 20
 	}
-	posts := h.deps.LoadIndex().Posts
+	if st.snap == nil || st.snap.Content == nil {
+		return nil
+	}
+	posts := st.snap.Content.Posts
 	if len(posts) > limit {
 		posts = posts[:limit]
 	}
 	return posts
 }
 
-func (h *FeedHandler) serveAtom(w http.ResponseWriter, r *http.Request, cfg *config.Config, posts []*content.Post) {
-	baseURL := cfg.Site.BaseURL
+func buildAtom(st siteState) ([]byte, string, error) {
+	const contentType = "application/atom+xml; charset=utf-8"
 
-	var lastMod time.Time
+	baseURL := st.cfg.Site.BaseURL
+
+	posts := limitedPosts(st)
 	updated := time.Now().UTC().Format(time.RFC3339)
 	if len(posts) > 0 {
-		lastMod = posts[0].Date.UTC()
-		updated = lastMod.Format(time.RFC3339)
+		updated = posts[0].Date.UTC().Format(time.RFC3339)
 	}
 
 	entries := make([]AtomEntry, 0, len(posts))
@@ -143,31 +164,33 @@ func (h *FeedHandler) serveAtom(w http.ResponseWriter, r *http.Request, cfg *con
 
 	feed := AtomFeed{
 		XMLNS: "http://www.w3.org/2005/Atom",
-		Title: cfg.Site.Title,
+		Title: st.cfg.Site.Title,
 		Links: []AtomLink{
 			{Href: urlpath.Base(baseURL) + "/feed.xml", Rel: "self", Type: "application/atom+xml"},
 			{Href: urlpath.Base(baseURL) + "/", Rel: "alternate", Type: "text/html"},
 		},
 		Updated: updated,
 		Author: AtomAuthor{
-			Name:  cfg.Site.Author.Name,
-			Email: cfg.Site.Author.Email,
+			Name:  st.cfg.Site.Author.Name,
+			Email: st.cfg.Site.Author.Email,
 		},
 		ID:      baseURL + "/",
 		Entries: entries,
 	}
 
-	writeXMLCached(w, r, "application/atom+xml; charset=utf-8", feed, lastMod)
+	body, err := encodeXML(feed)
+	return body, contentType, err
 }
 
-func (h *FeedHandler) serveRSS(w http.ResponseWriter, r *http.Request, cfg *config.Config, posts []*content.Post) {
-	baseURL := cfg.Site.BaseURL
+func buildRSS(st siteState) ([]byte, string, error) {
+	const contentType = "application/rss+xml; charset=utf-8"
 
-	var lastMod time.Time
+	baseURL := st.cfg.Site.BaseURL
+
 	var pubDate string
+	posts := limitedPosts(st)
 	if len(posts) > 0 {
-		lastMod = posts[0].Date.UTC()
-		pubDate = lastMod.Format(time.RFC1123Z)
+		pubDate = posts[0].Date.UTC().Format(time.RFC1123Z)
 	}
 
 	items := make([]RSSItem, 0, len(posts))
@@ -184,16 +207,17 @@ func (h *FeedHandler) serveRSS(w http.ResponseWriter, r *http.Request, cfg *conf
 	feed := RSSFeed{
 		Version: "2.0",
 		Channel: RSSChannel{
-			Title:       cfg.Site.Title,
+			Title:       st.cfg.Site.Title,
 			Link:        baseURL,
-			Description: cfg.Site.Description,
-			Language:    cfg.Site.Language,
+			Description: st.cfg.Site.Description,
+			Language:    st.cfg.Site.Language,
 			PubDate:     pubDate,
 			Items:       items,
 		},
 	}
 
-	writeXMLCached(w, r, "application/rss+xml; charset=utf-8", feed, lastMod)
+	body, err := encodeXML(feed)
+	return body, contentType, err
 }
 
 // entryID is the identity of a feed entry: the configured base URL, "/posts/"

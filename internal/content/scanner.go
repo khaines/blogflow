@@ -36,6 +36,13 @@ type Post struct {
 // same state-machine extractor that produces post summaries. This is the
 // single source of truth for body text consumed by full-text search
 // tokenization and excerpt generation.
+//
+// It is derived on every call and not cached on the post. Keeping the text of
+// every indexed post would add memory that max_index_bytes does not limit (the
+// index's logical estimate counts postings and metadata, not body text), and it
+// would double during a rebuild when two generations are live. Search strips the
+// HTML of each result it shows, at most max_results times per request (20 by
+// default), which is cheaper than holding every body for the life of the index.
 func (p *Post) PlainText() string {
 	return stripHTML(string(p.Content))
 }

@@ -309,7 +309,7 @@ requires a restart).
 |-----------------------|-----------------------|-------------------------------------------------------------------|
 | `.Search.Enabled`     | `bool`                | Whether the `/search` route is registered. Guard header UI with this. |
 | `.Search.Executed`    | `bool`                | Whether a query was run (vs. the empty landing form).             |
-| `.Search.Query`       | `string`              | The user's query, echoed (auto-escaped).                         |
+| `.Search.Query`       | `string`              | The user's query without the spaces around it (auto-escaped). If it is too long, at most its first 64 characters, with `…` if it was cut. |
 | `.Search.Results`     | `[]SearchResult`      | Current page of hits.                                             |
 | `.Search.Total`       | `int`                 | Total matching posts.                                            |
 | `.Search.Page`        | `int`                 | Current page number.                                            |
@@ -434,6 +434,31 @@ When BlogFlow resolves a template path like `templates/post.html`:
 The overlay FS implements Go's `fs.FS`, `fs.ReadFileFS`, `fs.ReadDirFS`, and
 `fs.StatFS` interfaces. `ReadDir` returns the **union** of directory entries
 across all layers, with higher layers shadowing lower ones.
+
+### Template Errors
+
+BlogFlow reads every `.html` file under `templates/` when it starts and after each
+content reload, including files that no page uses. What an error does depends on where
+it is:
+
+| Error | What happens |
+|---|---|
+| A syntax error or an unknown function in `base.html` or a partial | BlogFlow does not start. At a reload, it logs `theme reload failed` and keeps the previous templates. |
+| A syntax error or an unknown function in any other template | BlogFlow logs `page template failed to parse` with the file name in `template`. The pages that use this template return an error 500. The rest of the site works. |
+| A `{{ template "name" }}` or a field that does not exist, in any template | Nothing is logged at the start or at a reload. The pages that use it return an error 500 when someone opens them, and BlogFlow logs `template render failed`. |
+
+The health checks do not notice errors in templates. After you change a theme, look for
+these messages in the log, and open a post, a page, the post list and
+`/posts/does-not-exist` (it shows your `404.html`). If search is on, also search for a
+word from one of your posts, because `/search` alone shows only the form. The links to
+more pages, in the post list and in the search results, appear only when there is more
+than one page, so check those too. BlogFlow also reads backup copies whose names end in
+`.html`, such as `post-old.html`, so delete them. A syntax error in a backup copy in
+`partials/` has the same effect as in any other partial. Anywhere else under
+`templates/`, it is logged but does not change your site. A template file that BlogFlow
+cannot read has the same effect as an error in `base.html`. This includes a link to a
+file that does not exist, such as the lock file `.#post.html` that Emacs creates while
+you edit.
 
 ### Safety Features
 

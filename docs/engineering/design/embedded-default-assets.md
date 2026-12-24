@@ -330,7 +330,7 @@ var Defaults fs.FS
 | `html/template` (stdlib) | Library | Templates parsed by theme engine | Parse errors surface at startup |
 | goldmark | Library | Markdown parsed by content pipeline | Parse errors returned per-file |
 | `internal/config` | Internal | Does not read `config/defaults.yaml`: defaults are the `Default()` literal in `config.go`, and the file is embedded as documentation | Nothing to fail at runtime; a test decodes the file strictly and compares the three server timeouts with 5s, 10s and 120s, the values `Default()` is tested to hold |
-| `internal/theme` | Internal | Reads templates via overlay FS | Template parse failure at startup → process exits with error |
+| `internal/theme` | Internal | Reads templates via overlay FS | Parse error in `base.html` or a partial at startup → process exits with error. Parse error in any other template → logged; only the pages that use it return an error 500 (§5.3) |
 
 ### 2.7 Content Integrity & Isolation
 
@@ -522,7 +522,7 @@ Embedded assets are **outputs**, not inputs — they are authored by the BlogFlo
 - `about.md` is parsed by goldmark to verify valid markdown.
 
 **At runtime:**
-- Templates are parsed once at startup. Parse errors cause immediate process exit with a descriptive error.
+- Templates are parsed at startup and after each content reload, not for every request. A parse error in `base.html` or a partial ends the process at startup with a descriptive error; at a reload, the previous templates stay in use. A parse error in any other template is logged as `page template failed to parse`, and only the pages that use that template return an error 500. See [Template Errors](../../theme-development.md#template-errors).
 - `defaults.yaml` is loaded through the config system's strict YAML unmarshaller. Unknown fields are rejected.
 
 ### 5.4 Content Integrity
@@ -705,7 +705,7 @@ The embedded defaults are rolled out as part of the BlogFlow binary. They follow
 
 Since the defaults are a library component compiled into the binary, there is no canary or blue-green deployment. Quality is ensured by CI validation and integration testing.
 
-**Kubernetes probes:** Template parse failure causes process exit (exit code 1). The Kubernetes readiness probe verifies embedded defaults are accessible via the overlay FS. The liveness probe is a simple HTTP `/healthz` that returns 200 only after successful startup validation. Failed startup → pod does not reach Running state → alert fires on `PodCrashLoopBackOff` after 3 restarts.
+**Kubernetes probes:** A parse error in `base.html` or a partial at startup ends the process (exit code 1). The container then restarts again and again, and the alert fires on `PodCrashLoopBackOff` after 3 restarts. A parse error in any other template does not end the process, and no probe reports it: look for `page template failed to parse` in the log. The liveness probe (`/healthz`) returns 200 as soon as the server answers. The readiness probe (`/readyz`) returns 200 when the server is ready for traffic. Neither checks templates.
 
 ### 8.2 Rollback Plan
 

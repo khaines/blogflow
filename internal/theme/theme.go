@@ -1,6 +1,7 @@
 // Package theme loads Go html/templates from the overlay FS and renders
-// blog pages. Base template and partials are shared; page templates are
-// cloned per request so their {{define}} blocks don't collide.
+// blog pages. Base template and partials are shared; each page template is
+// cloned onto the base set once at load time so its {{define}} blocks don't
+// collide, and the parsed result is executed directly per request.
 package theme
 
 import (
@@ -10,6 +11,7 @@ import (
 	"html/template"
 	"io"
 	"io/fs"
+	"log/slog"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -22,11 +24,26 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
+// pageTemplate is one page template's parsed set, or the error that parsing it
+// produced. A page template that does not compile is recorded rather than
+// rejected: the rest of the site keeps serving and only the routes that use that
+// template fail, which is what a stray or half-saved file did before templates
+// were parsed at load time.
+type pageTemplate struct {
+	tmpl *template.Template
+	err  error
+}
+
 // Engine loads and caches templates from the overlay FS.
 type Engine struct {
-	fs    fs.FS
-	base  atomic.Pointer[template.Template] // base.html + partials
-	pages atomic.Pointer[map[string]string] // page template sources keyed by path
+	fs fs.FS
+	// pages holds one entry per page template path: the shared base set cloned,
+	// with that page template's sources parsed on top, or the parse error when
+	// that failed. It is the only published state of the engine; it is parsed
+	// once at load time and only ever executed afterwards, so renders do not
+	// clone or re-parse (html/template execution is safe for concurrent use as
+	// long as the set is not modified).
+	pages atomic.Pointer[map[string]pageTemplate]
 	funcs template.FuncMap
 }
 
@@ -44,7 +61,7 @@ func NewEngine(fsys fs.FS) (*Engine, error) {
 
 // Render renders a page using base.html with the named page template's
 // block overrides ({{define "content"}}, {{define "title"}}, etc.).
-// Each page template is cloned+parsed per request so defines don't collide.
+// The page template set is parsed once at load time; renders only execute it.
 // The context allows callers to cancel long-running renders.
 func (e *Engine) Render(ctx context.Context, w io.Writer, name string, data any) error {
 	tracer := otel.Tracer("github.com/khaines/blogflow/theme")
@@ -53,27 +70,21 @@ func (e *Engine) Render(ctx context.Context, w io.Writer, name string, data any)
 	span.SetAttributes(attribute.String("theme.template_name", name))
 
 	pages := *e.pages.Load()
-	src, ok := pages[name]
+	entry, ok := pages[name]
 	if !ok {
 		err := fmt.Errorf("theme: template %q not found", name)
 		span.SetStatus(codes.Error, err.Error())
 		span.RecordError(err)
 		return err
 	}
-
-	clone, err := e.base.Load().Clone()
-	if err != nil {
-		err = fmt.Errorf("theme: clone: %w", err)
-		span.SetStatus(codes.Error, err.Error())
-		span.RecordError(err)
-		return err
+	// A page template that did not compile answers on its own route with the
+	// parse error, exactly as it did when parsing happened per request.
+	if entry.err != nil {
+		span.SetStatus(codes.Error, entry.err.Error())
+		span.RecordError(entry.err)
+		return entry.err
 	}
-	if _, err := clone.Parse(src); err != nil {
-		err = fmt.Errorf("theme: parse page %s: %w", name, err)
-		span.SetStatus(codes.Error, err.Error())
-		span.RecordError(err)
-		return err
-	}
+	page := entry.tmpl
 
 	// Check for cancellation before expensive template execution.
 	select {
@@ -86,7 +97,7 @@ func (e *Engine) Render(ctx context.Context, w io.Writer, name string, data any)
 	}
 
 	var buf bytes.Buffer
-	if err := clone.ExecuteTemplate(&buf, "templates/base.html", data); err != nil {
+	if err := page.ExecuteTemplate(&buf, "templates/base.html", data); err != nil {
 		span.SetStatus(codes.Error, err.Error())
 		span.RecordError(err)
 		return err
@@ -115,7 +126,7 @@ func (e *Engine) Reload() error {
 
 func (e *Engine) loadTemplates() error {
 	base := template.New("").Funcs(e.funcs)
-	pages := make(map[string]string)
+	pageSources := make(map[string]string)
 
 	err := fs.WalkDir(e.fs, "templates", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -136,8 +147,9 @@ func (e *Engine) loadTemplates() error {
 		src := string(data)
 
 		// Base template and partials go into the shared base set.
-		// Page templates (list, post, page, 404) are stored separately
-		// and cloned+parsed per request so their defines don't collide.
+		// Page templates (list, post, page, 404) are collected and parsed
+		// once below, each onto its own clone of the completed base set, so
+		// their defines don't collide.
 		//
 		// Convention: partials may use {{define "name"}} blocks to export
 		// a short alias (e.g., {{define "post-meta"}}). Without a define
@@ -148,7 +160,7 @@ func (e *Engine) loadTemplates() error {
 				return fmt.Errorf("parsing template %s: %w", path, parseErr)
 			}
 		} else {
-			pages[path] = src
+			pageSources[path] = src
 		}
 
 		return nil
@@ -162,7 +174,30 @@ func (e *Engine) loadTemplates() error {
 		return fmt.Errorf("loading templates: templates/base.html not found (required)")
 	}
 
-	e.base.Store(base)
+	// Parse each page template once, onto its own clone of the completed base
+	// set. Built fully before publishing so a reload either swaps in a
+	// complete template set or leaves the previous one untouched.
+	//
+	// A page template that does not compile does not stop the others: it is
+	// recorded with its error, logged once per load, and answers 500 on its own
+	// route. A stray or half-saved page template therefore cannot stop BlogFlow
+	// from starting or abort a reload; the pages that use it answer 500, as
+	// before. A broken file in partials/, or a file that cannot be read, still
+	// can.
+	pages := make(map[string]pageTemplate, len(pageSources))
+	for path, src := range pageSources {
+		page, cloneErr := base.Clone()
+		if cloneErr != nil {
+			return fmt.Errorf("cloning base for template %s: %w", path, cloneErr)
+		}
+		if _, parseErr := page.Parse(src); parseErr != nil {
+			slog.Error("page template failed to parse", "template", path, "error", parseErr)
+			pages[path] = pageTemplate{err: fmt.Errorf("theme: parse page %s: %w", path, parseErr)}
+			continue
+		}
+		pages[path] = pageTemplate{tmpl: page}
+	}
+
 	e.pages.Store(&pages)
 	return nil
 }
