@@ -253,7 +253,7 @@ type ServerConfig struct {
     IdleTimeout       time.Duration `yaml:"idle_timeout"       validate:"required,min=1s"`
     TLSTerminated     bool          `yaml:"tls_terminated"     validate:"omitempty"`                   // true when behind a TLS-terminating LB/proxy
     HSTSMaxAge        int           `yaml:"hsts_max_age"       validate:"omitempty,min=0,max=63072000"` // 0 disables HSTS; max 63072000 = 2 years
-    TrustedProxyCIDRs []string      `yaml:"trusted_proxy_cidrs" validate:"omitempty,dive,ip_or_cidr"`  // source-of-trust for X-Forwarded-For / X-Real-IP; resolution rules in deployment-guide.md "Client IP resolution"
+    TrustedProxyCIDRs []string      `yaml:"trusted_proxy_cidrs" validate:"omitempty,dive,ip_or_cidr"`  // restart-scoped; site.yaml only, no environment variable. The reverse proxies whose request headers are believed: the client IP (X-Forwarded-For / X-Real-IP), the request ID (X-Request-Id) and the trace context (traceparent, tracestate, baggage). Rules in deployment-guide.md "Client IP resolution"
     CSP               CSPConfig     `yaml:"csp"`                                                      // startup-scoped; the three Content-Security-Policy source lists
 }
 
@@ -654,6 +654,8 @@ If any pattern is detected, config loading fails with a `SecretInYAMLError` dire
 | 31 | Server timeouts changed on reload | `site.yaml` changes `idle_timeout` | Reload succeeds and `Get()` returns the new value, but both listeners keep the startup value. One WARN per changed field: `server.idle_timeout change ignored until restart` |
 | 32 | Empty env var for a timeout | `BLOGFLOW_SERVER_READ_TIMEOUT=` | Error `cannot parse env var BLOGFLOW_SERVER_READ_TIMEOUT as duration`; startup exits 1. Unlike row 29, empty does not mean unset |
 | 33 | Webhook path that the public listener answers with 404 | `sync.webhook.path: /metrics` (or `/metrics/`, `//metrics`, `/%6Detrics`) with `sync.strategy: webhook` | Refused whatever `metrics_public` is: `sync.webhook.path: must not be /metrics, which is reserved for metrics; use another path, for example /api/webhook, and change the webhook URL at your Git provider too`. `/metrics-hook`, `/metrics/hook` and `/api/metrics` load; so does `/metrics` with `sync.strategy: watch` |
+| 34 | Request ID and trace headers from an unlisted peer | A peer outside server.trusted_proxy_cidrs sends X-Request-Id, traceparent, tracestate and baggage | None of the sent values reaches a handler. The response, the access log and the request header carry one new UUID v4. The span is a new root with no parent and no link, and the request context holds no baggage |
+| 35 | Trusted proxies changed on reload | site.yaml changes server.trusted_proxy_cidrs | Reload succeeds and Get() returns the new list, but the process keeps trusting the startup list, including a proxy that was removed. One WARN: server.trusted_proxy_cidrs change ignored until restart. A different spelling of the same list (10.0.0.1 and 10.0.0.1/32, order, duplicates) does not warn |
 
 ### 3.3 Integration Test Boundaries
 

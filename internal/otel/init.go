@@ -123,12 +123,29 @@ func initTracing(ctx context.Context, res *resource.Resource, proto string) (*sd
 	tp := newTracerProvider(res, exp)
 
 	otel.SetTracerProvider(tp)
-	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
-		propagation.TraceContext{},
-		propagation.Baggage{},
-	))
+	otel.SetTextMapPropagator(Propagator())
 
 	return tp, nil
+}
+
+// Propagator returns the text-map propagator BlogFlow registers when tracing is
+// enabled: W3C trace context and OTel baggage, and nothing else.
+//
+// It is the one place the header names come from. In
+// propagation.TextMapPropagator, Fields() lists the headers a propagator writes;
+// for W3C trace context and baggage those are exactly the headers it reads too,
+// so deleting them from a request removes everything this propagator could
+// extract. A propagator that reads more than it writes (B3, for example) needs its
+// extra header names added to the server's own list by hand.
+//
+// The server builds its deletion list from this function (see
+// internal/server/inboundtrust.go), so a name added here reaches both the
+// extraction and the deletion.
+func Propagator() propagation.TextMapPropagator {
+	return propagation.NewCompositeTextMapPropagator(
+		propagation.TraceContext{},
+		propagation.Baggage{},
+	)
 }
 
 func initMetrics(ctx context.Context, res *resource.Resource, proto string) (*metric.MeterProvider, error) {

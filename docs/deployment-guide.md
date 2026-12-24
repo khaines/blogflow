@@ -461,10 +461,10 @@ server:
   tls_terminated: true
   hsts_max_age: 63072000
   # Your ingress controller's pod addresses, so allowed_ips and per-IP
-  # webhook budgets see the real client (see Client IP resolution). If this
-  # has to be a pod range, pair it with the NetworkPolicy below so only the
-  # ingress controller can reach BlogFlow; otherwise any pod could set
-  # X-Forwarded-For.
+  # webhook budgets see the real client. First make the ingress remove the
+  # headers named in Client IP resolution. If this has to be a pod range,
+  # pair it with the NetworkPolicy below so only the ingress controller can
+  # reach BlogFlow; otherwise any pod could choose client_ip and request_id.
   # trusted_proxy_cidrs:
   #   - 10.244.0.0/16
 
@@ -834,9 +834,10 @@ defaults to `AuthNone`.
   [#366](https://github.com/khaines/blogflow/pull/366). Do not describe the
   webhook path as replay-proof.
 - Request body size is capped at 1 MB by default.
-- Behind a reverse proxy, set `server.trusted_proxy_cidrs` so per-IP
-  budgets and `allowed_ips` see the real client address (see
-  [Client IP resolution](#client-ip-resolution)).
+- Behind a reverse proxy, list the proxy in `server.trusted_proxy_cidrs` so per-IP
+  budgets and `allowed_ips` see the real client address. The proxy must also remove some
+  headers that visitors send: follow the steps in
+  [Client IP resolution](#client-ip-resolution).
 - The webhook secret must be set via `BLOGFLOW_WEBHOOK_SECRET` environment
   variable — never in `site.yaml` (BlogFlow rejects YAML containing secrets).
 - Consider restricting webhook ingress to [GitHub's webhook IP
@@ -1062,8 +1063,9 @@ server:
   tls_terminated: true
   hsts_max_age: 63072000
   # Only the reverse proxy's own address (see Reverse proxy below), so
-  # allowed_ips and per-IP webhook budgets see the real client. Do not trust
-  # a whole Docker range: see Client IP resolution.
+  # allowed_ips and per-IP webhook budgets see the real client. BlogFlow
+  # believes what this proxy sends, so keep the header_up lines in the
+  # Caddyfile. Do not trust a whole Docker range: see Client IP resolution.
   trusted_proxy_cidrs:
     - 172.30.0.10/32
 
@@ -1139,7 +1141,14 @@ BlogFlow sees the true client.
 ```
 # Caddyfile
 blog.example.com {
-    reverse_proxy blogflow:8080
+    reverse_proxy blogflow:8080 {
+        # BlogFlow trusts this proxy, so remove the headers that a visitor
+        # could use to choose the request ID and trace in your logs.
+        header_up -X-Request-Id
+        header_up -traceparent
+        header_up -tracestate
+        header_up -baggage
+    }
 }
 ```
 
@@ -1201,45 +1210,264 @@ environment:
 
 ## Client IP resolution
 
-BlogFlow uses the client IP for access logs, webhook `allowed_ips` and
-per-IP webhook budgets. Forwarded headers are only trusted when the
-connection comes from an address in `server.trusted_proxy_cidrs`:
+BlogFlow uses the client IP address in the access log (`client_ip`), for the webhook
+`allowed_ips` list and for the per-IP webhook budgets. Behind a proxy, every connection
+comes from the proxy. BlogFlow uses the visitor's address only if you list the proxy in
+`server.trusted_proxy_cidrs`:
 
 ```yaml
 server:
   trusted_proxy_cidrs:
-    - 10.0.0.0/8          # your ingress / load balancer range
+    - 172.30.0.10/32      # your proxy's own address
 ```
 
-When the peer is trusted, the client IP is resolved like this:
+**If you have no proxy**, leave the list empty. **If you still run v0.5.0 or older**, read
+"Upgrading from v0.5.0 or older" below first.
 
-1. All `X-Forwarded-For` header lines are joined in order and walked from
-   right to left.
-2. Each hop is normalised: whitespace, a trailing `:port`, IPv6 brackets and
-   IPv6 zones are removed. Empty hops are skipped.
-3. The first hop that is **not** in `trusted_proxy_cidrs` is the client IP.
-4. A hop that is still not an IP address (for example `unknown`) ends the
-   walk; the left-most trusted hop reached so far is used, or the peer
-   address if there is none.
-5. If every hop is trusted, the left-most one is used.
-6. `X-Real-IP` is only used when there is **no** `X-Forwarded-For` header
-   (or it has no non-empty hop), and only if it is a valid IP.
+| The connection comes from | `client_ip` | `X-Request-Id`, `traceparent`, `tracestate`, `baggage` |
+|---|---|---|
+| An address in the list | Taken from `X-Forwarded-For` | Used, so the proxy must control them |
+| Any other address | The address of the connection | Ignored. BlogFlow makes its own request ID and starts a new trace |
 
-When the peer is not trusted, the connection's remote address is always
-used and forwarded headers are ignored.
+The path, the query string and the method in the access log always come from the visitor.
+On trace spans, the path, the method, the `Host` name and port, and the user agent come from
+the visitor too, unless your proxy replaces them.
 
-Every proxy you list in `trusted_proxy_cidrs` must append the address it
-received the connection from to `X-Forwarded-For` (or overwrite the header).
-Setting only `X-Real-IP` is not enough: BlogFlow prefers `X-Forwarded-For`,
-so a client-supplied one passed through unchanged would decide the client IP.
-With nginx, use:
+**Setting it up**
 
-```nginx
-proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-```
+Keep this order: as soon as the proxy is listed, BlogFlow believes what it sends.
 
-Trust only the proxies' own addresses, not a whole network that other
-workloads or a published host port can reach.
+1. **Find the proxy's address.** Open your site through the proxy and look at `remote` in
+   the access log. The part before the port is the address to list. If you see several
+   proxy addresses, for example IPv4 and IPv6, list each one. Do not list an address that
+   other clients share. Docker's gateway address is one: with a published port, every
+   visitor can arrive from it. The address of a Kubernetes node can be another.
+   With Docker, run the proxy in the same Docker network with a fixed address instead, as in
+   [Pattern 4](#reverse-proxy).
+2. **Make the proxy control these headers.** For every request it must:
+   - add the address that connected to it to the end of `X-Forwarded-For`, or replace the
+     header with that address. `X-Real-IP` alone is not enough: BlogFlow prefers
+     `X-Forwarded-For`, so a visitor could send one and choose the client IP.
+   - remove `X-Request-Id`, `traceparent`, `tracestate` and `baggage` that the visitor
+     sent, or replace them with its own values. A second header next to the visitor's is
+     not enough. A proxy that records traces must start a new trace for each request from
+     a visitor, and not continue the visitor's.
+
+   **nginx:** put these lines next to your other `proxy_set_header` lines. A block with
+   its own `proxy_set_header` lines does not inherit those of the block around it.
+
+   ```nginx
+   proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+   proxy_set_header X-Request-Id    "";
+   proxy_set_header traceparent     "";
+   proxy_set_header tracestate      "";
+   proxy_set_header baggage         "";
+   ```
+
+   To find the same request in both logs, use
+   `proxy_set_header X-Request-Id $request_id;` instead, and add `$request_id` to your
+   nginx `log_format`.
+
+   These examples remove the trace headers, so BlogFlow does not join the proxy's traces. If
+   your proxy records traces and you want its spans and BlogFlow's in one trace, do not remove
+   the trace headers that the proxy itself adds. Set it to replace the visitor's `traceparent`
+   and `tracestate` with its own instead, and check the result with step 4.
+
+   **Caddy:** use the four `header_up` lines of the Caddyfile in
+   [Pattern 4](#reverse-proxy). Caddy sets `X-Forwarded-For` itself.
+
+   **Traefik:** add this middleware to the router of your blog. An empty value removes the
+   header. Traefik adds to `X-Forwarded-For` itself, unless
+   `forwardedHeaders.notAppendXForwardedFor` is on.
+
+   ```yaml
+   http:
+     middlewares:
+       blogflow-headers:
+         headers:
+           customRequestHeaders:
+             X-Request-Id: ""
+             traceparent: ""
+             tracestate: ""
+             baggage: ""
+   ```
+
+   **Any other proxy, ingress or load balancer:** look up how it handles these headers,
+   and then rely on the test in step 4.
+3. **List the proxy and restart BlogFlow.** Then look for this line in the log:
+
+   ```
+   level=INFO msg="trusted proxies" trusted_proxy_cidrs=172.30.0.10/32
+   ```
+
+   If it says `trusted_proxy_cidrs=none`, BlogFlow has no list. Look for
+   `msg="config file loaded" path=site.yaml` in the log of the same start. If that line is
+   there, BlogFlow read a `site.yaml` in which the list is missing, empty or commented out:
+   check that you changed the file in the directory that `--config` names. If the line is
+   not there, BlogFlow did not read a `site.yaml`: see "Deployments that cannot use the list"
+   below.
+4. **Test it,** and test again after you change the proxy or turn on tracing. Send a request
+   with false values through the proxy, from outside your network. A 404 is expected:
+
+   ```bash
+   curl -sS -o /dev/null -w '%{http_code}\n' \
+     -H 'X-Forwarded-For: 192.0.2.1' \
+     -H 'X-Request-Id: my-test-id' \
+     -H 'traceparent: 00-11111111111111111111111111111111-2222222222222222-01' \
+     https://blog.example.com/proxy-test
+   ```
+
+   Find the newest line with `path=/proxy-test` in BlogFlow's access log. If there is no new
+   line, a cache or the proxy answered: use another path. The test has passed if every row
+   that applies is correct:
+
+   | Field | Correct | Wrong |
+   |---|---|---|
+   | `client_ip` | The public address that you sent the request from. With a CDN in front of your proxy, the CDN's address instead, unless the CDN is in the list too | `192.0.2.1`: the proxy passes on the visitor's `X-Forwarded-For`. The same address as in `remote`: the proxy is not listed, or does not send `X-Forwarded-For` |
+   | `request_id` | Any other value | `my-test-id`: the proxy passes on the visitor's `X-Request-Id` |
+   | `trace_id` (only with tracing on) | Any other value | `11111111111111111111111111111111`: the proxy passes on the visitor's `traceparent`, or continues the visitor's trace |
+
+   If you see one of your false values in any row, remove the proxy from the list, restart
+   BlogFlow, correct step 2, and start again at step 3. If `client_ip` is the same address as
+   in `remote`, correct step 2 or 3 and test again. The log does not show `tracestate` and
+   `baggage`, so check those two in the proxy's configuration.
+
+   If BlogFlow's own port can be reached from outside, send the same request there too: if a
+   false value appears, the list contains an address that other clients share (see step 1).
+
+   With a CDN in front, also send the same request straight to your proxy, around the CDN, if
+   you can reach it (add `--resolve blog.example.com:443:<proxy-address>` to the command):
+   there, `client_ip` must be your own address, and the other rows must be correct too.
+
+**List single addresses, not ranges**
+
+BlogFlow trusts every machine in a range. Any of them that can connect to BlogFlow can choose
+`client_ip`, `request_id` and the trace, and can get past `allowed_ips`. If your proxy's
+address changes, as pod addresses do, list the smallest range that works and let only the proxy
+reach BlogFlow, for example with a
+[NetworkPolicy](engineering/container-security.md#network-policy). If visitors connect directly
+to this proxy, also make it replace `X-Forwarded-For` with the address that connected to it, and
+not add to the header (in nginx: `proxy_set_header X-Forwarded-For $remote_addr;`). Otherwise a
+machine in the range that opens your site through the proxy can still choose its `client_ip`,
+because BlogFlow skips every listed address. Do not do this if a CDN is in front of the proxy:
+`client_ip` would then always be the CDN's address. Never list `0.0.0.0/0` or `::/0`: they
+trust every IPv4 or every IPv6 client. BlogFlow logs `trusted proxies` as a WARN if an entry is
+wider than `/8` (IPv4) or `/7` (IPv6).
+
+**If a proxy is not listed**
+
+BlogFlow logs `inbound correlation headers removed` with `peer_ip`, at most once per start: the
+first time that it removes one of the four headers from a request that came from a private
+address. That can be your proxy, but also a Docker gateway or a Kubernetes node that passes on
+requests from everyone. If it is your proxy, follow the steps above. If the line is missing,
+that proves nothing: many proxies send none of these headers, and a proxy or CDN that connects
+from a public address never causes it. Use the test in step 4.
+
+**Changing the list**
+
+BlogFlow reads the list only at startup, so restart it after every change. If this
+restarts v0.5.0 or older, first read "Upgrading from v0.5.0 or older" in
+[Metrics exposure rules](#metrics-exposure-rules), which says what to check and save before
+a restart. A config reload does not apply a change. It logs a WARN,
+`server.trusted_proxy_cidrs change ignored until restart`, with the running and the
+configured list. **If you remove a proxy because it was compromised, BlogFlow keeps
+trusting it until you restart. Block its connections first. Then save the access log,
+because a restart can delete it, and restart every replica at once.**
+Do not rely on the `client_ip`, `request_id` and `trace_id` of requests that came through
+it.
+
+**Deployments that cannot use the list**
+
+The list has no environment variable, so it works only where BlogFlow reads `site.yaml`.
+`deploy/azure` and the deployments listed in [Server timeout rules](#server-timeout-rules)
+do not. Behind a proxy, `client_ip` is then the proxy's address, `allowed_ips` is compared
+with that address, and all webhook senders share one budget.
+
+**How BlogFlow finds the client IP**
+
+If the connection comes from a listed address:
+
+1. All `X-Forwarded-For` header lines are joined in order and read from right to left.
+2. Spaces, a port at the end, IPv6 brackets and IPv6 zones are removed from each entry.
+   Empty entries are skipped.
+3. The first address that is **not** in the list is the client IP. With a CDN in front of
+   your proxy, that is the CDN's address, unless the CDN's addresses are in the list too and your
+   proxy keeps the `X-Forwarded-For` that the CDN sent. Caddy and Traefik keep it only if you set
+   `trusted_proxies` or `forwardedHeaders.trustedIPs`.
+4. An entry that is not an IP address, such as `unknown`, ends the search. BlogFlow then
+   uses the last listed address that it read, or the address of the connection if there is
+   none.
+5. If every address is in the list, the left-most one is used.
+6. `X-Real-IP` is used only if there is no `X-Forwarded-For` header, or only an empty one,
+   and only if it is a valid IP address.
+
+**Upgrading from v0.5.0 or older**
+
+v0.5.0 accepts `X-Request-Id` and the trace headers from everyone. Before you stop, restart
+or upgrade BlogFlow, first read "Upgrading from v0.5.0 or older" in
+[Metrics exposure rules](#metrics-exposure-rules), which says what to check and save before
+a restart. Then find your row:
+
+| Today | After the upgrade | What to do |
+|---|---|---|
+| No proxy, ingress, load balancer or CDN in front | Visitors can no longer choose the `request_id` in your log | Nothing |
+| A proxy that is not in the list | The site keeps working and `client_ip` stays the proxy's address. `request_id` no longer matches the ID that your proxy sends. With tracing on, BlogFlow's spans no longer join your proxy's traces, and BlogFlow no longer follows its sampling | If you compare the two logs or join the traces, do steps 1 and 2 now, step 3 together with the upgrade, and step 4 after it. Do not list the proxy before that, because v0.5.0 reads `X-Forwarded-For` less strictly |
+| A proxy in the list | Visitors can still choose `request_id` and join your traces, until the proxy removes or replaces the four headers | Do step 2 now: it also helps v0.5.0. Do step 4 after the upgrade |
+
+**Sampling:** if your proxy samples traces, but is not listed or does not send its own trace
+headers to BlogFlow, BlogFlow records every request, so you can store and pay for more traces.
+To limit that, set `OTEL_TRACES_SAMPLER=parentbased_traceidratio` and, for 1%,
+`OTEL_TRACES_SAMPLER_ARG=0.01`.
+
+The Helm chart and the `examples/k8s` manifests install BlogFlow 0.1.0 unless you change the
+image, and that version does not have this change.
+
+**Rolling back to v0.5.0 or older:** first follow the steps in
+[Repository URL rules](#repository-url-rules).
+
+### Visitor data in logs and traces
+
+For each request that it logs, BlogFlow writes a `request` line with the time, method, path,
+status, duration and `request_id`, the address that the connection came from (`remote`), and
+the client IP as resolved above (`client_ip`). The path includes the query string, except for
+`/search`, so it can hold personal data that was part of a link. Some other lines also hold an
+address, for example as `ip`, `peer_ip` or inside `error`. If [tracing](#tracing) is on,
+BlogFlow also sends spans to your OTLP endpoint, which another company may run. A request span
+holds the path, the method, the `Host` name and port, and the browser's user agent. BlogFlow
+removes the query string and the visitor's IP address before it sends the span. The `trace_id`
+on the `request` line links the line to its trace. If `OTEL_METRICS_EXPORTER` is set too,
+the `http.server.*` metrics carry the `trace_id` and `span_id` of some requests.
+
+**Who keeps it, and for how long.** BlogFlow does not store its log, its spans or these metrics.
+The services that collect them do, for as long as you set there. The repository's
+`docker-compose.yml` and the Pattern 4 example limit the log by size (three files of 10 MB), not
+by age, so on a quiet site lines can stay for months. The other Compose examples set no limit:
+by default, Docker then keeps the whole log until the container is removed. `deploy/azure` keeps
+the log for 30 days by default (`logRetentionDays`). Keep logs, traces, these metrics and their
+backups only as long as you need them. IP addresses are normally personal data, and the
+`trace_id` can link a trace or a metric to one. So name the log, the traces, these metrics if
+you export them, and any company that stores them for you, in your privacy notice.
+
+**Finding and deleting one visitor's records.** Ask the visitor for the IP address and the
+approximate time, and search the log for that address. Look up the `trace_id` of each line that
+you find in your trace backend, and search the logs of your proxy and CDN too. Several people can
+share an address, and addresses change, so check that the records belong to this visitor before
+you hand them over. Delete the lines and traces where they are stored. Docker and Kubernetes have
+no command that deletes single lines from a container log: there, lines disappear when the log
+rotates or the container is removed. Some trace backends cannot delete a single trace either, and
+then it stays until its retention time ends.
+
+**When this is not possible.** If BlogFlow is behind a proxy that is not in the list, or behind
+a network that replaces the visitor's address, `remote` and `client_ip` do not hold that
+address. Behind a proxy, this is always so for a deployment that cannot use the list. Search the
+proxy's own log for the address instead, and match BlogFlow's lines by time and path. If several
+visitors opened the same page at about the same time, you cannot tell whose line it is. Do not
+hand such a line over, and tell the visitor what you could not identify.
+
+**Traces from v0.5.0.** v0.5.0 also sends the visitor's address (`client.address`,
+`network.peer.address`) to the trace backend, and does so again after a rollback. Search those
+traces for the address itself, because v0.5.0 writes no `trace_id` on the `request` line. Do not
+rely on `client.address` alone: a visitor can choose its value.
 
 ---
 
@@ -1567,7 +1795,7 @@ OTEL_SERVICE_NAME=blogflow        # default: "blogflow"
 
 **What gets traced:**
 
-- HTTP requests (method, path, status, duration)
+- HTTP requests (method, path, `Host` name, status, duration, user agent)
 - Content views — span attributes: `content.type`, `content.slug`, `content.title`, `content.tags`
 - Content scans (directory walk, front-matter parsing)
 - Git operations (clone, pull, diff)
@@ -1575,8 +1803,15 @@ OTEL_SERVICE_NAME=blogflow        # default: "blogflow"
 - Config reloads (reload trigger, changed keys)
 - Overlay FS resolution (layer lookups, cache hits/misses)
 
-**Propagation:** W3C Trace Context and Baggage headers are propagated
-automatically.
+BlogFlow removes query strings and visitors' IP addresses from spans before it sends them.
+[Visitor data in logs and traces](#visitor-data-in-logs-and-traces) says what remains and how
+to delete it.
+
+**Propagation:** BlogFlow joins an incoming trace (`traceparent`, `tracestate`) and reads
+`baggage` only if the request comes from a proxy in `server.trusted_proxy_cidrs`. For
+every other request it starts a new trace and makes its own sampling decision. To see your
+proxy's spans and BlogFlow's spans in one trace, list the proxy and let it send its own trace
+headers. See [Client IP resolution](#client-ip-resolution).
 
 #### Metrics bridge
 
@@ -1595,12 +1830,13 @@ seconds.
 
 #### Log correlation
 
-When tracing is active, `trace_id` and `span_id` are automatically injected
-into every `slog` log line. Use these fields to jump from a log entry to its
-distributed trace in your backend.
+When tracing is on, the access log line of each request (`msg=request`) has `trace_id` and
+`span_id`. Use them to open the request's trace in your backend. If you sample traces, many of
+these IDs have no stored trace. Other log lines may not have them. For what this links together
+about a visitor, see [Visitor data in logs and traces](#visitor-data-in-logs-and-traces).
 
-```json
-{"time":"…","level":"INFO","msg":"request","trace_id":"abc123…","span_id":"def456…","method":"GET","path":"/"}
+```
+level=INFO msg=request method=GET path=/ status=200 … request_id=e75a8fa6-… trace_id=fac52039… span_id=a19092fe…
 ```
 
 ### Example: docker-compose with OTel Collector
@@ -2481,7 +2717,7 @@ rollout will not start.
 
 **Rolling back to v0.5.0 or older**
 
-Before every rollback, do all six, in this order:
+Before every rollback, do all seven, in this order:
 
 - **Remove hidden files.** Do step 1 under "Rolling back to v0.5.0 or older" in
   [Static asset rules](#static-asset-rules), if you have not done it yet, and then
@@ -2519,6 +2755,29 @@ Before every rollback, do all six, in this order:
   Set the credential with `BLOGFLOW_GIT_TOKEN` or `BLOGFLOW_GIT_SSH_KEY`, not in the URL.
   v0.5.0 may delete the checkout when a fetch fails, and the site then has only the
   embedded defaults until a clone succeeds.
+
+- **Check your proxy.** Those versions accept `X-Request-Id`, `traceparent`, `tracestate` and
+  `baggage` from everyone, so keep the proxy settings that remove or replace them, also when you
+  return to the new version. With tracing on, v0.5.0 also sends visitors' IP addresses to your
+  trace backend again. To prevent that, remove `OTEL_TRACES_EXPORTER` together with the version
+  change, and set it again when you return.
+
+  Do the rest of this step only if `server.trusted_proxy_cidrs` is not empty. v0.5.0 reads
+  only the first `X-Forwarded-For` line of a request. If your proxy adds a second line
+  instead of extending or replacing the visitor's, visitors can choose their own `client_ip`
+  and get past `sync.webhook.allowed_ips`, although a delivery still needs a valid signature.
+  Make the proxy send one line first. If you cannot, or are not sure, take the proxy out of
+  the list together with the version change; `kubectl rollout undo` does not do this for you.
+  Then all webhook requests come from the proxy's address and share one limit. If you use
+  `allowed_ips`, change it to the proxy's address in the same change, not earlier. It then
+  lets in everyone who comes through the proxy, so limit the webhook path to your Git
+  provider's addresses at the proxy.
+
+  If you took the proxy out of the list, put it back when you return to the new version,
+  together with the version change, not before it. If you also changed `allowed_ips`, set it
+  back to your Git provider's addresses in the same change: with only the list restored, every
+  delivery gets a `403`, and with neither, everyone who comes through the proxy still passes
+  `allowed_ips`.
 
 - **Remove three keys from `site.yaml`, last.** First read the rest of this section. Remove
   the keys together with the version change, or just before you start the old version, and

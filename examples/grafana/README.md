@@ -60,10 +60,10 @@ instead.
 ## Trace correlation
 
 When [OpenTelemetry tracing](../../docs/deployment-guide.md#observability) is
-enabled, BlogFlow injects `trace_id` and `span_id` into every log line. If
-your logging pipeline forwards these fields to a trace backend (Grafana Tempo,
-Jaeger, etc.), you can jump directly from a Grafana log panel to the
-corresponding distributed trace.
+enabled, BlogFlow adds `trace_id` and `span_id` to the access log line of each
+request. If your logging pipeline forwards these fields to a trace backend
+(Grafana Tempo, Jaeger, etc.), you can jump directly from a Grafana log panel
+to the corresponding distributed trace.
 
 In Grafana, configure a **Tempo** or **Jaeger** datasource alongside
 Prometheus, then add a **Logs** panel filtered by `trace_id` to correlate

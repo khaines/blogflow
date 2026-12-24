@@ -9,15 +9,30 @@ import (
 )
 
 // spanAttributeDenylist names span attribute keys that never leave the
-// process. otelhttp (contrib v0.73+) records url.query on server spans, and
-// url.full on client spans. BlogFlow's search terms and other reader-entered
-// query values must not reach a trace backend; see
-// docs/engineering/design/001-full-text-search.md §7.3. Keys are dropped, not
-// replaced with a placeholder. The suppression is always on and has no
-// configuration switch.
+// process. It holds two classes of key:
+//
+//   - Reader-entered values. otelhttp (contrib v0.73+) records url.query on
+//     server spans and url.full on client spans, and BlogFlow's search terms and
+//     other reader-entered query values must not reach a trace backend; see
+//     docs/engineering/design/001-full-text-search.md §7.3.
+//   - Visitor addresses. otelhttp records client.address on server spans (a
+//     visitor can send it in X-Forwarded-For) and network.peer.address and
+//     network.peer.port from the connection (issue #394). An IP address is
+//     normally personal data, and the trace backend is often another company, so
+//     it is not exported. The access log keeps the resolved address instead.
+//
+// user_agent.original is deliberately not listed: the user agent stays on the
+// span (docs/deployment-guide.md "Visitor data in logs and traces").
+//
+// Keys are dropped, not replaced with a placeholder. The suppression is always on
+// and has no configuration switch.
 var spanAttributeDenylist = map[attribute.Key]struct{}{
 	"url.query": {},
 	"url.full":  {},
+
+	"client.address":       {},
+	"network.peer.address": {},
+	"network.peer.port":    {},
 }
 
 // redactingExporter wraps a SpanExporter and drops denylisted attributes from

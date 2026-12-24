@@ -1,11 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -54,83 +56,255 @@ func TestIsValidRequestID(t *testing.T) {
 	}
 }
 
-func newRequestIDTestServer(t *testing.T) *Server {
+// newRequestIDTestServer builds a server whose trusted_proxy_cidrs are the
+// given CIDRs. With none, every peer is untrusted — the default deployment
+// shape when BlogFlow is reachable directly.
+func newRequestIDTestServer(t *testing.T, trustedProxyCIDRs ...string) *Server {
 	t.Helper()
 	cfg := defaultTestConfig()
+	cfg.Server.TrustedProxyCIDRs = trustedProxyCIDRs
 	s := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	s.RegisterRoutes(testRouteOptions())
 	return s
 }
 
-func TestRequestIDMiddleware_GeneratesNew(t *testing.T) {
-	s := newRequestIDTestServer(t)
-
-	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
-	rec := httptest.NewRecorder()
-	s.httpServer.Handler.ServeHTTP(rec, req)
-
-	id := rec.Header().Get(requestIDHeader)
-	if id == "" {
-		t.Fatal("expected X-Request-Id response header, got empty")
-	}
-	if !uuidV4Re.MatchString(id) {
-		t.Errorf("generated ID %q does not match UUID v4 pattern", id)
-	}
+// requestIDObservations is what one request tells us about the ID in use.
+type requestIDObservations struct {
+	responseHeader string
+	handlerHeader  string
+	contextID      string
+	logLine        string
 }
 
-func TestRequestIDMiddleware_PropagatesValid(t *testing.T) {
-	s := newRequestIDTestServer(t)
+// observeRequestID sends one request through the full main-listener chain with a
+// handler that reports the header and the context, and returns the four places
+// the ID appears. It builds its own server so the logger can capture the access
+// line.
+func observeRequestID(t *testing.T, trusted []string, remoteAddr string, headers http.Header) requestIDObservations {
+	t.Helper()
 
-	incoming := "trace-abc-123"
-	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
-	req.Header.Set(requestIDHeader, incoming)
-	rec := httptest.NewRecorder()
-	s.httpServer.Handler.ServeHTTP(rec, req)
-
-	if got := rec.Header().Get(requestIDHeader); got != incoming {
-		t.Errorf("X-Request-Id = %q, want %q", got, incoming)
-	}
-}
-
-func TestRequestIDMiddleware_RejectsInvalid(t *testing.T) {
-	s := newRequestIDTestServer(t)
-
-	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
-	req.Header.Set(requestIDHeader, "bad\nheader")
-	rec := httptest.NewRecorder()
-	s.httpServer.Handler.ServeHTTP(rec, req)
-
-	id := rec.Header().Get(requestIDHeader)
-	if id == "bad\nheader" {
-		t.Error("invalid request ID should not be propagated")
-	}
-	if !uuidV4Re.MatchString(id) {
-		t.Errorf("expected new UUID for invalid input, got %q", id)
-	}
-}
-
-func TestRequestIDMiddleware_InContext(t *testing.T) {
+	var buf bytes.Buffer
 	cfg := defaultTestConfig()
-	s := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	cfg.Server.TrustedProxyCIDRs = trusted
+	s := New(cfg, slog.New(slog.NewTextHandler(&buf, nil)))
 
-	var ctxID string
+	obs := requestIDObservations{}
 	opts := testRouteOptions()
 	opts.HomeHandler = func(w http.ResponseWriter, r *http.Request) {
-		ctxID = RequestIDFromContext(r.Context())
+		obs.handlerHeader = r.Header.Get(requestIDHeader)
+		obs.contextID = RequestIDFromContext(r.Context())
 		w.WriteHeader(http.StatusOK)
 	}
 	s.RegisterRoutes(opts)
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = remoteAddr
+	for name, values := range headers {
+		for _, v := range values {
+			req.Header.Add(name, v)
+		}
+	}
 	rec := httptest.NewRecorder()
 	s.httpServer.Handler.ServeHTTP(rec, req)
 
-	headerID := rec.Header().Get(requestIDHeader)
-	if ctxID == "" {
-		t.Fatal("request ID not found in context")
+	obs.responseHeader = rec.Header().Get(requestIDHeader)
+	for _, line := range strings.Split(buf.String(), "\n") {
+		if !strings.Contains(line, "msg=request") {
+			continue
+		}
+		if idx := strings.Index(line, "request_id="); idx >= 0 {
+			rest := line[idx+len("request_id="):]
+			if end := strings.IndexAny(rest, " \n"); end >= 0 {
+				obs.logLine = rest[:end]
+			} else {
+				obs.logLine = rest
+			}
+		}
 	}
-	if ctxID != headerID {
-		t.Errorf("context ID %q != header ID %q", ctxID, headerID)
+	return obs
+}
+
+func headerWith(values ...string) http.Header {
+	h := http.Header{}
+	for _, v := range values {
+		h.Add(requestIDHeader, v)
+	}
+	return h
+}
+
+// viaProxy adds the header every listed proxy sends. Trust must come from the
+// connection, so a listed peer is still trusted with it in place.
+func viaProxy(h http.Header) http.Header {
+	h.Set("X-Forwarded-For", "198.51.100.7")
+	return h
+}
+
+// TestRequestIDMiddleware_OneIDEverywhere pins the four places the request ID
+// appears to the same value, for both trust states and every header shape.
+func TestRequestIDMiddleware_OneIDEverywhere(t *testing.T) {
+	tests := []struct {
+		name       string
+		trusted    []string
+		remoteAddr string
+		headers    http.Header
+		want       string // "" means: a fresh UUID v4, never the sent value
+	}{
+		{
+			name:       "unlisted peer, valid value",
+			remoteAddr: "203.0.113.9:1234",
+			headers:    headerWith("chosen-by-client"),
+			want:       "",
+		},
+		{
+			name:       "unlisted peer, invalid value",
+			remoteAddr: "203.0.113.9:1234",
+			headers:    headerWith("bad\nheader"),
+			want:       "",
+		},
+		{
+			name:       "unlisted peer, doubled value",
+			remoteAddr: "203.0.113.9:1234",
+			headers:    headerWith("first-id", "second-id"),
+			want:       "",
+		},
+		{
+			name:       "unlisted peer, no header",
+			remoteAddr: "203.0.113.9:1234",
+			want:       "",
+		},
+		{
+			name:       "listed peer, valid value",
+			trusted:    []string{"10.0.0.0/8"},
+			remoteAddr: "10.1.2.3:1234",
+			headers:    viaProxy(headerWith("proxy-chosen-id")),
+			want:       "proxy-chosen-id",
+		},
+		{
+			name:       "listed peer, doubled value",
+			trusted:    []string{"10.0.0.0/8"},
+			remoteAddr: "10.1.2.3:1234",
+			headers:    viaProxy(headerWith("first-id", "second-id")),
+			want:       "",
+		},
+		{
+			name:       "listed peer, invalid value",
+			trusted:    []string{"10.0.0.0/8"},
+			remoteAddr: "10.1.2.3:1234",
+			headers:    viaProxy(headerWith("has space")),
+			want:       "",
+		},
+		{
+			name:       "listed peer, no header",
+			trusted:    []string{"10.0.0.0/8"},
+			remoteAddr: "10.1.2.3:1234",
+			headers:    viaProxy(http.Header{}),
+			want:       "",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			obs := observeRequestID(t, tt.trusted, tt.remoteAddr, tt.headers)
+
+			if obs.responseHeader == "" {
+				t.Fatal("no X-Request-Id response header")
+			}
+			if tt.want != "" {
+				if obs.responseHeader != tt.want {
+					t.Errorf("response X-Request-Id = %q, want %q", obs.responseHeader, tt.want)
+				}
+			} else if !uuidV4Re.MatchString(obs.responseHeader) {
+				t.Errorf("response X-Request-Id = %q, want a fresh UUID v4", obs.responseHeader)
+			}
+			for name, value := range map[string]string{
+				"handler header": obs.handlerHeader,
+				"context":        obs.contextID,
+				"log line":       obs.logLine,
+			} {
+				if value != obs.responseHeader {
+					t.Errorf("%s ID = %q, want the response's %q", name, value, obs.responseHeader)
+				}
+			}
+			if tt.want == "" {
+				for _, sent := range tt.headers.Values(requestIDHeader) {
+					if obs.responseHeader == sent {
+						t.Errorf("the caller's value %q was echoed", sent)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestRequestIDMiddleware_IgnoresForwardedHeaderFromUnlistedPeer(t *testing.T) {
+	// A client on the open internet cannot acquire trust by addressing the
+	// service through a proxy hop it controls; only RemoteAddr counts.
+	s := newRequestIDTestServer(t, "10.0.0.0/8")
+
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	req.RemoteAddr = "203.0.113.9:1234"
+	req.Header.Set("X-Forwarded-For", "10.0.0.1")
+	req.Header.Set(requestIDHeader, "spoofed-correlation-id")
+	rec := httptest.NewRecorder()
+	s.httpServer.Handler.ServeHTTP(rec, req)
+
+	got := rec.Header().Get(requestIDHeader)
+	if got == "spoofed-correlation-id" {
+		t.Error("X-Forwarded-For must not grant trust for the request ID")
+	}
+	if !uuidV4Re.MatchString(got) {
+		t.Errorf("expected a fresh UUID, got %q", got)
+	}
+}
+
+// TestRequestIDMiddleware_ListedPeerStillValidates is the validation coverage
+// for the trusted path: a value from a listed proxy is still checked before it is
+// adopted.
+func TestRequestIDMiddleware_ListedPeerStillValidates(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+	}{
+		{"control character", "bad\nheader"},
+		{"null byte", "abc\x00def"},
+		{"empty value", ""},
+		{"too long", strings.Repeat("a", 129)},
+		{"non-ascii", "café"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newRequestIDTestServer(t, "10.0.0.0/8")
+
+			req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+			req.RemoteAddr = "10.1.2.3:1234"
+			req.Header.Set(requestIDHeader, tt.input)
+			rec := httptest.NewRecorder()
+			s.httpServer.Handler.ServeHTTP(rec, req)
+
+			got := rec.Header().Get(requestIDHeader)
+			if got == tt.input && tt.input != "" {
+				t.Errorf("invalid request ID %q was adopted from a listed peer", tt.input)
+			}
+			if !uuidV4Re.MatchString(got) {
+				t.Errorf("expected a fresh UUID for invalid input, got %q", got)
+			}
+		})
+	}
+}
+
+// TestRequestIDMiddleware_ListedPeerAcceptsMaxLength guards the upper bound of
+// the trusted path: a 128-character ID is still adopted, 129 is not.
+func TestRequestIDMiddleware_ListedPeerAcceptsMaxLength(t *testing.T) {
+	s := newRequestIDTestServer(t, "10.0.0.0/8")
+
+	incoming := strings.Repeat("a", 128)
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	req.RemoteAddr = "10.1.2.3:1234"
+	req.Header.Set(requestIDHeader, incoming)
+	rec := httptest.NewRecorder()
+	s.httpServer.Handler.ServeHTTP(rec, req)
+
+	if got := rec.Header().Get(requestIDHeader); got != incoming {
+		t.Errorf("X-Request-Id = %q, want the 128-character inbound value", got)
 	}
 }
 

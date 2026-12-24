@@ -100,3 +100,92 @@ func TestOtelhttpSpans_NeverCarryQuery(t *testing.T) {
 		t.Errorf("search handler got q=%q, want the original value", gotQ)
 	}
 }
+
+// TestOtelhttpSpans_NeverCarryVisitorAddress drives requests through the real
+// middleware chain and the production export filter and asserts that no span
+// carries the visitor's address: neither the value a caller forged into
+// X-Forwarded-For nor the peer address of the connection, and none of the keys
+// otelhttp uses for them (#394). url.path is the control: the filter is not
+// dropping everything.
+func TestOtelhttpSpans_NeverCarryVisitorAddress(t *testing.T) {
+	exp := tracetest.NewInMemoryExporter()
+	tp := bfotel.NewTracerProviderForTest(resource.Empty(), exp)
+	prevTP := otel.GetTracerProvider()
+	prevProp := otel.GetTextMapPropagator()
+	otel.SetTracerProvider(tp)
+	otel.SetTextMapPropagator(bfotel.Propagator())
+	t.Cleanup(func() {
+		otel.SetTracerProvider(prevTP)
+		otel.SetTextMapPropagator(prevProp)
+		_ = tp.Shutdown(context.Background())
+	})
+
+	const (
+		forgedAddress = "192.0.2.55"
+		peerAddress   = "10.1.2.3"
+	)
+	deniedKeys := []attribute.Key{"client.address", "network.peer.address", "network.peer.port"}
+
+	cases := []struct {
+		name    string
+		trusted []string
+	}{
+		{"unlisted peer", nil},
+		{"listed peer", []string{"10.0.0.0/8"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			exp.Reset()
+			cfg := defaultTestConfig()
+			cfg.Server.TrustedProxyCIDRs = tc.trusted
+			s := New(cfg, nil)
+			s.RegisterRoutes(testRouteOptions())
+
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = peerAddress + ":4567"
+			req.Header.Set("X-Forwarded-For", forgedAddress)
+			resp := httptest.NewRecorder()
+			s.httpServer.Handler.ServeHTTP(resp, req)
+
+			if err := tp.ForceFlush(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			spans := exp.GetSpans()
+			if len(spans) == 0 {
+				t.Fatal("no spans exported; the check would pass vacuously")
+			}
+			var havePath bool
+			for _, sp := range spans {
+				for _, kv := range sp.Attributes {
+					for _, key := range deniedKeys {
+						if kv.Key == key {
+							t.Errorf("span %q carries %s=%s", sp.Name, kv.Key, kv.Value.String())
+						}
+					}
+					if kv.Key == "url.path" {
+						havePath = true
+					}
+					val := strings.ToLower(kv.Value.String())
+					for _, addr := range []string{forgedAddress, peerAddress} {
+						if strings.Contains(val, addr) {
+							t.Errorf("span %q attribute %s carries the address %s: %q", sp.Name, kv.Key, addr, kv.Value.String())
+						}
+					}
+				}
+				for _, ev := range sp.Events {
+					for _, kv := range ev.Attributes {
+						val := strings.ToLower(kv.Value.String())
+						for _, addr := range []string{forgedAddress, peerAddress} {
+							if strings.Contains(val, addr) {
+								t.Errorf("span %q event %s carries the address %s", sp.Name, ev.Name, addr)
+							}
+						}
+					}
+				}
+			}
+			if !havePath {
+				t.Error("url.path missing from spans: the filter dropped more than the address")
+			}
+		})
+	}
+}

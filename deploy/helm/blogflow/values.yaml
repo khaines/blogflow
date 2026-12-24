@@ -100,6 +100,13 @@ siteConfig:
     #   img_src: ["'self'", "https:", "data:"]
     #   font_src: ["'self'", "https:"]
     #   style_src: ["'self'"]
+    # -- No effect yet: the chart does not pass --config (#383), and there is no
+    # -- variable for env. Until then, client_ip in the log is your ingress's address.
+    # -- When it works: first make the ingress remove X-Request-Id, traceparent,
+    # -- tracestate and baggage from visitors' requests, then list the ingress's own
+    # -- address here. See docs/deployment-guide.md#client-ip-resolution.
+    # trusted_proxy_cidrs:
+    #   - 10.244.3.7/32
   cache:
     enabled: true
     ttl: 1h

@@ -97,12 +97,20 @@ type ServerConfig struct {
 	// Env: BLOGFLOW_SERVER_METRICS_PUBLIC.
 	MetricsPublic bool `yaml:"metrics_public"`
 
-	ReadTimeout       time.Duration `yaml:"read_timeout"`
-	WriteTimeout      time.Duration `yaml:"write_timeout"`
-	IdleTimeout       time.Duration `yaml:"idle_timeout"`
-	TLSTerminated     bool          `yaml:"tls_terminated"`
-	HSTSMaxAge        int           `yaml:"hsts_max_age"`
-	TrustedProxyCIDRs []string      `yaml:"trusted_proxy_cidrs"`
+	ReadTimeout   time.Duration `yaml:"read_timeout"`
+	WriteTimeout  time.Duration `yaml:"write_timeout"`
+	IdleTimeout   time.Duration `yaml:"idle_timeout"`
+	TLSTerminated bool          `yaml:"tls_terminated"`
+	HSTSMaxAge    int           `yaml:"hsts_max_age"`
+	// TrustedProxyCIDRs lists the reverse proxies (IP or CIDR, IPv4 or IPv6)
+	// whose request headers are believed: the client IP (X-Forwarded-For /
+	// X-Real-IP), the request ID (X-Request-Id) and the trace context
+	// (traceparent, tracestate, baggage). Every peer in a listed range is
+	// believed. 0.0.0.0/0 covers IPv4 peers only and ::/0 covers IPv6 peers
+	// only. Read once at startup: a reload that changes it logs a warning and
+	// has no effect until the process restarts. Configured in site.yaml only (no
+	// environment override).
+	TrustedProxyCIDRs []string `yaml:"trusted_proxy_cidrs"`
 	// CSP holds the Content-Security-Policy source lists. Env overrides:
 	// BLOGFLOW_SERVER_CSP_IMG_SRC, BLOGFLOW_SERVER_CSP_FONT_SRC and
 	// BLOGFLOW_SERVER_CSP_STYLE_SRC (comma-separated).
