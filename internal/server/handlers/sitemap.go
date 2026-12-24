@@ -2,10 +2,11 @@ package handlers
 
 import (
 	"encoding/xml"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
+
+	"github.com/khaines/blogflow/internal/urlpath"
 )
 
 // Sitemap XML structures per sitemaps.org protocol.
@@ -38,7 +39,7 @@ func NewSitemapHandler(deps *Deps) *SitemapHandler {
 func (h *SitemapHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	cfg := h.deps.LoadConfig()
 	idx := h.deps.LoadIndex()
-	baseURL := cfg.Site.BaseURL
+	baseURL := urlpath.Base(cfg.Site.BaseURL)
 
 	// Derive homepage lastmod from the most recent post.
 	homeURL := URL{Loc: baseURL + "/", ChangeFreq: "daily", Priority: "1.0"}
@@ -49,7 +50,7 @@ func (h *SitemapHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	for _, p := range idx.Posts {
 		u := URL{
-			Loc:        fmt.Sprintf("%s/posts/%s", baseURL, p.Slug),
+			Loc:        baseURL + urlpath.Post(p.Slug),
 			ChangeFreq: "weekly",
 			Priority:   "0.8",
 		}
@@ -61,7 +62,7 @@ func (h *SitemapHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	for _, p := range idx.Pages {
 		u := URL{
-			Loc:        fmt.Sprintf("%s/%s", baseURL, p.Slug),
+			Loc:        baseURL + urlpath.Page(p.Slug),
 			ChangeFreq: "monthly",
 			Priority:   "0.6",
 		}

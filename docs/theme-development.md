@@ -162,6 +162,9 @@ functions:
 | `truncate`    | `(s string, n int) string`           | Truncate to `n` runes at word boundary, appending `…`. |
 | `readingTime` | `(content string) int`               | Estimated reading time in minutes (~200 wpm). |
 | `urlize`      | `(s string) string`                  | Convert to URL-safe slug: lowercase, spaces→hyphens, strip special chars. |
+| `postURL`     | `(slug string, base ...string) (string, error)` | Path of a post, with the slug encoded: `/posts/<slug>`. With `.Site.BaseURL` as the second argument (`$.Site.BaseURL` inside a `range`), the full URL. |
+| `pageURL`     | `(slug string, base ...string) (string, error)` | Path of a page, with the slug encoded: `/pages/<slug>`. The second argument works as for `postURL`. |
+| `tagURL`      | `(tag string) string`                | Path of a tag page, in lowercase and encoded: `/tags/<tag>`. |
 | `add`         | `(a, b int) int`                     | Integer addition.                          |
 | `sub`         | `(a, b int) int`                     | Integer subtraction.                       |
 | `seq`         | `(start, end int) ([]int, error)`    | Generate an integer sequence. Max range: 10,000. |
@@ -179,7 +182,7 @@ functions:
 <span>{{ $min }} min read</span>
 
 <!-- Generate a tag URL -->
-<a href="/tags/{{ urlize .Tag }}">{{ .Tag }}</a>
+<a href="{{ tagURL .Tag }}">{{ .Tag }}</a>
 
 <!-- Truncate a summary -->
 <p>{{ truncate .Summary 120 }}</p>
@@ -199,6 +202,28 @@ functions:
 <!-- Copyright year -->
 <footer>&copy; {{ formatDate now "2006" }} {{ .Site.Author.Name }}</footer>
 ```
+
+### Links to Posts, Pages and Tags
+
+Use `postURL`, `pageURL` and `tagURL` for links to posts, pages and tags:
+
+```html
+<a href="{{ postURL .Slug }}">{{ .Title }}</a>
+{{ range .Tags }}<a href="{{ tagURL . }}">{{ . }}</a>{{ end }}
+<meta property="og:url" content="{{ postURL .Post.Slug .Site.BaseURL }}">
+```
+
+Pass the slug or tag as it is, without `urlize`, which changes it. Do not put `.Slug` or
+a tag into a URL yourself: `/posts/{{ .Slug }}` can lead to a 404 when the slug holds a
+character such as `?` or `#`, and `/tags/{{ . }}` also when the tag holds a `/`, because
+templates do not encode these characters there. If your slugs and tags hold only letters,
+digits and hyphens, your old links work and you do not need to change them.
+
+**v0.5.0 and older do not have these functions.** They do not start when `base.html`
+or a partial uses one, and they answer with an error 500 when another template does.
+Change your theme only when no older version is running, and change it back before
+you roll back: see "Before every rollback" in
+[Repository URL rules](deployment-guide.md#repository-url-rules).
 
 ---
 
@@ -227,7 +252,7 @@ Posts and pages share the same structure:
 | Field          | Type            | Description                                |
 |----------------|-----------------|--------------------------------------------|
 | `.Title`       | `string`        | Title from front matter.                   |
-| `.Slug`        | `string`        | URL segment.                               |
+| `.Slug`        | `string`        | The slug, not encoded. For links, use the [link functions](#links-to-posts-pages-and-tags). |
 | `.Date`        | `time.Time`     | Publication date.                          |
 | `.Updated`     | `time.Time`     | Last modified date (zero if unset).        |
 | `.Draft`       | `bool`          | Draft status.                              |

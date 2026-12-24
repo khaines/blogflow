@@ -2,7 +2,7 @@
 {{define "og_title"}}{{.Post.Title}}{{end}}
 {{define "og_description"}}{{.Post.Description}}{{end}}
 {{define "og_type"}}article{{end}}
-{{define "og_url"}}{{.Site.BaseURL}}/posts/{{.Post.Slug}}{{end}}
+{{define "og_url"}}{{ postURL .Post.Slug .Site.BaseURL }}{{end}}
 {{define "meta_description"}}{{.Post.Description}}{{end}}
 
 {{define "content"}}

@@ -136,6 +136,9 @@ func TestTemplateFuncNilInputs(t *testing.T) {
 				_ = fn(nil)
 			case func(int, int) ([]int, error):
 				_, _ = fn(0, 0)
+			case func(string, ...string) (string, error):
+				_, _ = fn("")
+				_, _ = fn("", "")
 			default:
 				t.Errorf("unknown funcmap function type for %q", name)
 			}

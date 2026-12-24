@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -19,6 +18,7 @@ import (
 	"github.com/khaines/blogflow/internal/overlayfs"
 	"github.com/khaines/blogflow/internal/search"
 	"github.com/khaines/blogflow/internal/theme"
+	"github.com/khaines/blogflow/internal/urlpath"
 )
 
 // SiteSnapshot bundles the content index and its optional search index for a
@@ -461,7 +461,12 @@ func PageHandler(deps *Deps) http.HandlerFunc {
 // Route: GET /tags/{tag}
 func TagHandler(deps *Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		tag := r.PathValue("tag")
+		// The index stores one entry per tag, trimmed and lowercased, so the
+		// requested spelling is reduced to that key once, here. Everything
+		// below (the lookup, the metric, the title and the pagination links)
+		// then agrees on one value, and /tags/Go serves the same page as
+		// /tags/go.
+		tag := urlpath.TagKey(r.PathValue("tag"))
 
 		idx := deps.LoadIndex()
 		posts, ok := idx.ByTag[tag]
@@ -586,11 +591,10 @@ func postsPageURL(page int) string {
 
 // tagPageURL returns the URL for a page in a tag-filtered listing.
 func tagPageURL(tag string, page int) string {
-	escaped := url.PathEscape(tag)
 	if page <= 1 {
-		return "/tags/" + escaped
+		return urlpath.Tag(tag)
 	}
-	return "/tags/" + escaped + "?page=" + strconv.Itoa(page)
+	return urlpath.Tag(tag) + "?page=" + strconv.Itoa(page)
 }
 
 // setPageURLs populates PrevURL/NextURL on a Pagination using the given
