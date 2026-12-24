@@ -35,12 +35,22 @@ type SiteSnapshot struct {
 	Search     *search.SearchIndex
 }
 
+// publishedConfig is the configuration a request must read together with the
+// generation number that identifies it. The two are one value so that a handler
+// that loads the configuration can also name it in a cache key: a reload stores
+// a new pair, never a new configuration under an old number.
+type publishedConfig struct {
+	gen uint64
+	cfg *config.Config
+}
+
 // Deps holds shared dependencies for all handlers.
-// The config is stored as an atomic pointer, and the content+search snapshot is
-// stored as a single atomic pointer, so background reloaders can swap them
-// without racing with HTTP handlers.
+// The config is stored as an atomic pointer (with its generation), and the
+// content+search snapshot is stored as a single atomic pointer, so background
+// reloaders can swap them without racing with HTTP handlers.
 type Deps struct {
-	config atomic.Pointer[config.Config]
+	config atomic.Pointer[publishedConfig]
+	cfgGen atomic.Uint64
 	snap   atomic.Pointer[SiteSnapshot]
 	gen    atomic.Uint64
 	Theme  *theme.Engine
@@ -84,28 +94,66 @@ type Deps struct {
 // default configuration, so the strings are never empty: a header that a handler
 // sets is always a complete policy.
 func NewDeps(cfg *config.Config, idx *content.Index, themeEngine *theme.Engine) *Deps {
+	if cfg == nil {
+		cfg = config.Default()
+	}
 	d := &Deps{
 		Theme:     themeEngine,
 		inlineCSP: csp.Policy(cfg, csp.InlineStyles),
 		staticCSP: csp.Policy(cfg, csp.StaticPage),
 	}
-	d.config.Store(cfg)
+	d.config.Store(&publishedConfig{gen: 0, cfg: cfg})
 	d.snap.Store(&SiteSnapshot{Generation: 0, Content: idx})
 	return d
 }
 
 // LoadConfig returns the current config. Safe for concurrent use.
-func (d *Deps) LoadConfig() *config.Config { return d.config.Load() }
+func (d *Deps) LoadConfig() *config.Config {
+	if pc := d.config.Load(); pc != nil {
+		return pc.cfg
+	}
+	return config.Default()
+}
+
+// loadSiteState returns the published configuration, its generation and the
+// content snapshot. It is two atomic loads, not one, and that is enough: each
+// generation number is loaded together with the value it names, so the key of a
+// body and the values the body is built from always belong to the same publish,
+// also when a reload lands between the two loads. A body's key can therefore be
+// stale with respect to the newest publish, never wrong for its own inputs.
+func (d *Deps) loadSiteState() siteState {
+	pc := d.config.Load()
+	var cfg *config.Config
+	var cfgGen uint64
+	if pc != nil {
+		cfg, cfgGen = pc.cfg, pc.gen
+	} else {
+		cfg = config.Default()
+	}
+	snap := d.snap.Load()
+	st := siteState{key: xmlKey{config: cfgGen}, cfg: cfg, snap: snap}
+	if snap != nil {
+		st.key.content = snap.Generation
+	}
+	return st
+}
 
 // SetConfig atomically replaces the config and clears the cached static
 // homepage so a changed homepage path takes effect immediately.
+//
+// The new configuration gets a new generation number. The XML caches are keyed
+// on it, so a config reload invalidates a cached feed or sitemap without a
+// content reload. The number is bumped here and nowhere else.
 //
 // The policy strings are deliberately not rebuilt: the Content-Security-Policy
 // is fixed at startup for every response shape, so a reload cannot leave one
 // page class on an old policy and another on a new one. cmd/blogflow logs a
 // warning when a reload would have changed it.
 func (d *Deps) SetConfig(cfg *config.Config) {
-	d.config.Store(cfg)
+	if cfg == nil {
+		cfg = config.Default()
+	}
+	d.config.Store(&publishedConfig{gen: d.cfgGen.Add(1), cfg: cfg})
 	d.staticHTML.Store(nil)         // invalidate; homepage path may have changed
 	d.staticHomeWarned.Store(false) // a new config may be refused for a new reason
 }
@@ -145,6 +193,9 @@ func (d *Deps) LoadSearch() *search.SearchIndex {
 
 // SetSnapshot atomically publishes a new content+search generation and clears
 // the cached static homepage.
+//
+// gen must come from NextGeneration(): the XML caches key their documents on it
+// and rely on a new publish having a number that no earlier publish used.
 func (d *Deps) SetSnapshot(gen uint64, idx *content.Index, si *search.SearchIndex) {
 	d.snap.Store(&SiteSnapshot{Generation: gen, Content: idx, Search: si})
 	d.staticHTML.Store(nil)         // invalidate static homepage cache

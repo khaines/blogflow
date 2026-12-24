@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/khaines/blogflow/internal/search"
@@ -19,6 +20,35 @@ import (
 // maxSearchPage bounds the parsed page number so that computing the offset
 // (page-1)*limit cannot overflow int for any parseable input.
 const maxSearchPage = 1_000_000
+
+// maxQueryBytesPerRune bounds how many bytes of input one rune of the normalized
+// query can cost, so the handler can refuse an over-long query before it
+// normalizes it.
+//
+// A rune's full canonical decomposition has at most 4 code points, and every
+// input code point contributes at least one. NFC does not change the canonical
+// decomposition, so the input has at most 4 code points for each rune of the
+// normalized result. A code point takes at most 4 bytes in UTF-8, which makes 16
+// bytes of input per rune: a query longer than 16 × max_query_length bytes
+// cannot meet the rune limit, whatever it normalizes to. A test checks the "at
+// most 4 code points" premise against the golang.org/x/text tables this build
+// uses.
+const maxQueryBytesPerRune = 16
+
+// normalizeQuery is the only producer of the normalized query. It refuses a
+// query that is too long in bytes before normalizing it - the expensive part -
+// and then enforces the rune limit on the result. Both refusals are the same
+// answer to the visitor: the query is too long.
+//
+// The caller passes the trimmed query, so the byte limit applies to what is
+// actually searched.
+func normalizeQuery(q string, maxRunes int) (normalized string, ok bool) {
+	if len(q) > maxQueryBytesPerRune*maxRunes {
+		return "", false // never normalized
+	}
+	normalized = search.NormalizeQuery(q)
+	return normalized, search.RuneLen(normalized) <= maxRunes
+}
 
 // SearchHandler returns the handler for GET /search. It is registered only when
 // search.enabled was true at router build time; when search is disabled the
@@ -35,6 +65,12 @@ const maxSearchPage = 1_000_000
 //	400 query over max length or over max terms
 //	503 route registered but this generation's search index is nil
 //	500 template render failure
+//
+// The query is trimmed once, at the top. From there on only the trimmed value
+// is read: for the limits, the search itself, the echoed query, the page title
+// and the pagination links. Nothing the handler shows or links to can therefore
+// grow with whitespace the client sent, and a whitespace-only query is an empty
+// form.
 func SearchHandler(deps *Deps) http.HandlerFunc {
 	tracer := otel.Tracer("github.com/khaines/blogflow/search")
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -51,37 +87,39 @@ func SearchHandler(deps *Deps) http.HandlerFunc {
 		cfg := deps.LoadConfig()
 		sc := cfg.Search
 
-		rawQuery := r.URL.Query().Get("q")
-		normalized := search.NormalizeQuery(rawQuery)
+		// Trim once, here. After this line nothing reads the value the client
+		// sent, only query.
+		query := strings.TrimSpace(r.URL.Query().Get("q"))
 
 		data := &SearchData{
 			Enabled: true,
-			Query:   rawQuery,
+			Query:   query,
 			Page:    1,
 		}
 		span.SetAttributes(attribute.Bool("search.enabled", true))
 
-		// Empty or whitespace-only query: render the landing form (200). This is
-		// normal navigation rather than a search, so it is not counted in the
-		// search query metric.
-		if normalized == "" {
+		// Empty or whitespace-only query: render the landing form (200) with an
+		// empty input. This is normal navigation rather than a search, so it is
+		// not counted in the search query metric.
+		if query == "" {
+			data.Query = ""
 			span.SetAttributes(attribute.Bool("search.landing", true))
 			_ = deps.renderSearch(w, r, data, http.StatusOK)
 			return
 		}
 
-		queryLen := search.RuneLen(normalized)
-		span.SetAttributes(attribute.Int("search.query_terms_count", search.CountQueryTerms(normalized)))
-
-		// Over max length: reject before tokenization (400).
-		if queryLen > sc.MaxQueryLength {
-			data.Error = "Search query is too long. Please shorten it and try again."
+		// Over max length, in bytes or after normalization: reject before
+		// tokenizing (400) and echo only a bounded prefix of the query.
+		normalized, ok := normalizeQuery(query, sc.MaxQueryLength)
+		if !ok {
+			setQueryTooLong(data)
 			deps.finishSearch(w, r, span, data, http.StatusBadRequest, search.StatusInvalid, start)
 			return
 		}
 
 		// Below min length: inline accessible validation message (200); do not
 		// scan the index.
+		queryLen := search.RuneLen(normalized)
 		if queryLen < sc.MinQueryLength {
 			data.Error = "Please enter at least " + strconv.Itoa(sc.MinQueryLength) + " characters to search."
 			deps.finishSearch(w, r, span, data, http.StatusOK, search.StatusInvalid, start)
@@ -96,7 +134,13 @@ func SearchHandler(deps *Deps) http.HandlerFunc {
 		if limit < 1 {
 			limit = 20
 		}
-		span.SetAttributes(attribute.Int("search.page", page), attribute.Int("search.limit", limit))
+		// Count terms only for queries that passed length validation, so an
+		// over-long query is never tokenized (item: no work before validation).
+		span.SetAttributes(
+			attribute.Int("search.page", page),
+			attribute.Int("search.limit", limit),
+			attribute.Int("search.query_terms_count", search.CountQueryTerms(normalized)),
+		)
 
 		snap := deps.LoadSnapshot()
 		var si *search.SearchIndex
@@ -114,7 +158,7 @@ func SearchHandler(deps *Deps) http.HandlerFunc {
 		}
 		span.SetAttributes(attribute.Int("search.index_docs", si.DocCount()))
 
-		resp, err := si.Search(ctx, snap.Content, rawQuery, search.SearchOptions{
+		resp, err := si.Search(ctx, snap.Content, query, search.SearchOptions{
 			Limit:  limit,
 			Offset: (page - 1) * limit,
 		})
@@ -150,6 +194,35 @@ func SearchHandler(deps *Deps) http.HandlerFunc {
 	}
 }
 
+// maxEchoedQueryRunes bounds how much of a rejected, over-length query is
+// echoed back into the validation page. Without it a single multi-megabyte
+// ?q= value would still be HTML-escaped and rendered on every rejected
+// request, which is the per-request work this validation exists to avoid.
+const maxEchoedQueryRunes = 64
+
+// setQueryTooLong marks the template data for an over-length query validation
+// failure, echoing only a bounded prefix of the query. Nothing about the query
+// is attached to the span: a refusal is counted in
+// blogflow_search_queries_total{status="invalid"} like the other invalid
+// queries, and the span carries no attribute of its own.
+func setQueryTooLong(data *SearchData) {
+	data.Error = "Search query is too long. Please shorten it and try again."
+	data.Query = truncateQueryEcho(data.Query)
+}
+
+// truncateQueryEcho returns at most maxEchoedQueryRunes runes of q, marked with
+// an ellipsis when shortened.
+func truncateQueryEcho(q string) string {
+	n := 0
+	for i := range q {
+		if n == maxEchoedQueryRunes {
+			return q[:i] + "…"
+		}
+		n++
+	}
+	return q
+}
+
 // finishSearch renders the search page and records the query metric based on
 // the actual outcome. If the render fails (500 already written), the request is
 // recorded as an error regardless of the intended logical status, so a template
@@ -175,6 +248,10 @@ func (d *Deps) finishSearch(w http.ResponseWriter, r *http.Request, span trace.S
 // any escaping bug into a CSS-injection channel on the page most exposed to one.
 // The consequence is that a diagram in a search snippet does not render; search
 // snippets are plain text, so nothing reaches a browser as mermaid markup today.
+//
+// The response carries no Cache-Control header: a search result page depends on
+// the visitor's query and on the index, and it is not the XML writer's public
+// document.
 func (d *Deps) renderSearch(w http.ResponseWriter, r *http.Request, data *SearchData, status int) error {
 	cfg := d.LoadConfig()
 	pd := &PageData{
@@ -189,7 +266,7 @@ func (d *Deps) renderSearch(w http.ResponseWriter, r *http.Request, data *Search
 			slog.Debug("search render aborted: client disconnected", "error", err)
 			return err
 		}
-		slog.Error("template render failed", "template", "templates/search.html", "error", err)
+		slog.ErrorContext(r.Context(), "template render failed", "template", "templates/search.html", "error", err)
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return err
 	}

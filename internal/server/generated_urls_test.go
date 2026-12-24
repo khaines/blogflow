@@ -184,6 +184,13 @@ type urlTestSite struct {
 	t    *testing.T
 	ts   *httptest.Server
 	base string
+
+	// Kept so the test can publish a reloaded configuration, the way a real
+	// config reload does, and check that the documents follow it.
+	deps *handlers.Deps
+	cfg  *config.Config
+	idx  *content.Index
+	si   *search.SearchIndex
 }
 
 func newURLTestSite(t *testing.T, trailingSlash bool, feedType string) *urlTestSite {
@@ -235,7 +242,7 @@ func newURLTestSite(t *testing.T, trailingSlash bool, feedType string) *urlTestS
 	if si == nil {
 		t.Fatal("the search index was not built")
 	}
-	deps.SetSnapshot(1, idx, si)
+	deps.SetSnapshot(deps.NextGeneration(), idx, si)
 
 	srv := New(cfg, nil)
 	srv.RegisterRoutes(RouteOptions{
@@ -255,7 +262,45 @@ func newURLTestSite(t *testing.T, trailingSlash bool, feedType string) *urlTestS
 	ts.Listener = ln
 	ts.Start()
 	t.Cleanup(ts.Close)
-	return &urlTestSite{t: t, ts: ts, base: strings.TrimRight(baseURL, "/")}
+	return &urlTestSite{
+		t:    t,
+		ts:   ts,
+		base: strings.TrimRight(baseURL, "/"),
+		deps: deps,
+		cfg:  cfg,
+		idx:  idx,
+		si:   si,
+	}
+}
+
+// reload publishes a new base_url the way a config reload does: one SetConfig a
+// request can observe, and a new content generation so nothing old stays
+// pinned. The host and port are the listener's, so every URL the site emits
+// after the reload can still be fetched.
+func (s *urlTestSite) reload(trailingSlash bool) {
+	s.t.Helper()
+	cfg := *s.cfg
+	cfg.Site.BaseURL = strings.TrimRight(s.base, "/")
+	if trailingSlash {
+		cfg.Site.BaseURL += "/"
+	}
+	s.cfg = &cfg
+	s.deps.SetConfig(&cfg)
+	s.deps.SetSnapshot(s.deps.NextGeneration(), s.idx, s.si)
+	s.base = strings.TrimRight(cfg.Site.BaseURL, "/")
+}
+
+// documentTwice fetches the same document twice and requires the two answers to
+// be byte-identical. It checks that a later answer is right, not how it was
+// produced.
+func (s *urlTestSite) documentTwice(target, where string) (first, second string) {
+	s.t.Helper()
+	first = s.fetch(target, where)
+	second = s.fetch(target, where+" (second answer)")
+	if first != second {
+		s.t.Errorf("%s: the second answer differs from the first (%d bytes against %d)", where, len(second), len(first))
+	}
+	return first, second
 }
 
 // fetch reads raw as a client would: the URL must parse, and the answer must be
@@ -360,6 +405,68 @@ func TestGeneratedURLsResolve(t *testing.T) {
 			atom := newURLTestSite(t, trailingSlash, "atom")
 			rss := newURLTestSite(t, trailingSlash, "rss")
 			postMarkers := urlFixturePostMarkers()
+
+			t.Run("later answers and a reloaded base_url", func(t *testing.T) {
+				// The same document twice: the second answer must be
+				// byte-identical to the first.
+				sitemap, _ := atom.documentTwice(atom.ts.URL+"/sitemap.xml", "the sitemap")
+				feedBefore, _ := atom.documentTwice(atom.ts.URL+"/feed.xml", "the Atom feed")
+				_, _ = rss.documentTwice(rss.ts.URL+"/feed.xml", "the RSS feed")
+
+				// Publish the other trailing-slash form of the same base URL, the
+				// way a config reload does.
+				atom.reload(!trailingSlash)
+
+				// Links are built from the normalised base URL, so the sitemap
+				// must NOT change, and every loc must still open.
+				reloaded, _ := atom.documentTwice(atom.ts.URL+"/sitemap.xml", "the sitemap after a base_url reload")
+				if reloaded != sitemap {
+					t.Fatal("the sitemap changed for a trailing slash: its links are built from the normalised base URL")
+				}
+				var urlset handlers.URLSet
+				if err := xml.Unmarshal([]byte(reloaded), &urlset); err != nil {
+					t.Fatalf("sitemap XML: %v", err)
+				}
+				for _, u := range urlset.URLs {
+					if home := strings.TrimSuffix(u.Loc, "/"); home == atom.base {
+						if got := atom.fetch(u.Loc, "the reloaded home loc"); !strings.Contains(got, hrefPostList) {
+							t.Errorf("the reloaded home loc %q does not serve the post list", u.Loc)
+						}
+						continue
+					}
+					if m := atom.marker(u.Loc, "the sitemap after the reload"); m == "" {
+						t.Errorf("the reloaded sitemap loc %q does not reach a fixture page", u.Loc)
+					}
+				}
+
+				// The feed's identity is the base URL as written (unit 10's
+				// rule), so adding a trailing slash must change it, and every
+				// entry link must still open through the real router.
+				feedAfter, _ := atom.documentTwice(atom.ts.URL+"/feed.xml", "the Atom feed after a base_url reload")
+				if trailingSlash {
+					if feedAfter == feedBefore {
+						t.Fatal("removing the trailing slash did not change the feed identity")
+					}
+				} else if feedAfter == feedBefore {
+					t.Fatal("adding the trailing slash did not change the feed identity")
+				}
+				var feed handlers.AtomFeed
+				if err := xml.Unmarshal([]byte(feedAfter), &feed); err != nil {
+					t.Fatalf("Atom XML after the reload: %v", err)
+				}
+				wantIDPrefix := strings.Repeat("s", 0) + atom.cfg.Site.BaseURL + "/posts/"
+				for _, e := range feed.Entries {
+					if !strings.HasPrefix(e.ID, wantIDPrefix) {
+						t.Errorf("entry %q has id %q, want it to start with %q", e.Title, e.ID, wantIDPrefix)
+					}
+					if m := atom.marker(e.Link.Href, "the Atom feed after the reload"); m == "" {
+						t.Errorf("the reloaded entry link %q does not reach a fixture page", e.Link.Href)
+					}
+				}
+
+				// Put the site back for the subtests that follow.
+				atom.reload(trailingSlash)
+			})
 
 			t.Run("sitemap", func(t *testing.T) {
 				body := atom.fetch(atom.ts.URL+"/sitemap.xml", "the sitemap")

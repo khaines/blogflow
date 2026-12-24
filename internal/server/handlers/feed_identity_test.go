@@ -76,75 +76,144 @@ var identityCases = []identityCase{
 // feed serves it in.
 var identitySlugs = []string{"plain", "a b", "a?b", "100%", "ü"}
 
+// otherCase returns the identity case with the other trailing-slash form of the
+// same base URL: what a reload to that form must produce.
+func (c identityCase) otherCase() identityCase {
+	for _, other := range identityCases {
+		if other.baseURL == c.baseURL {
+			continue
+		}
+		if strings.TrimRight(other.baseURL, "/") == strings.TrimRight(c.baseURL, "/") {
+			return other
+		}
+	}
+	return c
+}
+
+// atomHandler builds a feed handler for a base URL, with its index published the
+// way a reload publishes one.
+func atomHandler(t *testing.T, cfgBaseURL, feedType string) (*handlers.FeedHandler, *handlers.Deps) {
+	t.Helper()
+	cfg := testConfig()
+	cfg.Site.BaseURL = cfgBaseURL
+	cfg.Feed.Type = feedType
+	deps := handlers.NewDeps(cfg, identityIndex(t, identitySlugs...), nil)
+	deps.SetSnapshot(deps.NextGeneration(), identityIndex(t, identitySlugs...), nil)
+	return handlers.NewFeedHandler(deps), deps
+}
+
+func atomRequest(t *testing.T, h *handlers.FeedHandler) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/feed.xml", nil))
+	return rec
+}
+
 // TestFeedIdentityIsUnchanged pins the identity of a feed entry at the exact
 // string v0.5.0 wrote: the configured base URL as written, "/posts/" and the raw
 // slug. A reader treats a changed identity as a new entry, so neither the
 // escaping of the link nor the trimming of a trailing slash may reach it.
+//
+// Each case runs three times: on the first answer, on a second answer from the
+// same handler, and after a base_url reload to the other trailing-slash form,
+// where the identity must follow the value as written.
 func TestFeedIdentityIsUnchanged(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range identityCases {
 		t.Run("atom "+tc.baseURL, func(t *testing.T) {
 			t.Parallel()
-			cfg := testConfig()
-			cfg.Site.BaseURL = tc.baseURL
-			cfg.Feed.Type = "atom"
-			h := handlers.NewFeedHandler(handlers.NewDeps(cfg, identityIndex(t, identitySlugs...), nil))
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/feed.xml", nil))
+			h, deps := atomHandler(t, tc.baseURL, "atom")
 
-			var feed handlers.AtomFeed
-			if err := xml.Unmarshal(rec.Body.Bytes(), &feed); err != nil {
-				t.Fatalf("invalid Atom XML: %v", err)
-			}
-			if feed.ID != tc.feedID {
-				t.Errorf("feed id = %q, want %q", feed.ID, tc.feedID)
-			}
-			if len(feed.Entries) != len(tc.ids) {
-				t.Fatalf("entries = %d, want %d", len(feed.Entries), len(tc.ids))
-			}
-			for i, want := range tc.ids {
-				if got := feed.Entries[i].ID; got != want {
-					t.Errorf("entry[%d] id = %q, want the raw identity %q", i, got, want)
+			check := func(rec *httptest.ResponseRecorder, want identityCase, when string) {
+				t.Helper()
+				var feed handlers.AtomFeed
+				if err := xml.Unmarshal(rec.Body.Bytes(), &feed); err != nil {
+					t.Fatalf("%s: invalid Atom XML: %v", when, err)
+				}
+				if feed.ID != want.feedID {
+					t.Errorf("%s: feed id = %q, want %q", when, feed.ID, want.feedID)
+				}
+				if len(feed.Entries) != len(want.ids) {
+					t.Fatalf("%s: entries = %d, want %d", when, len(feed.Entries), len(want.ids))
+				}
+				for i, wantID := range want.ids {
+					if got := feed.Entries[i].ID; got != wantID {
+						t.Errorf("%s: entry[%d] id = %q, want the raw identity %q", when, i, got, wantID)
+					}
 				}
 			}
+
+			first := atomRequest(t, h)
+			check(first, tc, "first answer")
+
+			// A later request must carry the same identity. This checks what the
+			// answer says, not how it was produced.
+			second := atomRequest(t, h)
+			check(second, tc, "second answer")
+			if second.Body.String() != first.Body.String() {
+				t.Fatalf("the second answer differs from the first")
+			}
+
+			// A reload to the other trailing-slash form: the identity follows the
+			// base URL as written.
+			reloaded := tc.otherCase()
+			cfg := testConfig()
+			cfg.Site.BaseURL = reloaded.baseURL
+			cfg.Feed.Type = "atom"
+			deps.SetConfig(cfg)
+			check(atomRequest(t, h), reloaded, "after a base_url reload")
 		})
 
 		t.Run("rss "+tc.baseURL, func(t *testing.T) {
 			t.Parallel()
-			cfg := testConfig()
-			cfg.Site.BaseURL = tc.baseURL
-			cfg.Feed.Type = "rss"
-			h := handlers.NewFeedHandler(handlers.NewDeps(cfg, identityIndex(t, identitySlugs...), nil))
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/feed.xml", nil))
+			h, deps := atomHandler(t, tc.baseURL, "rss")
 
-			var feed handlers.RSSFeed
-			if err := xml.Unmarshal(rec.Body.Bytes(), &feed); err != nil {
-				t.Fatalf("invalid RSS XML: %v", err)
-			}
-			if feed.Channel.Link != tc.channel {
-				t.Errorf("channel link = %q, want %q", feed.Channel.Link, tc.channel)
-			}
-			if len(feed.Channel.Items) != len(tc.ids) {
-				t.Fatalf("items = %d, want %d", len(feed.Channel.Items), len(tc.ids))
-			}
-			for i, want := range tc.ids {
-				item := feed.Channel.Items[i]
-				if item.GUID.Value != want {
-					t.Errorf("item[%d] guid = %q, want the raw identity %q", i, item.GUID.Value, want)
+			check := func(rec *httptest.ResponseRecorder, want identityCase, when string) {
+				t.Helper()
+				var feed handlers.RSSFeed
+				if err := xml.Unmarshal(rec.Body.Bytes(), &feed); err != nil {
+					t.Fatalf("%s: invalid RSS XML: %v", when, err)
 				}
-				if item.GUID.PermaLink {
-					t.Errorf("item[%d] marks the guid as a permalink; the identity is not always a URL", i)
+				if feed.Channel.Link != want.channel {
+					t.Errorf("%s: channel link = %q, want %q", when, feed.Channel.Link, want.channel)
+				}
+				if len(feed.Channel.Items) != len(want.ids) {
+					t.Fatalf("%s: items = %d, want %d", when, len(feed.Channel.Items), len(want.ids))
+				}
+				for i, wantID := range want.ids {
+					item := feed.Channel.Items[i]
+					if item.GUID.Value != wantID {
+						t.Errorf("%s: item[%d] guid = %q, want the raw identity %q", when, i, item.GUID.Value, wantID)
+					}
+					if item.GUID.PermaLink {
+						t.Errorf("%s: item[%d] marks the guid as a permalink; the identity is not always a URL", when, i)
+					}
+				}
+				// The serialised attribute is part of the wire format.
+				if n := strings.Count(rec.Body.String(), `<guid isPermaLink="false">`); n != len(want.ids) {
+					t.Errorf("%s: guids with isPermaLink=\"false\" = %d, want %d", when, n, len(want.ids))
+				}
+				if strings.Contains(rec.Body.String(), `<guid isPermaLink="true">`) {
+					t.Errorf("%s: a guid is marked as a permalink", when)
 				}
 			}
-			// The serialised attribute is part of the wire format.
-			if n := strings.Count(rec.Body.String(), `<guid isPermaLink="false">`); n != len(tc.ids) {
-				t.Errorf("guids with isPermaLink=\"false\" = %d, want %d", n, len(tc.ids))
+
+			first := atomRequest(t, h)
+			check(first, tc, "first answer")
+
+			second := atomRequest(t, h)
+			check(second, tc, "second answer")
+			if second.Body.String() != first.Body.String() {
+				t.Fatalf("the second answer differs from the first")
 			}
-			if strings.Contains(rec.Body.String(), `<guid isPermaLink="true">`) {
-				t.Error("a guid is marked as a permalink")
-			}
+
+			reloaded := tc.otherCase()
+			cfg := testConfig()
+			cfg.Site.BaseURL = reloaded.baseURL
+			cfg.Feed.Type = "rss"
+			deps.SetConfig(cfg)
+			check(atomRequest(t, h), reloaded, "after a base_url reload")
 		})
 	}
 }

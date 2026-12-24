@@ -222,7 +222,7 @@ type SearchResult struct {
 }
 ```
 
-Index storage is bounded by document count, posting count, and a conservative logical byte estimate. V1 indexes **posts only**, not static pages. Pages are a documented follow-up outside this implementation spec. Default caps are `max_docs: 10000`, `max_tokens: 2000000`, and `max_index_bytes: 67108864` (64 MiB), targeting an active logical search-index budget of **≤~64 MiB per replica**.
+The index is limited by document count, posting count, and a logical byte estimate. V1 indexes **posts only**, not static pages. Pages are a documented follow-up outside this implementation spec. Default caps are `max_docs: 10000`, `max_tokens: 2000000`, and `max_index_bytes: 67108864` (64 MiB), targeting an active logical search-index budget of **≤~64 MiB per replica**.
 
 The builder enforces `max_index_bytes` using the same incremental logical estimate exported by `blogflow_search_index_memory_bytes`:
 
@@ -233,11 +233,11 @@ logicalBytes ≈
   Σ_unique_tokens(len(token) + 48B map-entry overhead)
 ```
 
-This estimate is intentionally conservative and deterministic; it is distinct from actual Go heap usage. The budget assumes approximately 10,000 admitted posts, 200 indexed token occurrences per post on average (2,000,000 postings), and no retained body text. At 8 bytes each, 2,000,000 postings consume about 16 MiB; token strings/map overhead, posting slice overhead, and document metadata consume the remaining logical budget. Rendered post HTML already exists in `content.Index` and is not counted as additional search-index storage. During rebuild, peak heap is expected to be about **2× active index size plus GC headroom** (approximately 128–160 MiB for the default budget) because the old snapshot remains live until the new snapshot is published and collected.
+This estimate is deterministic; it is distinct from actual Go heap usage. The budget assumes approximately 10,000 admitted posts, 200 indexed token occurrences per post on average (2,000,000 postings), and no copy of a post's body kept for excerpts. At 8 bytes each, 2,000,000 postings consume about 16 MiB; token strings/map overhead, posting slice overhead, and document metadata consume the remaining logical budget. Rendered post HTML already exists in `content.Index` and is not counted as additional search-index storage. The estimate also leaves out body text that indexed tokens keep in memory (see plain-text extraction below). During rebuild, peak heap is expected to be about **2× active index size plus GC headroom** (approximately 128–160 MiB for the default budget) because the old snapshot remains live until the new snapshot is published and collected. That is an expectation, not a limit: a corpus with a very large vocabulary needs more ([#403](https://github.com/khaines/blogflow/issues/403)).
 
 Admission is document-granular and deterministic: posts are considered in the scanner's deterministic post order, and the builder stops before admitting a document that would exceed `max_docs`, `max_tokens`, or `max_index_bytes` according to the logical estimate. It never partially indexes a document. When truncation occurs, the incomplete index is still published with `truncated=true`, a WARN log and metrics are emitted, and operators can raise caps or reduce content size.
 
-Plain-text body extraction has one canonical source: strip tags from the already-rendered `Post.Content` HTML using the same state-machine approach as the content summary path, HTML-unescape entities, normalize whitespace, and treat the result as untrusted plain text. That representation is used for body tokenization and on-demand excerpt generation. The index discards the full body text after building postings; excerpts are generated only for the current result page by looking up the same-generation `content.Post` from the loaded `SiteSnapshot` and re-running the canonical plain-text extractor.
+Plain-text body extraction has one canonical source: strip tags from the already-rendered `Post.Content` HTML using the same state-machine approach as the content summary path, HTML-unescape entities, normalize whitespace, and treat the result as untrusted plain text. That representation is used for body tokenization and on-demand excerpt generation. Neither the index nor the post keeps a copy of it for excerpts: they are generated only for the current result page by looking up the same-generation `content.Post` from the loaded `SiteSnapshot` and re-running the canonical plain-text extractor. This is deliberate: keeping the text of every post would add memory that `max_index_bytes` does not limit. An indexed token is a slice of the normalized text it was read from, so the text of some bodies stays in memory for as long as the index uses those tokens as keys.
 
 Tokenization is the approved v1 Unicode-normalized word tokenization: apply Unicode NFC normalization with `golang.org/x/text/unicode/norm.NFC`, call `strings.ToLower` (case-folding == `strings.ToLower` for v1), and split on runes where `!unicode.IsLetter(r) && !unicode.IsDigit(r)`. This reuses the already-present `golang.org/x/text` dependency and adds no new dependency. The tokenizer treats whitespace and punctuation as delimiters while preserving CJK text as whole tokens; CJK bigrams are explicitly deferred.
 
@@ -252,7 +252,7 @@ Tokenization is the approved v1 Unicode-normalized word tokenization: apply Unic
 | Empty `q` or missing `q` | 200 | Render search landing form with no validation error and no result list. |
 | Whitespace-only `q` | 200 | Trim to empty and render the same landing form. |
 | Non-empty query below `min_query_length` | 200 | Render form with an inline accessible validation message; do not scan the index. |
-| Query over `max_query_length` | 400 | Render HTML error/search page with validation message; reject before tokenization. |
+| Query over `max_query_length` | 400 | Render HTML error/search page with validation message; reject before tokenization. The page shows at most the first 64 characters of the query. |
 | Query over `max_query_terms` | 400 | `ErrQueryTooComplex`; render the same class of validation message as over-max-length. |
 | Valid query with results | 200 | Render results page with query echo, count, title, excerpt, date, links, pagination, and score metadata available to templates. Numeric scores are not shown by the default reader-visible body text. |
 | Valid query with no results | 200 | Render explicit no-results state, preserve the query, page 1 of 1, and no pagination links. |
@@ -264,7 +264,7 @@ Tokenization is the approved v1 Unicode-normalized word tokenization: apply Unic
 | Search build failed for this generation | 503 | When the route is registered and `Search` is nil because this generation's inline search build failed while the content build succeeded, render a friendly “search is temporarily unavailable” page, log ERROR, count error metrics, and return `ErrIndexUnavailable`; the next successful rebuild swaps in non-nil `Search`. |
 | Template render failure | 500 | Return Internal Server Error without partial content. |
 
-Validation ownership is split deliberately: the handler validates normalized query rune length, page parameters, method/route behavior, and per-page limit/offset; the `Searcher` validates snapshot/index availability and query term count and returns typed errors such as `ErrIndexUnavailable` and `ErrQueryTooComplex`. `min_query_length` and `max_query_length` are counted in runes after trimming and Unicode NFC normalization. `max_query_terms` is counted after tokenization, deduplication, and lexicographic sorting of unique normalized terms; default is 32.
+Validation ownership is split deliberately: the handler validates normalized query rune length, page parameters, method/route behavior, and per-page limit/offset; the `Searcher` validates snapshot/index availability and query term count and returns typed errors such as `ErrIndexUnavailable` and `ErrQueryTooComplex`. `min_query_length` and `max_query_length` are counted in runes after trimming and Unicode NFC normalization. The handler refuses a query that is too long in bytes to meet `max_query_length` before it normalizes it (§5.3); this refuses nothing that the rune limit accepts. `max_query_terms` is counted after tokenization, deduplication, and lexicographic sorting of unique normalized terms; default is 32.
 
 `max_results` is the per-page window and maps directly to `SearchOptions.Limit`; the handler computes `Offset = (page-1) * Limit` after clamping only invalid or below-1 pages to 1. V1 scores all candidate documents produced by the query terms within the admitted index, then returns the requested page window. If `Offset >= Total`, the response is HTTP 200 with zero results for that requested page and pagination metadata showing the true last page. There is no separate candidate cap in v1; `max_results` is only the per-page result window.
 
@@ -425,7 +425,7 @@ The component scales horizontally with BlogFlow replicas because each replica ke
 | Resource | Budget per Replica | Notes |
 |----------|-------------------|-------|
 | CPU | ≤ 1 core for p95 target on 10,000 posts | Query scoring is CPU-bound and should avoid regex backtracking. |
-| Memory | Active target ≤64 MiB logical search-index estimate for ~10,000 typical posts; peak rebuild budget ~128–160 MiB actual heap envelope | Enforced with `max_docs: 10000`, `max_tokens: 2000000`, and `max_index_bytes: 67108864`; no full body strings retained. |
+| Memory | Active target ≤64 MiB logical search-index estimate for ~10,000 typical posts; expected rebuild peak ~128–160 MiB actual heap | `max_docs: 10000`, `max_tokens: 2000000`, and `max_index_bytes: 67108864` limit the logical estimate, not the heap. No copy of a post's body is kept for excerpts. §2.4 says what the estimate leaves out. |
 | Storage | 0 Gi persistent storage for v1 | Index is rebuilt in memory; no on-disk index files. |
 
 ### 4.6 Performance Test Plan
@@ -456,7 +456,10 @@ Search is a public reader-facing feature and does not require authentication. It
 
 ### 5.3 Input Validation & Sanitization
 
-- Trim query whitespace, normalize it with Unicode NFC + `strings.ToLower`, and count `search.min_query_length` / `search.max_query_length` in normalized runes.
+- Trim surrounding whitespace from the query first, and use only the trimmed query from then on: for the limits, the search, and everything the page shows or links to. A whitespace-only query is shown as an empty form.
+- Refuse a trimmed query longer than `16 × search.max_query_length` bytes before normalizing it. The rune limit would refuse it too: Unicode NFC builds one rune from at most 4 code points, and a code point takes at most 4 bytes in UTF-8. This limits the work an anonymous request can cause; it is not a second setting.
+- Normalize the query with Unicode NFC + `strings.ToLower`, and count `search.min_query_length` / `search.max_query_length` in normalized runes.
+- Show at most the first 64 characters of a query that was refused for its length.
 - Empty and whitespace-only queries render the 200 landing form; non-empty below-minimum queries render 200 with an inline accessible validation message; oversized queries and queries over `max_query_terms` render 400 and skip search.
 - Limit query token count to `max_query_terms` after deduplication and lexicographic sorting; ignore duplicate normalized query tokens to bound scoring work.
 - Avoid regular expressions in tokenization and excerpt matching; use rune iteration and tokenizer offsets to prevent ReDoS and keep normalized matches mapped to raw display text.
@@ -526,7 +529,7 @@ graph LR
 ### 6.4 Mitigations & Residual Risks
 
 - **XSS mitigation**: V1 excerpts are plain text only; all fields are escaped by templates. Residual risk is low if no future highlighter returns trusted HTML.
-- **DoS mitigation**: Bound query length, token count, results, and indexed corpus with default caps of 10,000 posts, 2,000,000 posting occurrences, and 64 MiB active search-index heap per replica. Admission stops at document boundaries and emits truncation telemetry. Residual risk remains for sites that need larger corpora and must tune caps intentionally.
+- **DoS mitigation**: Bound query length, token count, results, and indexed corpus with default caps of 10,000 posts, 2,000,000 posting occurrences, and a 64 MiB logical index estimate per replica. The estimate is not a heap limit (§2.4). Admission stops at document boundaries and emits truncation telemetry. Residual risk remains for sites that need larger corpora and must tune caps intentionally.
 - **Disclosure mitigation**: Index only published posts from the existing scanner output. Residual risk is that public-but-obscure posts become easier to discover, which is inherent to search.
 - **Supply-chain mitigation**: Use the custom index for v1 to avoid adding a large search dependency tree. If a future design proposes Bleve or another search library, perform dependency review and binary-size measurement then.
 
@@ -601,7 +604,7 @@ Rollback triggers:
 | Risk | Likelihood | Impact | Mitigation |
 |------|:----------:|:------:|------------|
 | Custom index ranking is too simple | Medium | Medium | Use field boosts + IDF; document ranking limitations; keep interface replaceable. |
-| Large sites consume too much memory | Medium | High | Default off, ≤64 MiB active budget, ~128–160 MiB rebuild peak budget, index size metrics, `max_docs`, `max_tokens`, and `max_index_bytes` caps. |
+| Large sites consume too much memory | Medium | High | Default off, index size metrics, and the `max_docs`, `max_tokens`, and `max_index_bytes` caps. The caps limit the logical estimate, not the heap (§2.4), so size the container from measured use. |
 | Unicode tokenization misses languages without spaces | Medium | Medium | V1 uses Unicode-normalized word tokenization with whitespace/punctuation delimiters; CJK bigrams are explicitly deferred to a follow-up. |
 | Search route reduces cache/CDN effectiveness | Medium | Low | Keep static pages cacheable; search is dynamic and server-side by design. |
 | Excerpt generation introduces XSS | Low | High | Plain-text excerpts only; never return trusted HTML from search. |

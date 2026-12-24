@@ -4,8 +4,8 @@ import (
 	"encoding/xml"
 	"log/slog"
 	"net/http"
-	"time"
 
+	"github.com/khaines/blogflow/internal/content"
 	"github.com/khaines/blogflow/internal/urlpath"
 )
 
@@ -27,8 +27,14 @@ type URL struct {
 }
 
 // SitemapHandler serves a sitemap.xml from the content index.
+//
+// The document is built once per published state - one content+search
+// generation and one configuration generation - and its bytes and ETag are
+// reused until one of them changes, so anonymous requests cannot force repeated
+// XML encoding and hashing of up to 50k URLs.
 type SitemapHandler struct {
-	deps *Deps
+	deps  *Deps
+	cache xmlCache
 }
 
 // NewSitemapHandler creates a SitemapHandler backed by the shared Deps.
@@ -37,9 +43,26 @@ func NewSitemapHandler(deps *Deps) *SitemapHandler {
 }
 
 func (h *SitemapHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	cfg := h.deps.LoadConfig()
-	idx := h.deps.LoadIndex()
-	baseURL := urlpath.Base(cfg.Site.BaseURL)
+	doc, err := h.cache.get(h.deps.loadSiteState, buildSitemap)
+	if err != nil {
+		slog.ErrorContext(r.Context(), "XML encode failed", "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
+	}
+	writeCachedXML(w, r, doc)
+}
+
+func buildSitemap(st siteState) ([]byte, string, error) {
+	const contentType = "application/xml; charset=utf-8"
+
+	var idx *content.Index
+	if st.snap != nil {
+		idx = st.snap.Content
+	}
+	if idx == nil {
+		idx = &content.Index{}
+	}
+	baseURL := urlpath.Base(st.cfg.Site.BaseURL)
 
 	// Derive homepage lastmod from the most recent post.
 	homeURL := URL{Loc: baseURL + "/", ChangeFreq: "daily", Priority: "1.0"}
@@ -83,17 +106,6 @@ func (h *SitemapHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		URLs:  urls,
 	}
 
-	var lastMod time.Time
-	for _, p := range idx.Posts {
-		if p.Date.After(lastMod) {
-			lastMod = p.Date
-		}
-	}
-	for _, p := range idx.Pages {
-		if p.Date.After(lastMod) {
-			lastMod = p.Date
-		}
-	}
-
-	writeXMLCached(w, r, "application/xml; charset=utf-8", sitemap, lastMod.UTC())
+	body, err := encodeXML(sitemap)
+	return body, contentType, err
 }
