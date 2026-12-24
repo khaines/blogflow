@@ -79,7 +79,7 @@ Your content here in Markdown…
 
 | Feature         | Posts (`posts/`)                | Pages (`pages/`)              |
 | --------------- | ------------------------------- | ----------------------------- |
-| URL pattern     | `/posts/<slug>`                 | `/<slug>`                     |
+| URL pattern     | `/posts/<slug>`                 | `/pages/<slug>`               |
 | Listed on index | ✅ Yes                          | ❌ No                         |
 | Date required   | ✅ Yes                          | ❌ Optional                   |
 | Appears in feed | ✅ Yes                          | ❌ No                         |

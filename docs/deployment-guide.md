@@ -1689,7 +1689,7 @@ and `/readyz/content` stays green throughout, which is why the alert exists.
 | `read` | an I/O error |
 | `parse` | front matter that is not valid YAML, is over 64 KiB, is missing its closing `---`, or names a `slug`, `template` or `image` that is refused; or a post with no `date` |
 | `render` | the Markdown could not be rendered |
-| `slug` | the filename cannot be used as a URL, and the front matter sets no `slug` |
+| `slug` | the front matter `slug` is a single dot, or there is no `slug` and the filename cannot be used as a URL |
 
 A duplicate slug is **not** a skip: it aborts the scan, so a starting process
 exits and a running one keeps its previous content.
@@ -2717,7 +2717,7 @@ rollout will not start.
 
 **Rolling back to v0.5.0 or older**
 
-Before every rollback, do all seven, in this order:
+Before every rollback, do all eight, in this order:
 
 - **Remove hidden files.** Do step 1 under "Rolling back to v0.5.0 or older" in
   [Static asset rules](#static-asset-rules), if you have not done it yet, and then
@@ -2742,6 +2742,37 @@ Before every rollback, do all seven, in this order:
   the default theme, remove the images of other hosts from your posts instead. When you
   return to the new version, first set your lists again and check them in the startup log.
   Then remove the header or the tag, because it also blocks sources that you add later.
+
+- **Change links that the old version does not know.** No template that the old version
+  reads may use `postURL`, `pageURL` or `tagURL`. With one of them, it does not start, or it
+  answers `500` on some pages, which the health checks do not notice. Run
+  `grep -rnE 'postURL|pageURL|tagURL' --include='*.html' .` in every directory that you give
+  to BlogFlow with `--theme`, `--content` or `--config`, or in its repository. If it finds
+  nothing, go to the next point of this list.
+
+  1. Copy all of these directories to a test machine. In the copies, replace the functions
+     until the `grep` finds nothing:
+
+     | Function | Write instead |
+     |---|---|
+     | `{{ postURL .Slug }}` | `/posts/{{ .Slug }}` |
+     | `{{ postURL .Post.Slug .Site.BaseURL }}` | `{{ .Site.BaseURL }}/posts/{{ .Post.Slug }}` |
+     | `{{ pageURL .Page.Slug .Site.BaseURL }}` | `{{ .Site.BaseURL }}/pages/{{ .Page.Slug }}` |
+     | `{{ tagURL . }}` | `/tags/{{ lower . }}` |
+
+  2. Start the old version with only the copies (`--theme`, `--content`, `--config`) and no
+     git credential. In that `site.yaml`, keep only `search` and `content`. Open a page for
+     every changed template (`/posts/does-not-exist` for `404.html`). Each must look like
+     your site and contain the links that you changed.
+  3. Publish the tested templates, but do not restart BlogFlow: the old version reads them
+     when it starts. Then get what it will read: a fresh clone of the branch, tag or commit
+     that BlogFlow or git-sync uses, or the mounted directories of every host. `diff -r` must
+     find no difference between its `templates/` directories and the tested ones. After the
+     rollback, open the same pages on your site.
+
+  With these links, slugs and tags that hold `?`, `#` or a code such as `%2F`, and tags that
+  hold `/`, do not open, in either version. Put the functions back when you have returned to
+  the new version and no old version is running.
 
 - **Keep `/metrics` private.** v0.5.0 serves it to everyone who can reach the site, unless
   an ops port is set in the settings that it starts with. To keep the current settings

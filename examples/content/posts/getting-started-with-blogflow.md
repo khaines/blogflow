@@ -132,7 +132,7 @@ description: "Learn more about this blog."
 Welcome! This blog is powered by BlogFlow.
 ```
 
-Pages are served at `/<slug>` — this one appears at `/about`.
+Pages are served at `/pages/<slug>`, so this one appears at `/pages/about`.
 
 ## Step 7: Deploy with Docker
 

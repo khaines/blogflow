@@ -10,7 +10,7 @@
 {{if .Tags}}
 <div class="post-tags" role="list" aria-label="Tags">
     {{range .Tags}}
-    <a href="/tags/{{.}}" class="tag" role="listitem">{{.}}</a>
+    <a href="{{ tagURL . }}" class="tag" role="listitem">{{.}}</a>
     {{end}}
 </div>
 {{end}}

@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/khaines/blogflow/internal/urlpath"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -199,8 +200,21 @@ func defaultFuncMap() template.FuncMap {
 			return 1
 		},
 		"urlize": urlize,
-		"add":    func(a, b int) int { return a + b },
-		"sub":    func(a, b int) int { return a - b },
+		// Link functions. They build the URL in internal/urlpath, which is the
+		// same producer the feed, the sitemap and the search results use, so a
+		// template cannot disagree with them. Each returns a plain string:
+		// html/template applies the escaping its own context needs.
+		"postURL": func(slug string, base ...string) (string, error) {
+			return linkURL(urlpath.Post, slug, base)
+		},
+		"pageURL": func(slug string, base ...string) (string, error) {
+			return linkURL(urlpath.Page, slug, base)
+		},
+		"tagURL": func(tag string) string {
+			return urlpath.Tag(tag)
+		},
+		"add": func(a, b int) int { return a + b },
+		"sub": func(a, b int) int { return a - b },
 		"seq": func(start, end int) ([]int, error) {
 			if end-start > 10000 || end-start < 0 {
 				return nil, fmt.Errorf("seq: range %d exceeds maximum 10000", end-start)
@@ -211,6 +225,21 @@ func defaultFuncMap() template.FuncMap {
 			}
 			return s, nil
 		},
+	}
+}
+
+// linkURL builds a link target for a template: the path alone, or the site's
+// base URL followed by the path when the template passes it. At most one base
+// URL is accepted, so a typo in a template is an error rather than a link that
+// silently drops part of the address.
+func linkURL(path func(string) string, slug string, base []string) (string, error) {
+	switch len(base) {
+	case 0:
+		return path(slug), nil
+	case 1:
+		return urlpath.Base(base[0]) + path(slug), nil
+	default:
+		return "", fmt.Errorf("at most one base URL, got %d", len(base))
 	}
 }
 

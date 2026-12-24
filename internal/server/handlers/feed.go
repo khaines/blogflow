@@ -3,12 +3,12 @@ package handlers
 
 import (
 	"encoding/xml"
-	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/khaines/blogflow/internal/config"
 	"github.com/khaines/blogflow/internal/content"
+	"github.com/khaines/blogflow/internal/urlpath"
 )
 
 // Atom XML structures.
@@ -68,11 +68,20 @@ type RSSChannel struct {
 
 // RSSItem represents an item element in an RSS feed.
 type RSSItem struct {
-	Title       string `xml:"title"`
-	Link        string `xml:"link"`
-	Description string `xml:"description"`
-	PubDate     string `xml:"pubDate,omitempty"`
-	GUID        string `xml:"guid"`
+	Title       string  `xml:"title"`
+	Link        string  `xml:"link"`
+	Description string  `xml:"description"`
+	PubDate     string  `xml:"pubDate,omitempty"`
+	GUID        RSSGUID `xml:"guid"`
+}
+
+// RSSGUID is the identity of an RSS item. It is never a link: the value is the
+// string v0.5.0 wrote, which is not always a URL (a slug may hold a space or a
+// '?'), so every item carries isPermaLink="false" and a reader takes the
+// address of the post from <link>. See entryID.
+type RSSGUID struct {
+	PermaLink bool   `xml:"isPermaLink,attr"`
+	Value     string `xml:",chardata"`
 }
 
 // FeedHandler serves an Atom or RSS 2.0 feed from the content index.
@@ -123,10 +132,10 @@ func (h *FeedHandler) serveAtom(w http.ResponseWriter, r *http.Request, cfg *con
 		entries = append(entries, AtomEntry{
 			Title: p.Title,
 			Link: AtomLink{
-				Href: fmt.Sprintf("%s/posts/%s", baseURL, p.Slug),
+				Href: urlpath.Base(baseURL) + urlpath.Post(p.Slug),
 				Rel:  "alternate",
 			},
-			ID:      fmt.Sprintf("%s/posts/%s", baseURL, p.Slug),
+			ID:      entryID(baseURL, p.Slug),
 			Updated: p.Date.UTC().Format(time.RFC3339),
 			Summary: p.Summary,
 		})
@@ -136,8 +145,8 @@ func (h *FeedHandler) serveAtom(w http.ResponseWriter, r *http.Request, cfg *con
 		XMLNS: "http://www.w3.org/2005/Atom",
 		Title: cfg.Site.Title,
 		Links: []AtomLink{
-			{Href: baseURL + "/feed.xml", Rel: "self", Type: "application/atom+xml"},
-			{Href: baseURL + "/", Rel: "alternate", Type: "text/html"},
+			{Href: urlpath.Base(baseURL) + "/feed.xml", Rel: "self", Type: "application/atom+xml"},
+			{Href: urlpath.Base(baseURL) + "/", Rel: "alternate", Type: "text/html"},
 		},
 		Updated: updated,
 		Author: AtomAuthor{
@@ -165,10 +174,10 @@ func (h *FeedHandler) serveRSS(w http.ResponseWriter, r *http.Request, cfg *conf
 	for _, p := range posts {
 		items = append(items, RSSItem{
 			Title:       p.Title,
-			Link:        fmt.Sprintf("%s/posts/%s", baseURL, p.Slug),
+			Link:        urlpath.Base(baseURL) + urlpath.Post(p.Slug),
 			Description: p.Summary,
 			PubDate:     p.Date.UTC().Format(time.RFC1123Z),
-			GUID:        fmt.Sprintf("%s/posts/%s", baseURL, p.Slug),
+			GUID:        RSSGUID{Value: entryID(baseURL, p.Slug)},
 		})
 	}
 
@@ -185,4 +194,17 @@ func (h *FeedHandler) serveRSS(w http.ResponseWriter, r *http.Request, cfg *conf
 	}
 
 	writeXMLCached(w, r, "application/rss+xml; charset=utf-8", feed, lastMod)
+}
+
+// entryID is the identity of a feed entry: the configured base URL, "/posts/"
+// and the slug exactly as the front matter or the file name gives it.
+//
+// It is frozen at the string v0.5.0 wrote. A feed reader treats a changed
+// identity as a new entry, so every escape and every trim that this release
+// applies to a *link* must stay out of here: do not call urlpath.Post and do
+// not call urlpath.Base. A slug with a space or a '?' makes the value not a
+// URL, which is why every RSS <guid> carries isPermaLink="false" and readers
+// take the address from the link.
+func entryID(baseURL, slug string) string {
+	return baseURL + "/posts/" + slug
 }

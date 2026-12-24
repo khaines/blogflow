@@ -13,7 +13,7 @@
     {{if .Excerpt}}<p class="search-result-excerpt">{{.Excerpt}}</p>{{end}}
     {{if .Tags}}
     <div class="post-tags" role="list" aria-label="Tags">
-        {{range .Tags}}<a href="/tags/{{.}}" class="tag" role="listitem">{{.}}</a>{{end}}
+        {{range .Tags}}<a href="{{ tagURL . }}" class="tag" role="listitem">{{.}}</a>{{end}}
     </div>
     {{end}}
 </article>

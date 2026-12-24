@@ -60,6 +60,7 @@ reading_time: 8
 **Validation rules**:
 
 - `slug` and `template` must be plain filenames—no `/`, `\`, `..`, or null bytes.
+- Prefer lowercase letters, digits and hyphens in a `slug`. Other characters work too, except those above, and BlogFlow encodes them in its links where needed: a post with `slug: "a b"` is at `/posts/a%20b`, and a page with `slug: "c#"` is at `/pages/c%23`. A slug cannot be only dots. If your theme has its own templates, they need the [link functions](theme-development.md#links-to-posts-pages-and-tags) for slugs and tags with a character such as `?` or `#`.
 - `image` must be an `http` or `https` URL, or a path on your site (`images/hero.png`, `/static/media/images/hero.png`) or a `#fragment`. A protocol-relative value (`//host/x.png`, `\\host/x.png`, `/<tab>/host/x.png`) and any other scheme, `mailto:` included, are refused.
 - Duplicate slugs across posts are rejected at startup (fail-fast).
 
@@ -85,9 +86,8 @@ tags: ["go", "docker", "tutorial"]
 categories: ["backend"]
 ```
 
-- Tags appear in post metadata and generate `/tags/{tag}` listing pages.
-- Categories are a broader grouping mechanism.
-- Both are case-sensitive—use lowercase consistently.
+- Tags appear in post metadata and generate `/tags/{tag}` listing pages. Capital letters make no difference: `Go` and `go` are one tag, listed at `/tags/go`, and each post shows the tag as you wrote it.
+- Categories are a broader grouping mechanism. They are case-sensitive, so use lowercase consistently.
 
 ### Draft Posts
 
@@ -173,8 +173,8 @@ are inclusive (a file exactly at the limit is published):
 
 A file over either limit is left out of the site. So is a post without a `date`,
 a file whose front matter cannot be parsed (including a refused `image`), a file
-whose body cannot be rendered, and a file whose name cannot form a URL. Every one
-of those is logged as `skipping file` with a `reason`:
+whose body cannot be rendered, and a file whose name or `slug` cannot be used as
+a URL. Every one of those is logged as `skipping file` with a `reason`:
 
 | `reason` | Cause | Fix |
 |----------|-------|-----|
@@ -182,7 +182,7 @@ of those is logged as `skipping file` with a `reason`:
 | `read` | an I/O error | check the content volume, then re-push |
 | `parse` | front matter that is not valid YAML, is over 64 KiB, is missing its closing `---`, or names a `slug`, `template` or `image` that is refused; or a post with no `date` | fix the front matter; add `date: YYYY-MM-DD` |
 | `render` | the Markdown could not be rendered | simplify that post; the log line carries the error |
-| `slug` | the filename cannot be used as a URL | rename the file or set `slug` in the front matter |
+| `slug` | the front matter `slug` is a single dot, or there is no `slug` and the filename cannot be used as a URL (for example `my post.md` or `.md`) | set `slug` to a value such as `my-post`; if there is no `slug`, you can also rename the file |
 
 The count per reason is published as
 `blogflow_content_scan_skipped_files{reason}` on `/metrics`; the
@@ -206,6 +206,7 @@ the file cap or cannot be read.
 
 | Aspect     | Posts                              | Pages                             |
 |------------|------------------------------------|------------------------------------|
+| URL        | `/posts/<slug>`                    | `/pages/<slug>`                    |
 | Location   | `posts/` directory                 | `pages/` directory                 |
 | `date`     | **Required**                       | Optional                           |
 | Ordering   | Sorted by date (newest first)      | No automatic ordering              |

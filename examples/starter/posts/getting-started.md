@@ -33,7 +33,7 @@ BlogFlow detects changes automatically and updates your site without a restart.
 ## Adding pages
 
 Static pages like "About" or "Contact" go in the `pages/` directory. They work
-just like posts but appear at the root URL path (`/about` instead of `/posts/about`).
+just like posts but appear under `/pages/` (`/pages/about` instead of `/posts/about`).
 
 ## Customizing your site
 

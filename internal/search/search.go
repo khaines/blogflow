@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/khaines/blogflow/internal/content"
+	"github.com/khaines/blogflow/internal/urlpath"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -197,7 +198,7 @@ func (si *SearchIndex) buildResult(doc SearchDoc, score float64, src *content.In
 	return SearchResult{
 		Title:   doc.Title,
 		Slug:    doc.Slug,
-		URL:     "/posts/" + doc.Slug,
+		URL:     urlpath.Post(doc.Slug),
 		Date:    doc.Date,
 		Excerpt: excerpt,
 		Score:   score,

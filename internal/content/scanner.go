@@ -17,6 +17,8 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+
+	"github.com/khaines/blogflow/internal/urlpath"
 )
 
 // Post represents a fully processed blog post.
@@ -238,9 +240,11 @@ func (s *Scanner) Scan(contentFS fs.FS, opts ...ScanOption) (*Index, error) {
 	idx.ByYear = make(map[int][]*Post)
 	for _, post := range idx.Posts {
 		for _, tag := range post.Tags {
-			tag = strings.ToLower(strings.TrimSpace(tag))
-			if tag != "" {
-				idx.ByTag[tag] = append(idx.ByTag[tag], post)
+			// One key per tag: /tags/Go and /tags/go are the same page, and
+			// the handler reduces the requested spelling the same way.
+			key := urlpath.TagKey(tag)
+			if key != "" {
+				idx.ByTag[key] = append(idx.ByTag[key], post)
 			}
 		}
 		idx.ByYear[post.Date.Year()] = append(idx.ByYear[post.Date.Year()], post)
@@ -339,14 +343,33 @@ func (s *Scanner) scanDir(contentFS fs.FS, dir string, idx *Index, isPage, bestE
 			return nil
 		}
 
-		// Build slug from front matter or filename
+		// Build slug from front matter or filename.
 		slug := fm.Slug
-		if slug == "" {
+		fromFileName := slug == ""
+		if fromFileName {
 			slug = slugFromPath(filePath)
 			if strings.Contains(slug, "/") || strings.Contains(slug, "\\") || strings.Contains(slug, "..") || strings.Contains(slug, "\x00") || strings.ContainsAny(slug, " \t") {
 				s.skip(skips, skipReasonSlug, filePath, errInvalidSlug, -1, 0)
 				return nil
 			}
+		}
+		// Refuse a slug of only dots, or none at all: no link to it opens. The
+		// router removes a dot segment before it matches, so /posts/. redirects
+		// to /posts, and a browser normalises /posts/%2E to the same address, so
+		// neither opens the post. (A client that sends /posts/%2E verbatim does
+		// reach it, but nothing that BlogFlow or a browser writes can build that
+		// request.) A file named ".md" leaves an empty slug, whose address is
+		// /posts/, a 404 in every form. A slug such as ". ." is fine and stays
+		// published, because /posts/.%20. resolves. The message follows the
+		// origin: a file name is renamed or given a slug, a front matter slug is
+		// changed.
+		if strings.Trim(slug, ".") == "" {
+			err := errSlugOnlyDots
+			if fromFileName {
+				err = errInvalidSlug
+			}
+			s.skip(skips, skipReasonSlug, filePath, err, -1, 0)
+			return nil
 		}
 
 		// Build summary (strip HTML, truncate)
@@ -431,6 +454,10 @@ var errPostMissingDate = errors.New(`post has no date: add "date: YYYY-MM-DD" to
 
 // errInvalidSlug is the skip error for a filename that cannot form a URL.
 var errInvalidSlug = errors.New(`filename cannot be used as a URL: rename the file or set "slug" in the front matter`)
+
+// errSlugOnlyDots is the skip error for a front matter slug of only dots. The
+// value is not echoed: it is operator content, and the path is enough to fix it.
+var errSlugOnlyDots = errors.New(`slug cannot be only dots: change "slug" in the front matter, or remove it to use the filename`)
 
 // contentFileTooLargeError carries the size and the limit that was exceeded so
 // the skip log can report both without re-stating the file.
