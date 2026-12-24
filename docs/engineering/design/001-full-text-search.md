@@ -565,7 +565,7 @@ Dashboard panels should show query rate, p95/p99 latency, zero-result rate, acti
 
 ### 7.3 Distributed Tracing
 
-Create a `search.Query` span in the handler and a `search.IndexBuild` span during scan/rebuild. Suggested attributes: `search.enabled`, `search.query_terms_count`, `search.results_count`, `search.zero_results`, `search.page`, `search.limit`, `search.index_docs`, and `search.duration_ms`. Do not attach raw query strings to spans by default.
+Create a `search.Query` span in the handler and a `search.IndexBuild` span during scan/rebuild. Suggested attributes: `search.enabled`, `search.query_terms_count`, `search.results_count`, `search.zero_results`, `search.page`, `search.limit`, `search.index_docs`, and `search.duration_ms`. Do not attach raw query strings to spans by default. The export filter in internal/otel also drops `client.address`, `network.peer.address` and `network.peer.port` before a span leaves the process: the first two hold the visitor's address, and a caller can forge the first one with X-Forwarded-For (#394).
 
 ### 7.4 Alerting Rules & Escalation
 

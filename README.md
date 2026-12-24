@@ -62,7 +62,7 @@ docker run -p 8080:8080 \
 - **RED dashboard** — request rate, error rate, duration (p50/p95/p99) plus per-path breakdowns
 - **Grafana dashboard** — [pre-built JSON](examples/grafana/) with RED, HTTP detail, overlay FS, and Go runtime panels
 - **OpenTelemetry tracing and metrics** — opt-in via `OTEL_*` env vars; OTLP export to any compatible backend with zero overhead when disabled
-- **Structured logging** — `slog` JSON in production, text in `--dev` mode; includes request-ID, method, path, status, duration; `trace_id`/`span_id` injected when tracing is active
+- **Structured logging** — `slog` text lines (`key=value`), with extra debug lines in `--dev` mode; the access log line includes request-ID, method, path, status, duration, and `trace_id`/`span_id` when tracing is on
 - **Request-ID** — generated per-request with proxy-aware client IP detection
 
 ### Security

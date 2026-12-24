@@ -569,3 +569,74 @@ func TestMainLogsServerTimeoutsOnceAcrossAReload(t *testing.T) {
 		t.Errorf("the process exited during the reloads (err=%v)\nlog:\n%s", waiter.err, out)
 	}
 }
+
+// withTrustedProxies returns a config with a trusted-proxy list, so a reload can
+// change it while everything else stays put.
+func withTrustedProxies(list ...string) *config.Config {
+	cfg := config.Default()
+	cfg.Server.TrustedProxyCIDRs = list
+	return cfg
+}
+
+// A reload that changes server.trusted_proxy_cidrs says so, in one whole line,
+// because the running process keeps trusting the startup list — including a
+// proxy the operator removed. #323
+func TestReloadHandler_WarnsOnTrustedProxyDrift(t *testing.T) {
+	logs, logger := driftLogger()
+	running := startupServerConfigFrom(withTrustedProxies("172.30.0.10/32"))
+	handler := newReloadHandler(func(*config.Config) {}, "", "main", "", "", running, logger)
+
+	handler(withTrustedProxies("10.1.0.0/16"))
+
+	want := `level=WARN msg="server.trusted_proxy_cidrs change ignored until restart — a proxy that you removed stays trusted until then" running_trusted_proxy_cidrs=172.30.0.10/32 config_trusted_proxy_cidrs=10.1.0.0/16`
+	if got := countWholeLines(logs.String(), want); got != 1 {
+		t.Errorf("whole line appears %d times, want 1:\n%s\nlog:\n%s", got, want, logs.String())
+	}
+
+	// Removing every entry is a change too, and the message must be readable
+	// without an empty field.
+	logs.Reset()
+	handler(withTrustedProxies())
+	want = `level=WARN msg="server.trusted_proxy_cidrs change ignored until restart — a proxy that you removed stays trusted until then" running_trusted_proxy_cidrs=172.30.0.10/32 config_trusted_proxy_cidrs=none`
+	if got := countWholeLines(logs.String(), want); got != 1 {
+		t.Errorf("whole line appears %d times, want 1:\n%s\nlog:\n%s", got, want, logs.String())
+	}
+}
+
+// A different spelling of the same list is not a change: the operator must not be
+// warned about a restart that would do nothing. #323
+func TestReloadHandler_TrustedProxySpellingsStaySilent(t *testing.T) {
+	spellings := [][]string{
+		{"172.30.0.10/32"},
+		{"172.30.0.10"},
+		{" 172.30.0.10/32 "},
+		{"172.30.0.10/32", "172.30.0.10/32"},
+	}
+	for _, list := range spellings {
+		logs, logger := driftLogger()
+		running := startupServerConfigFrom(withTrustedProxies("172.30.0.10/32"))
+		handler := newReloadHandler(func(*config.Config) {}, "", "main", "", "", running, logger)
+
+		handler(withTrustedProxies(list...))
+
+		if got := strings.Count(logs.String(), "trusted_proxy_cidrs change ignored"); got != 0 {
+			t.Errorf("list %v warned about drift (%d lines); it is the same list\n%s", list, got, logs.String())
+		}
+	}
+}
+
+// nil, an empty list and a list that only holds the same networks are the same
+// state: none.
+func TestReloadHandler_EmptyTrustedProxyListsStaySilent(t *testing.T) {
+	for _, list := range [][]string{nil, {}} {
+		logs, logger := driftLogger()
+		running := startupServerConfigFrom(config.Default())
+		handler := newReloadHandler(func(*config.Config) {}, "", "main", "", "", running, logger)
+
+		handler(withTrustedProxies(list...))
+
+		if got := strings.Count(logs.String(), "trusted_proxy_cidrs change ignored"); got != 0 {
+			t.Errorf("list %v warned about drift (%d lines); it is the same list\n%s", list, got, logs.String())
+		}
+	}
+}

@@ -41,6 +41,9 @@ type Server struct {
 	ipResolver     *ClientIPResolver
 	strictCSP      string // Content-Security-Policy sent by securityHeadersMiddleware
 	contentChecker atomic.Pointer[ContentChecker]
+	// unlistedProxyNoted latches the one "inbound correlation headers removed"
+	// line the process may write (see noteUnlistedProxy).
+	unlistedProxyNoted atomic.Bool
 }
 
 // New creates a new BlogFlow server.
@@ -71,7 +74,7 @@ func New(cfg *config.Config, logger *slog.Logger) *Server {
 
 	s.httpServer = &http.Server{
 		Addr:              fmt.Sprintf(":%d", cfg.Server.Port),
-		Handler:           s.publicPathGuard(s.middleware(mux)),
+		Handler:           s.publicPathGuard(s.noteUnlistedProxy(s.middleware(mux))),
 		ReadTimeout:       cfg.Server.ReadTimeout,
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      cfg.Server.WriteTimeout,
@@ -151,8 +154,35 @@ func New(cfg *config.Config, logger *slog.Logger) *Server {
 	}
 	logger.Info("content security policy", cspAttrs...)
 
+	// One line, once per start, saying which proxies BlogFlow believes. Both
+	// listeners read the trust rule from the resolver built above, so the line
+	// cannot disagree with what the process does. WARN only when an entry is so
+	// wide that it includes public addresses: the list then trusts visitors, not
+	// a proxy. The default (nothing trusted) is INFO, because warning on the
+	// correct default teaches operators to ignore warnings.
+	trustedProxies := s.ipResolver.TrustedProxies()
+	trustedAttrs := []any{"trusted_proxy_cidrs", trustedProxies}
+	switch {
+	case trustedProxies == "none":
+		trustedAttrs = append(trustedAttrs, "hint", noTrustedProxyHint)
+		logger.Info("trusted proxies", trustedAttrs...)
+	case s.ipResolver.HasWideEntry():
+		trustedAttrs = append(trustedAttrs, "hint", wideTrustedProxyHint)
+		logger.Warn("trusted proxies", trustedAttrs...)
+	default:
+		logger.Info("trusted proxies", trustedAttrs...)
+	}
+
 	return s
 }
+
+// The hints on the two ends of the trusted proxies line. Only the message,
+// trusted_proxy_cidrs, running_trusted_proxy_cidrs and config_trusted_proxy_cidrs
+// fields are stable; the hint text may change.
+const (
+	noTrustedProxyHint   = "correct if no proxy is in front of BlogFlow; otherwise client_ip is the proxy's address, and its request IDs and traces are not used: see Client IP resolution in the deployment guide"
+	wideTrustedProxyHint = "an entry this wide includes public addresses, so visitors can choose their own client_ip, request_id and trace, and get past webhook allowed_ips: list only your proxy's address and restart"
+)
 
 // The hints on the two ends of the metrics exposure line. Only the message,
 // served, public, ops_port, running_* and config_* fields are stable; the hint
@@ -427,15 +457,22 @@ func writeCheapNotFound(w http.ResponseWriter) {
 	_, _ = fmt.Fprintln(w, "not found")
 }
 
-// middleware chains standard middleware: request-ID, logging, security headers, recovery, metrics, otelhttp.
+// middleware chains standard middleware: inbound trace trust, request-ID, otelhttp, logging, recovery, security headers, metrics.
 func (s *Server) middleware(next http.Handler) http.Handler {
-	// Order: request-ID (outermost) → otelhttp → logging → recovery → security headers → metrics → handler
-	return s.requestIDMiddleware(
-		otelhttp.NewMiddleware("blogflow")(
-			s.loggingMiddleware(
-				s.recoveryMiddleware(
-					s.securityHeadersMiddleware(
-						MetricsMiddleware(next),
+	// Order: inbound trust (outermost) → request-ID → otelhttp → logging → recovery → security headers → metrics → handler
+	//
+	// The inbound trust middleware must sit outside requestIDMiddleware and
+	// otelhttp, so caller-supplied traceparent/tracestate/baggage and X-Request-Id
+	// are already gone by the time either of them reads the headers for a request
+	// from an unlisted peer (see inboundtrust.go).
+	return s.inboundTrustMiddleware(
+		s.requestIDMiddleware(
+			otelhttp.NewMiddleware("blogflow")(
+				s.loggingMiddleware(
+					s.recoveryMiddleware(
+						s.securityHeadersMiddleware(
+							MetricsMiddleware(next),
+						),
 					),
 				),
 			),
@@ -455,7 +492,7 @@ func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 		if r.URL.Path == "/search" {
 			loggedPath = r.URL.Path
 		}
-		s.logger.Info("request",
+		s.logger.InfoContext(r.Context(), "request",
 			"method", logMethod(r.Method),
 			"path", loggedPath,
 			"status", wrapped.statusCode,

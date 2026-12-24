@@ -2,11 +2,13 @@ package main
 
 import (
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/khaines/blogflow/internal/config"
 	"github.com/khaines/blogflow/internal/csp"
+	"github.com/khaines/blogflow/internal/server"
 )
 
 // startupServerConfig is the set of server.* values the running process read
@@ -22,24 +24,40 @@ import (
 // Adding a field here is what makes a reload warn about it: see
 // warnStartupServerDrift. #413 tracks the remaining server.* fields.
 type startupServerConfig struct {
-	read          time.Duration
-	write         time.Duration
-	idle          time.Duration
-	metricsPublic bool
-	privateHealth bool
-	csp           string
+	read           time.Duration
+	write          time.Duration
+	idle           time.Duration
+	metricsPublic  bool
+	privateHealth  bool
+	csp            string
+	trustedProxies string
 }
 
 // startupServerConfigFrom takes those values out of a loaded config.
 func startupServerConfigFrom(cfg *config.Config) startupServerConfig {
 	return startupServerConfig{
-		read:          cfg.Server.ReadTimeout,
-		write:         cfg.Server.WriteTimeout,
-		idle:          cfg.Server.IdleTimeout,
-		metricsPublic: cfg.Server.MetricsPublic,
-		privateHealth: cfg.Server.PrivateHealth,
-		csp:           csp.Policy(cfg, csp.Strict),
+		read:           cfg.Server.ReadTimeout,
+		write:          cfg.Server.WriteTimeout,
+		idle:           cfg.Server.IdleTimeout,
+		metricsPublic:  cfg.Server.MetricsPublic,
+		privateHealth:  cfg.Server.PrivateHealth,
+		csp:            csp.Policy(cfg, csp.Strict),
+		trustedProxies: trustedProxiesFrom(cfg),
 	}
+}
+
+// trustedProxiesFrom renders the trusted-proxy list in the one form the server
+// enforces and logs, through the same resolver server.New builds. Comparing this
+// string means a different spelling of the same list — 10.0.0.1 and 10.0.0.1/32,
+// host bits, order, duplicates, surrounding spaces, nil versus [] — never reads
+// as a change. A list the resolver refuses falls back to the joined raw entries
+// instead of panicking; server.New refuses the same list a moment later.
+func trustedProxiesFrom(cfg *config.Config) string {
+	resolver, err := server.NewClientIPResolver(cfg.Server.TrustedProxyCIDRs)
+	if err != nil {
+		return strings.Join(cfg.Server.TrustedProxyCIDRs, ",")
+	}
+	return resolver.TrustedProxies()
 }
 
 // cspDriftMessage is the one warning for a reload that would have changed the
@@ -75,6 +93,7 @@ func warnStartupServerDrift(running startupServerConfig, logger *slog.Logger) fu
 			{"idle_timeout", "server.idle_timeout change ignored until restart — server timeouts are fixed at startup", running.idle, next.idle},
 			{"metrics_public", "server.metrics_public change ignored until restart — /metrics exposure is fixed at startup", running.metricsPublic, next.metricsPublic},
 			{"private_health", "server.private_health change ignored until restart — health endpoint exposure is fixed at startup", running.privateHealth, next.privateHealth},
+			{"trusted_proxy_cidrs", "server.trusted_proxy_cidrs change ignored until restart — a proxy that you removed stays trusted until then", running.trustedProxies, next.trustedProxies},
 			// The policy has no server.* name of its own: it is composed from
 			// three server.csp lists, site.base_url and server.tls_terminated.
 			{"csp", cspDriftMessage, running.csp, next.csp},

@@ -5,6 +5,8 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -128,6 +130,78 @@ func (c *ClientIPResolver) isTrusted(ip string) bool {
 	}
 	for _, n := range c.trusted {
 		if n.Contains(parsed) {
+			return true
+		}
+	}
+	return false
+}
+
+// TrustedProxies returns the networks the resolver was built with, as one
+// comma-separated string: masked, without duplicates, sorted, and "none" when
+// the list is empty. It is the form that is logged and compared, so a change of
+// spelling (10.0.0.1 and 10.0.0.1/32, host bits, order, duplicates) never reads
+// as a different list.
+func (c *ClientIPResolver) TrustedProxies() string {
+	if c == nil || len(c.trusted) == 0 {
+		return "none"
+	}
+	seen := make(map[string]struct{}, len(c.trusted))
+	out := make([]string, 0, len(c.trusted))
+	for _, n := range c.trusted {
+		if n == nil {
+			continue
+		}
+		masked := &net.IPNet{IP: n.IP.Mask(n.Mask), Mask: n.Mask}
+		s := masked.String()
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	if len(out) == 0 {
+		return "none"
+	}
+	sort.Strings(out)
+	return strings.Join(out, ",")
+}
+
+// widePrefixBits are the borders below which an entry no longer names a proxy
+// but a neighbourhood: shorter than /8 for IPv4 and /7 for IPv6.
+const (
+	wideIPv4PrefixBits = 8
+	wideIPv6PrefixBits = 7
+)
+
+// HasWideEntry reports whether any configured entry is wider than the borders
+// above, that is, whether it covers more than a single site's worth of
+// addresses. The prefix length is read from the printed network, so a
+// 16-byte IPv4-mapped form is judged as the IPv4 network it stands for.
+func (c *ClientIPResolver) HasWideEntry() bool {
+	if c == nil {
+		return false
+	}
+	for _, n := range c.trusted {
+		if n == nil {
+			continue
+		}
+		s := n.String()
+		slash := strings.LastIndexByte(s, '/')
+		if slash < 0 {
+			continue
+		}
+		bits, err := strconv.Atoi(s[slash+1:])
+		if err != nil {
+			continue
+		}
+		isIPv6 := strings.Contains(s[:slash], ":")
+		if isIPv6 {
+			if bits < wideIPv6PrefixBits {
+				return true
+			}
+			continue
+		}
+		if bits < wideIPv4PrefixBits {
 			return true
 		}
 	}

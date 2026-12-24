@@ -42,14 +42,24 @@ func isValidRequestID(id string) bool {
 }
 
 // requestIDMiddleware adds a unique request ID to every request.
-// If the incoming request carries a valid X-Request-Id header the value is
-// reused (for distributed tracing propagation); otherwise a new UUID v4 is
-// generated. The ID is stored in the request context and set as a response
-// header.
+//
+// An incoming X-Request-Id header is adopted only if exactly one value arrived
+// and it passes isValidRequestID. In every other case (no header, several header
+// lines, an invalid value) a fresh UUID v4 is generated. The middleware does not
+// decide trust: inboundTrustMiddleware runs before it and removes the header from
+// requests that did not come from a trusted proxy (server.trusted_proxy_cidrs),
+// so what is left here is what a listed proxy sent, or nothing.
+//
+// The ID in use is written back to the request header as well, so a handler that
+// reads X-Request-Id and the access log's request_id cannot disagree. It is also
+// stored in the request context and set as the response header.
 func (s *Server) requestIDMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		id := r.Header.Get(requestIDHeader)
-		if !isValidRequestID(id) {
+		var id string
+		if incoming := r.Header.Values(requestIDHeader); len(incoming) == 1 && isValidRequestID(incoming[0]) {
+			id = incoming[0]
+		}
+		if id == "" {
 			var err error
 			id, err = generateUUID()
 			if err != nil {
@@ -59,6 +69,7 @@ func (s *Server) requestIDMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
+		r.Header.Set(requestIDHeader, id)
 		ctx := context.WithValue(r.Context(), requestIDKey, id)
 		w.Header().Set(requestIDHeader, id)
 		next.ServeHTTP(w, r.WithContext(ctx))
