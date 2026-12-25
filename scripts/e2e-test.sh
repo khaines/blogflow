@@ -104,6 +104,9 @@ check_body     "GET /posts/markdown-features → 200, has chroma"     "$BASE_URL
 check_status   "GET /posts/getting-started-with-blogflow → 200"     "$BASE_URL/posts/getting-started-with-blogflow"  200
 check_status   "GET /pages/about → 200"                             "$BASE_URL/pages/about"                          200
 check_status   "GET /tags/blogflow → 200"                           "$BASE_URL/tags/blogflow"                        200
+# This file comes from the content directory, so this request goes through the
+# directory layer's own path walk.
+check_status   "GET /static/images/example.svg → 200"               "$BASE_URL/static/images/example.svg"            200
 check_content_type "GET /feed.xml → 200, xml content-type"          "$BASE_URL/feed.xml"                             200 "xml"
 check_content_type "GET /sitemap.xml → 200, xml content-type"       "$BASE_URL/sitemap.xml"                          200 "xml"
 check_body     "GET /metrics on public port → 404 (opt-in required)"  "$BASE_URL/metrics"                              404 "^not found$"

@@ -12,7 +12,7 @@ This tutorial walks through setting up a blog with BlogFlow — from zero to a c
 
 ## Prerequisites
 
-- [Go 1.22+](https://go.dev/dl/) (to build from source) or a pre-built binary
+- [Go](https://go.dev/dl/) 1.27.5 or newer, the version in `go.mod` (to build from source), or a pre-built binary
 - A text editor
 - A terminal
 

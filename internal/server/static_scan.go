@@ -221,10 +221,8 @@ func isAtomicWriterMount(entries []fs.DirEntry) bool {
 func (s *StaticScanner) classify(r *staticScanRun, full string) {
 	rel := strings.TrimPrefix(full, staticRoot+"/")
 
-	// The requested-name rule first: the PublicSub view accepts a path that
-	// resolved to itself, because the homepage legitimately names a hidden file.
-	// For /static/ the name must also be public, and safeStaticFS is what
-	// applies that in a request.
+	// The requested-name rule first, as safeStaticFS applies it to a request. The
+	// view below would accept a hidden link to a public file.
 	if !isPublicStaticPath(rel) {
 		r.refused++
 		r.warn("static file refused", full, nil)

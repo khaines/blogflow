@@ -47,16 +47,6 @@ func TestCheckSymlinkSafe_RejectsEscapeFromOverlay(t *testing.T) {
 	}
 }
 
-func TestCheckSymlinkSafe_AllowsEmptyRoot(t *testing.T) {
-	t.Parallel()
-
-	// Non-disk layers (root == "") should pass through without error.
-	err := checkSymlinkSafe("", "foo.txt")
-	if err != nil {
-		t.Fatalf("expected nil for non-disk layer (empty root), got: %v", err)
-	}
-}
-
 func TestCheckSymlinkSafe_HandlesNonexistentPath(t *testing.T) {
 	t.Parallel()
 
@@ -144,53 +134,4 @@ func TestCheckSymlinkSafe_RejectsNestedChainEscape(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected checkSymlinkSafe to reject a symlink chain that ultimately escapes the overlay root")
 	}
-}
-
-// TestOverlayFS_SymlinkOpen validates that an OverlayFS using real disk layers
-// (via os.DirFS) correctly invokes checkSymlinkSafe through the Open path.
-// This tests the integration of symlink escape detection end-to-end.
-func TestOverlayFS_SymlinkOpen(t *testing.T) {
-	t.Parallel()
-
-	// Set up two disk layers with real files.
-	overlayRoot, err := os.MkdirTemp("", "overlay-root-*")
-	if err != nil {
-		t.Fatalf("create overlay root: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(overlayRoot) })
-
-	targetFile := filepath.Join(overlayRoot, "target.txt")
-	if err := os.WriteFile(targetFile, []byte("safe content"), 0o600 /* test fixture */); err != nil {
-		t.Fatalf("write target: %v", err)
-	}
-
-	upperDir, err := os.MkdirTemp("", "upper-*")
-	if err != nil {
-		t.Fatalf("create upper dir: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(upperDir) })
-
-	// Write a normal file in the upper layer.
-	if err := os.WriteFile(filepath.Join(upperDir, "upper.txt"), []byte("upper"), 0o600 /* test fixture */); err != nil {
-		t.Fatalf("write upper file: %v", err)
-	}
-
-	ofs := NewOverlayFS(os.DirFS(upperDir), os.DirFS(overlayRoot)).WithLayerNames([]string{"upper", "lower"})
-
-	// Open a file from the lower layer — should succeed.
-	upperRoot, _ := filepath.EvalSymlinks(upperDir)
-	lowerRoot, _ := filepath.EvalSymlinks(overlayRoot)
-	ofs.layerMeta[1] = layerMeta{rootPath: lowerRoot, isDisk: true}
-
-	// Verify upper layer root resolved to a real directory
-	info, err := os.Stat(upperRoot)
-	if err != nil || !info.IsDir() {
-		t.Fatalf("upperRoot %q is not a resolvable directory", upperRoot)
-	}
-	// Open a file from the lower layer — should succeed.
-	f, err := ofs.Open("target.txt")
-	if err != nil {
-		t.Fatalf("Open lower-layer file: %v", err)
-	}
-	_ = f.Close()
 }

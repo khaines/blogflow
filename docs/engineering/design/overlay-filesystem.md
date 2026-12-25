@@ -19,7 +19,7 @@ The Overlay Filesystem is BlogFlow's core file resolution abstraction. It implem
 - **Union directory listing** — merges directory entries from all layers, with higher layers winning on name collisions
 - **Standard `io/fs.FS` compatibility** — any Go code expecting `fs.FS`, `fs.ReadFileFS`, `fs.ReadDirFS`, or `fs.StatFS` works without modification
 - **Progressive customization** — the binary ships with complete defaults; users override any file by placing it in an external directory
-- **Hot-reload readiness** — layers backed by disk can be swapped or invalidated at runtime without restarting the process
+- **Hot-reload readiness** — changed files inside a directory layer are picked up without a restart (§2.4 says when). A layer cannot be pointed at another path at runtime (#319)
 - **Zero-config operation** — with no external files, the embedded defaults layer provides a fully functional blog
 
 ### 1.3 Why It Is Important
@@ -37,7 +37,7 @@ BlogFlow's value proposition is "one binary, zero config, full override." The ov
 | REQ-OFS-005 | v1 | P1 | Negative cache for upper-layer misses |
 | REQ-OFS-006 | v1 | P1 | Layer invalidation API for hot-reload |
 | REQ-OFS-007 | v1 | P2 | Metrics for layer hit/miss observability |
-| REQ-OFS-008 | v1 | P0 | Minimum Go 1.22 enforced; startup assertion panics if runtime version < 1.22 |
+| REQ-OFS-008 | v1 | P0 | The minimum Go version is the `go` directive in `go.mod`, and the `go` command enforces it at build time. There is no check at run time. Directory layers depend on `os.Root` |
 | REQ-OFS-009 | v1 | P2 | Recommend git commit signing for theme repos; template function allowlist enforced |
 
 ---
@@ -224,10 +224,35 @@ type negCacheEntry struct {
 
 | Layer | Priority | Backing `fs.FS` | Mutability |
 |-------|:--------:|-----------------|------------|
-| Theme | 1 (highest) | `os.DirFS("/data/theme")` | Mutable (git-sync or go-git) |
-| Content | 2 | `os.DirFS("/data/content")` | Mutable (git-sync or go-git) |
-| Config | 3 | `os.DirFS("/data/config")` | Mutable (manual or git-sync) |
+| Theme | 1 (highest) | `diskLayer` for `/data/theme` | Mutable (git-sync or go-git) |
+| Content | 2 | `diskLayer` for `/data/content` | Mutable (git-sync or go-git) |
+| Config | 3 | `diskLayer` for `/data/config` | Mutable (manual or git-sync) |
 | Defaults | 4 (lowest) | `embed.FS` | Immutable (compiled into binary) |
+
+**Directory layers.** A directory layer is a small value, `diskLayer`, that holds three
+paths: the layer directory with its links resolved, the path as the operator wrote it, and
+that path cleaned of `//`, `.` and `..` if it leads to the same directory. It
+does not hold an open directory. Each operation opens the resolved directory with
+`os.OpenRoot`, does its work inside it and closes it. A file that was opened this way
+stays readable afterwards. So if the resolved directory is replaced by another directory,
+renamed or deleted, the next lookup in this layer sees the change, and there is nothing to
+close at shutdown.
+
+Not every request looks in every layer. When a lower layer answers a name, the negative
+cache remembers it, and later lookups of that name skip the layers above. So a file that is
+added to a higher layer, also by replacing its directory, stays hidden behind the lower
+layer's file until a content reload or a restart. Other files under `/static/` follow a
+change at the next request. Posts, pages, the feed, the search and the templates change
+after a reload or a restart, and a CDN can keep its copy until it is purged.
+
+Before an operation uses the directory, it checks that the resolved path still leads to it
+without a link. If that path, or a parent of it, has become a link, the layer serves no name
+that is looked up in it, and lower layers do not answer instead. The exception is a link that
+leaves the path without a target. The layer directory is then missing, and lower layers
+answer, as they do after it is deleted. A name that a lower layer has already answered keeps
+that answer until a content reload. A restart resolves the path again. The configured path may be a link from the start, as with git-sync (§5.4). The
+rules for links, `.git` and the reserved namespace belong to this value, so a layer cannot
+be separated from them.
 
 ### 2.5 API Surface
 
@@ -280,13 +305,11 @@ func (o *OverlayFS) InvalidateLayer(layerIndex int)
 // InvalidateAll clears the entire negative cache.
 func (o *OverlayFS) InvalidateAll()
 
-// ReplaceLayer atomically replaces a layer's backing fs.FS and clears
-// its negative cache entries. Used after git-sync symlink swaps where
-// the base directory path has changed (e.g., /data/content-rev1 →
-// /data/content-rev2). The caller must provide the new fs.FS.
-// This is the correct method for handling symlink swaps — InvalidateLayer
-// alone is insufficient because the old os.DirFS still points to the
-// previous directory.
+// ReplaceLayer atomically replaces the fs.FS of a layer that is not a
+// directory layer, and clears the negative cache entries that the change can
+// make wrong. For a directory layer it returns an error and changes nothing:
+// the new fs.FS would not have the layer's rules for links, .git and the
+// reserved namespace. No method swaps a directory layer yet (#319).
 func (o *OverlayFS) ReplaceLayer(layerIndex int, newFS fs.FS) error
 
 // LayerCount returns the number of active layers.
@@ -392,6 +415,9 @@ Only `fs.ErrNotExist` triggers fallthrough to the next layer. All other errors �
 Error classification:
 | Error | Behavior | Rationale |
 |-------|----------|-----------|
+| `fs.ErrInvalid`: a link inside the layer leads out of it, a path needs more than 40 links or 255 elements, or the layer's resolved path now leads to a directory through a link (§2.4) | Return error immediately | A refusal. A link inside the layer that leads out is refused without looking at its target, so the answer is the same whether or not the target exists |
+| `fs.ErrPermission` without an errno: a `.git` or reserved element, or a refused type or path | Return error immediately | A refusal. A lower layer must not answer for it |
+| The tree changed during each of four attempts | Return error immediately | A fault, not a refusal and not a miss. Nothing is cached |
 | `fs.ErrNotExist` | Fall through to next layer | File genuinely absent — expected overlay behavior |
 | `fs.ErrPermission` (EACCES) | Return error immediately | Permission misconfiguration — must surface to operator |
 | I/O errors (EIO, ETIMEDOUT) | Return error immediately | Infrastructure failure — must not be masked |
@@ -410,12 +436,15 @@ Error classification:
 
 ### 2.7 Content Integrity & Isolation
 
-**Go version requirement:** BlogFlow requires Go 1.22+ where `os.DirFS` is hardened against symlink escape via `openat2(2)` with `RESOLVE_BENEATH` on Linux. The `NewFromPaths` constructor asserts `runtime.Version() >= 1.22` at startup and panics if the requirement is not met. Note: `openat2`/`RESOLVE_BENEATH` is Linux-specific. On macOS and other platforms, symlink containment relies solely on the `os.Lstat`-based defense-in-depth check. This is an additional reason production deployments must target Linux. Defense-in-depth: before returning an `fs.File` from user-controlled layers (1–3), the implementation performs an `os.Lstat` on the resolved path; if the file is a symlink whose target is outside the layer root, `fs.ErrInvalid` is returned and a WARN is logged.
+**How a directory layer opens a path:** The layer walks the path one element at a time. It keeps only the layer directory and the directory it is in open, so the number of descriptors does not grow with the depth. For each element it refuses a denied name, looks at the entry without following it, and then opens it inside the directory it is in. While it holds the opened object, it looks at the entry again. The entry must be that same object, not a link to it, and a file must still have the type that was checked. Otherwise the tree changed, and it starts again, up to four times in total. The type of the file and the caller's path rule are checked before the file is opened. `Open`, `ReadFile`, `Stat`, `ReadDir` and `Resolve` all use this walk. The layer follows links itself. For a `..` in a link, it goes back to the layer directory and walks down to the parent again, under the same rules and within the same attempt. One attempt follows at most 40 links and walks at most 255 path elements, and elements that are walked again count again. A path that needs more is refused. If a followed link leads to a missing entry, the layer looks a second time before it answers "not found", because a Kubernetes mount can switch at that moment. `os.Root` adds a second barrier: it refuses to leave the directory that it was opened on, also when a link is swapped in during the walk. The Go version that this needs is set in `go.mod` (REQ-OFS-008).
 
 **Overlay boundary confinement:**
-- Each disk-backed layer is constructed with `os.DirFS(basePath)`, which confines reads to the specified directory subtree. `os.DirFS` rejects absolute paths and `..` traversal at the OS level.
-- On top of `os.DirFS`, the overlay itself calls `fs.ValidPath()` before any layer access, providing defense in depth.
-- Symlinks within a layer directory that escape the base path are resolved by `os.DirFS` semantics — Go's `os.DirFS` follows symlinks but will not open paths outside the root. For additional hardening, the `NewFromPaths` constructor calls `filepath.EvalSymlinks` on each base path at startup to ensure the canonical path is used.
+- The overlay calls `fs.ValidPath()` before any layer access. It rejects absolute paths and `..`.
+- A relative link is followed while it stays inside the layer. A link that climbs above the layer directory is refused, even if it comes back into it.
+- An absolute link is followed only if its target starts with the path of its own layer: as configured, with links resolved, or as configured but without `//`, `.` and `..` if that still leads to the same directory. The rest of the target is walked from the layer root under the same rules. Any other absolute link is refused.
+- `NewFromPaths` resolves links in each base path once, when the layer is made.
+- BlogFlow must be able to read and enter the layer directory and every directory on the way to a file. Listing a directory also reads the metadata of each entry, so a directory that can be read but not entered fails as a whole.
+- A layer that is not a directory layer (`embed.FS`, or any `fs.FS` passed to `NewOverlayFS`) is served as given. The overlay refuses `.git` and reserved names in the requested path, but it cannot check links there.
 
 **Untrusted content handling:**
 - Layers 1–3 contain user-provided files from git repositories. The overlay FS itself does not interpret file contents — it only resolves and returns `fs.File` handles.
@@ -450,37 +479,42 @@ name. `..data` is never exempt: the kubelet always makes it a symlink, so it nev
 appears in a fully resolved path, and a real directory with that name stays
 refused. A name that is absent or refused by these rules gets the same 404: same
 status, same body, no `Last-Modified` or `ETag`. The limits below say where that
-stops: a link whose target does not exist falls through to the next layer.
+stops: a link to a missing target inside its layer falls through to the next layer.
 
 The rules live in one place each, and the placement is the security property:
 
-- `internal/overlayfs.PublicSub` holds the resolved-path rule. It is decided from
-  the same layer snapshot and the same `open` that produced the handle, so the
-  layer that is checked is the layer that is served; there is no second lookup
-  that could pick a different layer, and a refusal closes the handle instead of
-  falling through to a lower layer.
+- `internal/overlayfs.PublicSub` holds the resolved-path rule. The walk that finds the
+  file decides it, before the file is opened, so the path that is checked is the path that
+  is served. There is no second lookup that could pick a different layer, and a refusal
+  does not fall through to a lower layer.
 - `internal/server.safeStaticFS` holds the requested-name rule (no exemption,
   not even for `.well-known`), the regular-file rule and the HTTP mapping, and
   `RegisterRoutes` always applies it.
 
 Limits of the guarantee: net/http still sends a 301 for any path ending in
 `/index.html`, whether or not the file exists, and for a trailing slash on a
-public file; a public file the server may not read is 403, and a real I/O
-fault is 500. Any public name below a public directory that the server may not
-enter is 403, whether or not it exists. A path through a link into such a
-directory is 404. A link whose target does not exist falls through to the next
-layer. So where a higher layer has a link to a hidden path, or to a path
-outside its layer, over something that a lower layer answers with 200 or 403,
-the response can show whether the target exists: 404 if it does, the lower
-layer's answer if it does not. It never returns any of the target's bytes. The
-fall-through is kept because a ConfigMap theme with linked directories relies
-on it. And the rules hold for a settled tree. The path is checked after the
-file is opened, so someone with write access to the volume at the moment of a
-request could swap a link between the two steps. This applies to targets
-inside and outside the layer root. No code uses `os.OpenRoot` yet; #368
-proposes it. It would prevent an escape from the root, but would not close the
-window for a target inside it. The rules do not restrict file types, and they
-do not stop a link to a public name elsewhere in the layer.
+public file. A public file the server may not read is 403, and a real I/O fault is 500.
+Any public name below a public directory that the server may not read and enter is 403,
+whether or not it exists. A path through a link into such a directory is 404.
+
+A link that leads out of its layer, into `.git` or into the reserved namespace is refused
+at that element, before anything behind it is looked at. The answer is 404 whether or not
+the target exists, and a lower layer does not answer instead. A link to any other missing
+target inside the layer falls through to the next layer. So where a higher layer has a link
+to another hidden path, over something that a lower layer answers with 200 or 403, the
+response can show whether the target exists: 404 if it does, the lower layer's answer if it
+does not. It does not return any of the target's bytes. The fall-through is kept because a
+ConfigMap theme with linked directories relies on it. All this applies when the higher layer
+is looked at. A name that a lower layer has already answered skips it until a content reload
+(§2.4).
+
+The rules also hold while the tree changes, because the layer looks at each name again after
+the open, and the name must lead directly to the opened object. If the tree changes during
+all four attempts, the answer is 500.
+Someone who can write to the volume can still publish a file by giving it a public name,
+for example with a hard link or by renaming `.git`. The rules do not restrict file types,
+and they do not stop a link to a public name elsewhere in the layer. What remains open is
+listed in §6.4.
 
 ---
 
@@ -520,10 +554,14 @@ do not stop a link to a public name elsewhere in the layer.
 | 12 | Concurrent reads | Multiple goroutines call `Open` simultaneously | Thread-safe, no data races |
 | 13 | Concurrent read + invalidation | `Open` during `InvalidateLayer` | No panic, consistent result (before or after invalidation) |
 | 14 | Layer with permission error | OS returns `EACCES` on a disk layer | Return wrapped OS error immediately. Do NOT fall through — only `fs.ErrNotExist` triggers fallthrough. Log WARN with layer name and error details. |
-| 15 | Symlink escape attempt | Symlink in `/data/content/` points to `/etc/` | `os.DirFS` prevents escape; return `ErrNotExist` or `ErrInvalid` |
-| 16 | Very deep nested path | `Open("a/b/c/d/e/f/g/h/file.txt")` | Normal resolution if path is valid; no artificial depth limit |
+| 15 | Symlink escape attempt | Symlink in `/data/content/` points to `/etc/` | `fs.ErrInvalid` from `Open`, `ReadFile`, `Stat`, `ReadDir` and `Resolve`, whether or not the target exists. No lower layer is consulted |
+| 16 | Very deep nested path | `Open("a/b/c/d/e/f/g/h/file.txt")` | Normal resolution. A directory layer refuses a path that needs more than 255 elements, counted as in §2.7, with `fs.ErrInvalid` |
 | 17 | File replaced during read | File is overwritten between `Open` and `Read` | OS-level behavior — file handle sees content at open time (POSIX semantics) |
-| 18 | Symlink in user layer pointing outside root | Content layer has symlink → /etc/passwd | Return fs.ErrInvalid, log WARN with path and target |
+| 18 | Symlink in user layer pointing outside root | Content layer has symlink → /etc/passwd | `fs.ErrInvalid` from `Open`, `ReadFile`, `Stat`, `ReadDir` and `Resolve`, whether or not the target exists. No lower layer is consulted |
+| 35 | Absolute link inside its layer | `static/x.css -> /data/content/static/y.css`, with the layer path as configured or resolved | The file |
+| 36 | Link that leaves the layer and comes back | `static/x.css -> ../../content/static/y.css` | `fs.ErrInvalid`; 404 over `/static/` |
+| 37 | Entry swapped during a read | A file or directory is replaced by a link into `.git` while a path is being walked | Before the second look at that name (§2.7): the walk starts again and checks the new state. After it: the walk goes on with the file or directory that it holds (§6.4, point 3). In both cases, nothing from `.git` is served through the link |
+| 38 | Layer directory replaced at the same path | `mv content old`, then a new `content` | The next lookup in that layer reads the new directory. A name that a lower layer has already answered stays with that layer until a content reload |
 | 19 | Stat then Open during concurrent layer swap | Stat resolves layer 2, swap occurs, Open resolves layer 4 | OpenFile() returns consistent handle+info from same layer |
 | 20 | Direct request for VCS metadata | `Open(".git/config")` | Refused by name before any layer lookup: `fs.ErrPermission`, whether or not the path exists. Over `/static/` the mount maps every refusal to 404 (scenario 29), so the existence of the path is not observable |
 | 21 | Symlink into VCS metadata | Content repo commits `static/x -> ../.git/config` | Resolved path contains `.git`: return `fs.ErrPermission` from `Open`/`ReadFile`/`Stat`. Over `/static/` this is a 404, and the value of refusing the resolved path is that a public-named link cannot publish what the name rule protects. |
@@ -546,7 +584,7 @@ do not stop a link to a public name elsewhere in the layer.
 | Integration Point | Real in Tests | Mocked in Unit Tests | Notes |
 |-------------------|:------------:|:-------------------:|-------|
 | `embed.FS` (defaults layer) | ✅ | — | Use `testing/fstest.MapFS` as a stand-in |
-| Disk filesystem (`os.DirFS`) | ✅ in integration | ✅ via `fstest.MapFS` in unit | Integration tests use `t.TempDir()` |
+| Directory layer (`diskLayer`) | ✅ in integration | ✅ via `fstest.MapFS` in unit | Integration tests use `t.TempDir()` |
 | `internal/gitops` invalidation | ❌ | ✅ | Test the `InvalidateLayer` API directly |
 | `internal/theme` template loading | ❌ | ✅ | Theme engine tested separately with mock `fs.FS` |
 | `internal/content` content scanning | ❌ | ✅ | Content pipeline tested separately with mock `fs.FS` |
@@ -590,6 +628,9 @@ The peak scenario is a full cache rebuild triggered by a content or theme update
 
 These are per-file-operation latencies. End-to-end HTTP request latency is governed by the content pipeline and rendered HTML cache, not the overlay FS.
 
+On a directory layer, the p50 target was met up to depth 2 and missed at depth 5 and through
+a Kubernetes mount, as measured on macOS (§4.6). It was not measured on Linux.
+
 **NFS caveat**: Targets assume local-disk PVC (SSD/NVMe). For NFS-backed volumes (EFS, GCP Filestore), cold stat() calls take 10–50ms; p99 target is 50–200ms per layer. Negative cache warm-up after first rebuild is critical. Recommend local-disk StorageClass for production.
 
 ### 4.3 Throughput Targets
@@ -602,8 +643,8 @@ These are per-file-operation latencies. End-to-end HTTP request latency is gover
 
 The overlay FS scales **vertically** within the BlogFlow process. It is a stateless, in-memory abstraction over filesystem calls — no horizontal scaling needed.
 
-- **Scaling bottleneck**: filesystem `stat()` calls on upper layers that don't contain the requested file. With 4 layers, worst case is 4 `stat()` calls per lookup.
-- **Mitigation**: Negative cache records "path not found in layer N," allowing future lookups to skip layers 0..N-1 for that path and go directly to the layer that has it.
+- **Scaling bottleneck**: lookups in upper layers that don't contain the requested file. With 4 layers, worst case is one failed lookup in each layer. In a directory layer, a lookup takes several system calls.
+- **Mitigation**: when a lower layer answers a name, the negative cache remembers that layer, and later lookups skip the layers above it. A name that no layer has is not cached: each lookup goes through every layer again.
 - **OS page cache**: After the first read, file contents live in the OS page cache. Subsequent reads are memory-speed.
 
 ### 4.5 Resource Budgets
@@ -611,7 +652,8 @@ The overlay FS scales **vertically** within the BlogFlow process. It is a statel
 | Resource | Budget per Replica | Notes |
 |----------|-------------------|-------|
 | CPU | Negligible (< 1% of request CPU) | Dominated by template rendering downstream |
-| Memory | ~2 MB for negative cache | Bounded by maxNegCacheEntries (default 100K, configurable). At capacity, new misses skip caching — worst case is extra stat() calls, no correctness failure. |
+| Memory | ~2 MB for negative cache | Bounded by maxNegCacheEntries (default 100K, configurable). At capacity, the least recently used entry of a shard is evicted. The cost is an extra lookup, not a wrong answer. |
+| File descriptors | At most 3 for each lookup in progress, at any depth (measured at depths 5, 60 and 200) | One more for each file that a caller keeps open |
 | Storage | 0 (stateless) | Reads from existing volumes, no writes |
 
 ### 4.6 Performance Test Plan
@@ -627,9 +669,32 @@ The overlay FS scales **vertically** within the BlogFlow process. It is a statel
 | `BenchmarkReadDir_Union` | ReadDir with entries in 3 of 4 layers | ≤ 500 µs/op |
 | `BenchmarkOpen_Parallel` | 8 goroutines calling Open concurrently | No race detector warnings |
 
-Benchmarks run on every PR via `go test -bench=. -benchmem -count=5 ./internal/overlayfs/...`.
+CI does not run or compare these benchmarks, because shared runners vary too much for a
+timing limit. Run them with
+`go test -run '^$' -bench . -benchmem -count=5 ./internal/overlayfs/`. The benchmarks in the
+table above use layers in memory. On a directory layer an open costs a few system calls for
+each path element. The table below is a one-off measurement; its benchmarks are not in the
+repository.
 
-**Regression detection**: CI runs `benchstat` comparing current results against `testdata/bench-baseline.txt`. Any regression > 2× on a named benchmark fails the PR. Baseline is updated when performance improvements are merged.
+All three columns were measured in one session, interleaved, five runs each, so a change in
+the machine's load hits all three the same way. They were measured on macOS (darwin/amd64,
+APFS) with the walk of §2.7; they were not measured on Linux, which is the production
+platform. `d115c3c` is the last commit that served directory layers through `os.DirFS`. The
+fixture has `a.css` at depth 1, `static/a.css` at depth 2,
+`static/css/vendor/fonts/a.woff2` at depth 5, a Kubernetes atomic-writer mount, a
+relative link, a directory with 50 entries and 2,000 posts.
+
+| Benchmark | v0.5.0 | `d115c3c` (`os.DirFS`) | Walk (§2.7) |
+|---|---|---|---|
+| Open, depth 1 | 19.7 µs | 17.2 µs | 29.8 µs |
+| Open, depth 2 | 19.1 µs | 20.3 µs | 42.4 µs |
+| Open, depth 5 | 23.4 µs | 24.5 µs | 80.9 µs |
+| Open, Kubernetes mount | 29.7 µs | 34.7 µs | 64.8 µs |
+| Open, relative link | 22.6 µs | 22.4 µs | 34.9 µs |
+| Stat, depth 5 | 14.7 µs | 14.4 µs | 67.2 µs |
+| ReadDir, 50 entries | 48.0 µs | 56.6 µs | 178.0 µs |
+| Read 2,000 posts, without listing | 55.6 ms | 50.7 ms | 98.4 ms |
+| Read 2,000 posts, with listing | 62.3 ms | 51.8 ms | 109.2 ms |
 
 ---
 
@@ -640,7 +705,7 @@ Benchmarks run on every PR via `go test -bench=. -benchmem -count=5 ./internal/o
 The overlay FS does not handle authentication or authorization directly. It is an internal component invoked by other BlogFlow subsystems. Access control is enforced at two levels:
 
 - **HTTP layer**: The HTTP server controls which URLs are routable. Static assets are served from an explicit `/static/` prefix; templates are never directly accessible via HTTP.
-- **Filesystem layer**: Each disk-backed layer is confined to its base directory by `os.DirFS`. The overlay FS validates all paths with `fs.ValidPath()` before delegation.
+- **Filesystem layer**: Each directory layer is confined to its base directory by the walk in §2.7 and by `os.Root`. The overlay FS validates all paths with `fs.ValidPath()` first.
 
 There is no per-file ACL. All files visible through the overlay are considered readable by the BlogFlow process. This is appropriate because the process runs as UID 65532 (nonroot) with read-only access to content volumes.
 
@@ -663,25 +728,25 @@ No data handled by the overlay FS is classified as confidential or restricted. C
 | Check | Implementation | Threat Mitigated |
 |-------|---------------|-----------------|
 | `fs.ValidPath(name)` | Go stdlib — rejects empty, absolute, `..`, backslash, null bytes, trailing slash | Path traversal, null byte injection |
-| `os.DirFS` confinement | Each layer rooted at its base directory | Directory escape |
-| `filepath.EvalSymlinks` on base paths | Constructor resolves symlinks at startup | Symlink-based root escape |
+| Walk and `os.Root` confinement | Each path element is checked and opened inside the directory that holds it (§2.7) | Directory escape, also by a link swapped in during a read |
+| `filepath.EvalSymlinks` on base paths | Links in the base path are resolved when the layer is made | A base path that is itself a link |
 | Non-interpretation of file content | Overlay returns raw bytes; parsing is the caller's responsibility | Injection via file content |
-| VCS metadata exclusion | Any requested path with a `.git` element (case-insensitive) is refused by name before layer lookup; on disk layers, any symlink-resolved path with a `.git` element is also refused. Both return `fs.ErrPermission` from `Open`/`ReadFile`/`Stat`/`ReadDir`; `.git` is omitted from merged listings and from directory handles returned by `Open` on disk layers | Publishing `.git/config` (which can hold the remote URL and credentials) through a committed symlink |
-| Reserved namespace exclusion | Any requested path with an element starting with `.blogflow-` (case-insensitive) is refused by name before layer lookup, through the same predicate and at the same sites as `.git` (`Open`, `ReadFile`, `Stat`, `ReadDir`, `Resolve`, both `checkSymlinkSafe` checks); on disk layers any symlink-resolved path into it is refused too. Reserved names are omitted from merged listings and from directory handles. `ReservedPrefix` is exported by this package so the owner of the namespace cannot drift from it | Publishing a parked checkout's files — content deleted upstream for a takedown or an erasure — through a latent route that serves the content root, or through a committed symlink |
+| VCS metadata exclusion | Any requested path with a `.git` element (case-insensitive) is refused by name before layer lookup; on directory layers, a link that leads to or through a `.git` element is also refused. Both return `fs.ErrPermission` from `Open`/`ReadFile`/`Stat`/`ReadDir`; `.git` is omitted from merged listings and from directory handles returned by `Open` on every layer | Publishing `.git/config` (which can hold the remote URL and credentials) through a committed symlink |
+| Reserved namespace exclusion | Any requested path with an element starting with `.blogflow-` (case-insensitive) is refused by name before layer lookup, through the same predicate and at the same sites as `.git` (`Open`, `ReadFile`, `Stat`, `ReadDir`, `Resolve`); on directory layers a link that leads to or through it is refused too. Reserved names are omitted from merged listings and from directory handles. `ReservedPrefix` is exported by this package so the owner of the namespace cannot drift from it | Publishing a parked checkout's files — content deleted upstream for a takedown or an erasure — through a latent route that serves the content root, or through a committed symlink |
 
 **Size limits**: The overlay FS does not enforce file size limits. Downstream consumers (template parser, markdown parser, config loader) enforce their own limits. The content pipeline rejects a markdown file whose body exceeds 10 MiB, or whose file exceeds 10 MiB + 64 KiB + 11 bytes (the front matter block plus its delimiters); the config loader rejects YAML files > 1 MB. The scanner opens the file and reads the size from the returned handle, per the TOCTOU mitigation rule in §5.4, and refuses an oversized file before reading any of its content.
 
-**Unicode normalization**: Path inputs are not Unicode-normalized. The overlay assumes paths are presented in NFC form by callers. A startup warning is logged on macOS (`runtime.GOOS == "darwin"`) in non-test builds advising against production use on macOS due to HFS+/APFS NFD normalization differences. The startup warning also notes that macOS lacks `openat2`/`RESOLVE_BENEATH` symlink hardening available on Linux — the `lstat` defense-in-depth check is the sole symlink containment mechanism on macOS.
+**Unicode normalization**: Path inputs are not Unicode-normalized. The overlay assumes that callers pass paths in NFC form. macOS filesystems treat normalization differently, so use Linux in production. The link rules in §2.7 are the same on both.
 
 ### 5.4 Content Integrity
 
 **Path traversal prevention:**
 - `fs.ValidPath()` is the first check in every public method. It rejects any path containing `..`, any absolute path, any path with backslash or null bytes. This is a Go stdlib function with well-tested behavior.
-- `os.DirFS()` provides a second layer of defense. Even if a path somehow bypassed `fs.ValidPath()`, `os.DirFS` will not open files outside its root directory.
+- The walk and `os.Root` are the second layer of defense. If a path got past `fs.ValidPath()`, a directory layer would still refuse to open, stat or list anything outside its directory.
 
 **Symlink handling:**
-- At construction time, `NewFromPaths` calls `filepath.EvalSymlinks` on each base path. If `/data/content` is a symlink to `/data/content-abc123` (common with git-sync), the resolved path is used.
-- Symlinks *within* a layer directory are followed by the OS, but `os.DirFS` confines them to the subtree. A symlink from `/data/content/evil` → `/etc/passwd` would be rejected.
+- `NewFromPaths` calls `filepath.EvalSymlinks` on each base path. If `/data/content` is a link to `/data/content-abc123`, the layer uses the resolved directory.
+- Links inside a layer are followed under the rules in §2.7. A link from `/data/content/evil` to `/etc/passwd` is refused.
 - Content and theme layers are git clones, so the layer root contains `.git/`. Staying inside the root is not enough: a committed symlink such as `static/x -> ../.git/config` stays inside the root yet would publish the repository config. Every disk layer therefore refuses any path that is, or resolves to, something under `.git` (`fs.ErrPermission`, not `fs.ErrInvalid`, so callers can tell a policy refusal from an invalid path). This is git-specific policy in a generic abstraction; it is placed here because the overlay is the one choke point every consumer (`http.FileServerFS`, template loader, content scanner) goes through.
 
 **Reserved namespace (`.blogflow-`).** The same argument applies to the directories the engine keeps inside a content volume. A gitops re-clone stages the new checkout in `<content>/.blogflow-reclone-<rand>` and parks the previous one in `<content>/.blogflow-old-<rand>`; they must live inside the content directory because that directory is the volume mount point and its parent is a read-only root filesystem. The parked directory is a complete previous checkout: it can hold files the repository no longer contains, including content removed for a takedown or an erasure, plus contributor names and emails in its `.git`. "Leading dot" is not a control, so the namespace is enforced here, by the same predicate and at the same sites as `.git`, with the same case-insensitive matching. Refusal is `fs.ErrPermission` (not `fs.ErrNotExist`) so a policy refusal is distinguishable from an absent path, exactly as for `.git`. Content repos must not commit `.blogflow-*` paths: they are never published. A committed path is not engine scaffolding either — git cannot track an empty directory or a `.git` path component, and the swap record lives in a real `.git` — so gitops leaves it in place and logs one warning instead of removing it.
@@ -689,7 +754,7 @@ No data handled by the overlay FS is classified as confidential or restricted. C
 **TOCTOU mitigation**: Callers should prefer `Open()`-then-`Stat()` on the returned file handle (atomic, single layer resolution) over `Stat()`-then-`Open()` (two-phase, may resolve from different layers during concurrent invalidation). The API provides `OpenFile(name string) (fs.File, fs.FileInfo, error)` as a convenience that returns both atomically.
 
 **Git-sync symlink swap:**
-- git-sync updates content by atomically swapping a symlink (e.g., `/data/content` → `/data/content-rev1` becomes `/data/content` → `/data/content-rev2`). The overlay FS handles this by re-evaluating `os.DirFS` after an invalidation signal. The watcher detects the symlink change, re-evaluates the symlink via `filepath.EvalSymlinks`, and calls `ReplaceLayer(layerIndex, os.DirFS(resolvedPath))` to atomically swap the underlying `fs.FS`. `InvalidateLayer` alone is insufficient for symlink swaps because the old `os.DirFS` would still point to the previous directory.
+- git-sync updates content by atomically switching a link, for example `/data/content` from `/data/content-rev1` to `/data/content-rev2`. The layer resolved that link when it was made, so a switched link has no effect until BlogFlow restarts. If git-sync then removes the old directory, the layer has no files and the lower layers answer. `InvalidateLayer` does not change this, and `ReplaceLayer` refuses a directory layer. #319 tracks following the link.
 
 ---
 
@@ -746,23 +811,38 @@ graph LR
 | **S**poofing | ❌ | Overlay FS has no identity/auth — not applicable | N/A |
 | **T**ampering | ✅ | Attacker modifies files in a disk layer to alter rendered output (e.g., inject `<script>` in a template) | Templates from user-controlled layers (theme, content) are treated as semi-trusted input. `html/template` auto-escaping protects data values injected INTO templates but does NOT protect against a malicious template itself. Actual mitigations: (a) operator controls which theme repo is mounted, (b) git commit signing recommended for theme repos (REQ-OFS-009), (c) template function allowlist — only safe functions registered (no functions returning `template.HTML`, `template.JS`, or `template.URL` types), (d) monitoring for unexpected template changes. |
 | **R**epudiation | ✅ | Attacker modifies content and denies responsibility | Git history provides audit trail. Overlay FS logs layer resolution at DEBUG level. |
-| **I**nformation Disclosure | ✅ | Path traversal escapes overlay root to read sensitive files (`/etc/passwd`, secrets mount); in-root symlink to `.git/config` publishes the git remote URL | `fs.ValidPath()` + `os.DirFS` confinement + `filepath.EvalSymlinks` at construction. VCS metadata exclusion (§5.3) refuses any path resolving under `.git`. Templates never served raw — only rendered output. |
-| **D**enial of Service | ✅ | Flood of requests for nonexistent paths causes stat storm across all 4 layers | Negative cache prevents repeated misses. Rendered HTML cache absorbs repeated hits. Rate limiting at HTTP layer. |
+| **I**nformation Disclosure | ✅ | Path traversal escapes overlay root to read sensitive files (`/etc/passwd`, secrets mount); in-root symlink to `.git/config` publishes the git remote URL | `fs.ValidPath()` + the walk and `os.Root` confinement (§2.7) + `filepath.EvalSymlinks` on the base paths at construction. VCS metadata exclusion (§5.3) refuses any path that leads to or through `.git`. Templates never served raw — only rendered output. |
+| **D**enial of Service | ✅ | Flood of requests for nonexistent paths causes a storm of lookups across all 4 layers | The limits in §2.7 bound the cost of one lookup. A name that no layer has is not cached, so each request for it goes through every layer. Rendered HTML cache absorbs repeated page hits. BlogFlow limits the request rate only for the webhook; a proxy must do it for pages and `/static/`. |
 | **E**levation of Privilege | ✅ | Attacker places a file in a higher-priority layer to shadow a safe default (e.g., override `base.html` to remove CSP headers) | Layer priority is explicit and documented. **Namespace partitioning**: the config loader reads ONLY from the config and defaults layers (bypassing theme and content layers). This prevents content repo authors from shadowing operator config. Template and content resolution uses all layers. Operators control which directories are mounted. Monitoring alerts on unexpected theme/config changes. |
 
 ### 6.4 Mitigations & Residual Risks
 
 | Threat | Mitigation | Residual Risk |
 |--------|-----------|---------------|
-| Path traversal | `fs.ValidPath()` + `os.DirFS` + `filepath.EvalSymlinks` | **Low** — relies on Go stdlib correctness; well-tested |
+| Path traversal | `fs.ValidPath()` + the walk + `os.Root` | **Low**: relies on the Go standard library and on the walk's tests |
 | Template injection | `html/template` auto-escaping; raw HTML disabled in goldmark | **Medium** — Attacker who controls theme templates can inject arbitrary HTML/JS. Mitigated by operator mount control and recommended commit signing, but no technical enforcement in the overlay FS itself. |
 | Layer shadowing (EoP) | Documented layer priority; operator controls mounts | **Medium** — if attacker gains write to theme volume, they can shadow defaults. Mitigated by read-only mounts where possible and monitoring. |
-| DoS via stat storm | Negative cache; rendered HTML cache; HTTP rate limiting | **Low** — negative cache bounds stat calls to one per unique path per cache lifetime |
-| Symlink escape | `os.DirFS` confinement + `filepath.EvalSymlinks` | **Medium** — Pre-1.22 builds lack protection; defense-in-depth `lstat` check added for all user-controlled layers. |
-| In-root symlink to `.git` | VCS metadata exclusion on every disk layer (§5.3) | **Low** — requested names are refused before any lookup. The symlink-resolution check runs separately from the OS open (after it for `Open`/`ReadFile`/`Stat`, before it for `ReadDir`), so a TOCTOU window remains for targets inside and outside the root. `os.OpenRoot` is not used yet (#321). It would prevent an escape from the layer root, but would not close this window for a target inside it. |
+| DoS via stat storm | Limits on one lookup (§2.7); rendered HTML cache; rate limiting in a proxy | **Low**: one request costs a bounded number of system calls, but BlogFlow does not limit how many requests arrive |
+| Symlink escape | The walk refuses the link; `os.Root` refuses to leave the directory it holds (§2.7) | **Low**: an operator can still mount a directory that itself holds private files |
+| In-root symlink to `.git` | VCS metadata exclusion on every directory layer (§5.3), checked at every element before it is opened | **Low**: the rule is about names. A hard link to a `.git` file, or a renamed `.git`, is not recognized. Both need write access to the volume |
 | In-root symlink to a hidden file under `/static/` | `PublicSub` refuses a resolved path with a dot-prefixed element, except one Kubernetes atomic-writer timestamp directory (§2.7) | **Low** — a dotfile, a `.git` file, an editor swap file and a listing are unreachable, but a *public-named* file of any type is still served: `static/backup.sql`, `static/server.pem` and `static/id_rsa` are one URL away from disclosure, and only a file-type policy closes that (#416). A link to another public name in the layer is published on purpose (scenario 34) |
-| Check-then-open race on a writable volume | `open` then resolve then decide, in one layer snapshot; a path that vanishes between the two is refused rather than served | **Low** — needs write access to the volume at the moment of a request. Until #368 is merged, it applies to targets inside and outside the layer root. After that, only to targets inside it |
+| Tree changes during a read | After each open, the name must still lead directly to the opened object; four attempts, then an error | **Low**: see "What remains open" below |
 | git-sync compromise | Out of scope for overlay FS; mitigated by K8s RBAC and pod security | **Accepted** — if the sidecar is compromised, it can write arbitrary files to the volume. Overlay FS cannot prevent this; defense is at the cluster level. |
+
+**What remains open:**
+
+1. **Hard links, copies and bind mounts.** A secret that has a permitted name is served. This needs write access to the volume; a git commit cannot create a hard link.
+2. **A renamed `.git`.** The rule is about names. If `.git` is renamed, or a repository is stored under another name, its files are ordinary files.
+3. **Not a snapshot.** Each element is checked at its own moment. A directory that is moved during an operation can still be read by that operation. A takedown applies to operations that start after it.
+4. **Two files with one number.** Identity is device and inode number. The layer looks at the name again while it holds the opened object, so a number that was freed and used again cannot mislead it. Some network and FUSE file systems give one number to two files that exist at the same time. There, a link that is swapped in during a read can pass the check.
+5. **Unstable inode numbers.** On a network file system that changes them between calls, reads fail with "file changed while it was being opened". Nothing is exposed.
+6. **Other spellings of `.git`.** Some file systems accept them, such as HFS+ ignored characters or NTFS short names. The rule ignores case only.
+7. **Pipes exchanged for a directory.** A local writer who does this between two steps can block one request. Git cannot create pipes.
+8. **The layer path itself.** Someone who can write to a parent of the layer directory can defeat the root check with two swaps in one operation.
+9. **Constant renaming.** A file that is replaced without pause can answer 500 until that stops.
+10. **Unconfined layers.** A plain `os.DirFS` passed to `NewOverlayFS` gets the requested-name rule only. BlogFlow does not do this.
+11. **Public names of any file type** are still served (#416).
+12. **A directory that is replaced during a read.** A name in it can look missing for a moment, and a lower layer then answers. If one does, that answer stays until the next content reload.
 
 ---
 
@@ -840,22 +920,22 @@ The overlay FS is a foundational library component — it is not deployed indepe
 1. **Phase 1 — Library implementation**: Implement `OverlayFS` with full test coverage. Merge to `main` via PR.
 2. **Phase 2 — Integration**: Wire overlay FS into config loader, theme engine, and content pipeline. Each integration is a separate PR. Pre-condition: embed.FS defaults directory must contain at minimum one template and one config default before Phase 2 integration PRs are merged.
 3. **Phase 3 — Default theme**: Populate `defaults/` with the embedded default theme and config. Verify the binary works with zero external files.
-4. **Phase 4 — Hot-reload**: Add `ReplaceLayer` integration with git-sync symlink-swap detection and `InvalidateLayer` integration with fsnotify for in-place file edits.
+4. **Phase 4 — Hot-reload**: Follow a git-sync link switch (#319) and add `InvalidateLayer` integration with fsnotify for in-place file edits.
 
 Since this is a library, there is no canary or blue-green deployment. Quality is ensured by test coverage, benchmarks, and integration testing in the CI pipeline.
 
 ### 8.2 Rollback Plan
 
 - **Pre-integration (Phase 1)**: Revert the merge commit. No downstream impact.
-- **Post-integration (Phase 2+)**: If the overlay FS introduces a regression, revert to the previous approach of direct filesystem access in each consumer. This is feasible because the overlay FS is behind the `fs.FS` interface — consumers can be pointed at a plain `os.DirFS` or `embed.FS` directly.
-- **Rollback time**: Phase 1 (library only): ~30 min (revert PR + CI build). Phase 2+ (integrated): 2–4 hours (revert integration PRs across config/theme/content). Each integration is a separate PR, enabling surgical rollback. During integration phase, a build tag `blogflow_no_overlay` compiles consumers with direct os.DirFS/embed.FS access as a fallback.
+- **Post-integration (Phase 2+)**: If the overlay FS introduces a regression, deploy the previous release and follow the rollback steps in the [deployment guide](../../deployment-guide.md). Do not point a consumer at a plain `os.DirFS` instead: it has none of the rules for links, `.git` and the reserved namespace (§6.4).
+- **Rollback time**: Phase 1 (library only): ~30 min (revert PR + CI build). Phase 2+ (integrated): 2–4 hours (revert integration PRs across config/theme/content). Each integration is a separate PR, enabling surgical rollback.
 
 ### 8.3 Risk Register
 
 | Risk | Likelihood | Impact | Mitigation |
 |------|:----------:|:------:|------------|
-| Performance regression from stat storms (4 stat calls per file lookup) | Medium | Medium | Negative cache; rendered HTML cache absorbs repeated hits; benchmarks in CI |
-| Symlink handling differences across OS (Linux vs. macOS vs. Windows) | Low | Medium | `filepath.EvalSymlinks` at construction; integration tests on Linux (production OS); macOS tested in dev |
+| Performance regression from stat storms (a failed lookup in each of 4 layers) | Medium | Medium | Negative cache for names that a lower layer answers; rendered HTML cache absorbs repeated page hits; benchmarks run by hand (§4.6) |
+| Symlink handling differences across OS (Linux vs. macOS vs. Windows) | Low | Medium | One walk on every platform (§2.7); CI tests on Linux, the production OS; macOS tested in dev |
 | Race condition during hot-reload (read during layer swap) | Low | High | `sync.RWMutex` protects layer slice; negative cache cleared atomically on invalidation |
 | Negative cache goes stale (file added to upper layer but cache says "not there") | Medium | Low | Invalidation signal from file watcher clears cache; cache bounded by maxNegCacheEntries (default 100K) |
 | `embed.FS` path prefix mismatch (e.g., `defaults/templates/` vs. `templates/`) | Low | High | Impact: High — all template rendering fails; blog is completely inoperable until binary is redeployed with corrected prefix. No graceful degradation possible. The `fs.Sub()` call is a critical correctness requirement covered by unit tests. |
@@ -936,7 +1016,7 @@ graph LR
 - **Go stdlib references**:
   - [`io/fs` package](https://pkg.go.dev/io/fs) — `FS`, `ReadFileFS`, `ReadDirFS`, `StatFS`, `ValidPath`
   - [`embed` package](https://pkg.go.dev/embed) — `embed.FS`
-  - [`os.DirFS`](https://pkg.go.dev/os#DirFS) — directory-confined filesystem
+  - [`os.Root`](https://pkg.go.dev/os#Root) — operations confined to a directory
   - [`fs.Sub`](https://pkg.go.dev/io/fs#Sub) — subtree of an `fs.FS`
   - [`testing/fstest`](https://pkg.go.dev/testing/fstest) — `MapFS` for testing
 - **Related design docs**: Config System (planned), Theme Engine (planned), Content Pipeline (planned)
