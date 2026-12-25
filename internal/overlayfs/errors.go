@@ -34,3 +34,20 @@ func isHostPermissionErr(err error) bool {
 	var errno syscall.Errno
 	return errors.As(err, &errno) && (errno == syscall.EACCES || errno == syscall.EPERM)
 }
+
+// errTargetRefused is returned by RelinkLayer when the link on a layer's
+// configured path now leads to a directory it may not follow. The text is a
+// fixed reason: a caller logs it to an operator and it names no path.
+var errTargetRefused = errors.New("link does not lead to a git-sync checkout in the same place as at startup")
+
+// errRelinkRace is returned by RelinkLayer when the layer is no longer the value
+// the relink started from.
+var errRelinkRace = errors.New("the content layer changed at the same time")
+
+// errLinkChanged is the reason a relink reports when the configured path does not
+// lead to the directory it resolved to.
+var errLinkChanged = errors.New("link changed while it was being read")
+
+// errNotDirectory is the reason a relink reports when the configured path leads to
+// something that is not a directory.
+var errNotDirectory = errors.New("not a directory")

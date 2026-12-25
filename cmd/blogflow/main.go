@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io/fs"
@@ -88,28 +89,15 @@ func main() {
 
 	logger.Info("blogflow starting", "version", version)
 
-	// 0. Ensure content/theme/config directories exist (bootstrap may create them later)
-	for _, dir := range []string{*contentPath, *themePath, *configPath} {
-		if dir != "" {
-			if mkErr := os.MkdirAll(dir, 0o750); mkErr != nil {
-				logger.Error("could not create required directory", "path", dir, "error", mkErr)
-				os.Exit(1)
-			}
-		}
+	// 0. The config directory comes first: the configuration cannot be read from a
+	// directory that is not there. With --config missing only the environment can
+	// say whether the strategy is sidecar, because the built-in default is watch.
+	if ensureDirectory(logger, "config", *configPath, os.Getenv("BLOGFLOW_SYNC_STRATEGY") == "sidecar") {
+		logger.Warn("config directory did not exist — BlogFlow created it empty and starts without a site.yaml; if git-sync provides this directory, set BLOGFLOW_SYNC_STRATEGY=sidecar",
+			"dir", *configPath)
 	}
 
-	// 1. Build overlay FS for content (4-layer: theme → content → config → defaults)
-	contentOverlay, err := overlayfs.NewFromPaths(*themePath, *contentPath, *configPath, blogflow.Defaults)
-	if err != nil {
-		logger.Error("failed to create overlay filesystem", "error", err)
-		os.Exit(1)
-	}
-	if _, metricsErr := contentOverlay.WithOptions(overlayfs.WithMetrics(prometheus.DefaultRegisterer)); metricsErr != nil {
-		logger.Warn("overlay FS metrics registration failed", "error", metricsErr)
-	}
-	logger.Info("overlay filesystem initialized", "layers", contentOverlay.LayerCount())
-
-	// 2. Load configuration (2-layer: config → defaults only)
+	// 1. Load configuration (2-layer: config → defaults only)
 	var configFS fs.FS
 	if *configPath != "" {
 		configOverlay, cfgErr := overlayfs.NewFromPaths("", "", *configPath, blogflow.Defaults)
@@ -145,6 +133,23 @@ func main() {
 	}
 	cfg = overridden
 	logger.Info("configuration loaded", "port", cfg.Server.Port, "theme", cfg.Theme.Name)
+
+	// 1b. The theme and content directories, now that the strategy is known.
+	sidecar := cfg.Sync.Strategy == "sidecar"
+	ensureDirectory(logger, "theme", *themePath, sidecar)
+	ensureDirectory(logger, "content", *contentPath, sidecar)
+
+	// 2. Build overlay FS for content (4-layer: theme → content → config → defaults)
+	contentOverlay, err := overlayfs.NewFromPaths(*themePath, *contentPath, *configPath, blogflow.Defaults)
+	if err != nil {
+		logger.Error("failed to create overlay filesystem", "error", err)
+		os.Exit(1)
+	}
+	if _, metricsErr := contentOverlay.WithOptions(overlayfs.WithMetrics(prometheus.DefaultRegisterer)); metricsErr != nil {
+		logger.Warn("overlay FS metrics registration failed", "error", metricsErr)
+	}
+	logger.Info("overlay filesystem initialized", "layers", contentOverlay.LayerCount())
+	warnUnfollowedLinks(sidecar, *themePath, *configPath, *contentPath, contentOverlay, logger)
 
 	// 2b. Content bootstrap: clone repo before scanning
 	var (
@@ -254,7 +259,9 @@ func main() {
 
 	// 9. Initialize and wire the sync strategy. One unconditional call keeps every
 	// wiring decision inside buildSyncStrategy, where it is testable.
-	syncStrategy, err := buildSyncStrategy(cfg, reloader, bootstrapPuller, repoBranch, repoDest, *contentPath, srv.IPResolver(), logger)
+	syncStrategy, err := buildSyncStrategy(cfg, reloader,
+		func() (string, bool, error) { return contentOverlay.RelinkLayer("content") },
+		startupRevision(*contentPath, contentOverlay), bootstrapPuller, repoBranch, repoDest, *contentPath, srv.IPResolver(), logger)
 	if err != nil {
 		logger.Error("failed to create sync strategy", "error", err)
 		os.Exit(1)
@@ -385,4 +392,40 @@ func main() {
 		}
 	}
 	logger.Info("server stopped")
+}
+
+// ensureDirectory makes a directory the run was given exist, and reports whether
+// it created it.
+//
+// With the sidecar strategy it creates none of them: git-sync creates the link in
+// --content, and a real directory in its place stops git-sync from publishing. A
+// missing one is an ERROR that names it, and the process exits. Every other
+// strategy creates it.
+//
+// A stat error other than "no such file or directory", such as a permission
+// error, is left to the code that reads the directory: that error names the
+// fault, and creating a directory would fail for the same reason.
+func ensureDirectory(logger *slog.Logger, flagName, dir string, sidecar bool) (created bool) {
+	if dir == "" {
+		return false
+	}
+	if _, err := os.Stat(dir); err == nil || !errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	if !sidecar {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			logger.Error("could not create required directory", "path", dir, "error", err)
+			os.Exit(1)
+		}
+		return true
+	}
+	message := flagName + " directory not found — BlogFlow does not create it with the sidecar strategy"
+	hint := "if git-sync creates this directory, start BlogFlow after the first sync; otherwise create it yourself"
+	if flagName == "content" {
+		message = "content directory not found — git-sync must create it before BlogFlow starts"
+		hint = "in Kubernetes, run git-sync with --one-time in an init container; elsewhere, start BlogFlow again when the directory exists"
+	}
+	logger.Error(message, "dir", dir, "strategy", "sidecar", "hint", hint)
+	os.Exit(1)
+	return false
 }

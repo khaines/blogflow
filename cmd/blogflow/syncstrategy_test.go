@@ -164,7 +164,7 @@ func TestBuildSyncStrategy_WebhookWiring(t *testing.T) {
 
 	strategy, err := buildSyncStrategy(
 		builderConfig("webhook", "https://example.com/repo.git"),
-		func() error { return nil },
+		func() error { return nil }, nil, "",
 		puller, "main", "/data/content", "/data/content", builderIP{}, builderLogger(logs),
 	)
 	if err != nil {
@@ -264,7 +264,7 @@ func TestBuildSyncStrategy_ArmsTable(t *testing.T) {
 				pull = puller
 			}
 
-			strategy, err := buildSyncStrategy(cfg, func() error { return nil },
+			strategy, err := buildSyncStrategy(cfg, func() error { return nil }, nil, "",
 				pull, "main", tc.contentPath, tc.contentPath, builderIP{}, builderLogger(logs))
 			if err != nil {
 				t.Fatalf("buildSyncStrategy: %v", err)
@@ -320,7 +320,7 @@ func TestBuildSyncStrategy_PollIntervalWarn(t *testing.T) {
 	cfg.Sync.PollInterval = "5m"
 	logs := newLogBuffer()
 
-	if _, err := buildSyncStrategy(cfg, func() error { return nil }, nil, "main", "/data/content", "/data/content", builderIP{}, builderLogger(logs)); err != nil {
+	if _, err := buildSyncStrategy(cfg, func() error { return nil }, nil, "", nil, "main", "/data/content", "/data/content", builderIP{}, builderLogger(logs)); err != nil {
 		t.Fatalf("buildSyncStrategy: %v", err)
 	}
 
@@ -340,7 +340,7 @@ func TestBuildSyncStrategy_PollIntervalForPollIsSilent(t *testing.T) {
 	cfg.Sync.PollInterval = "5m"
 	logs := newLogBuffer()
 
-	if _, err := buildSyncStrategy(cfg, func() error { return nil }, newBuilderPuller(), "main", "/data/content", "/data/content", builderIP{}, builderLogger(logs)); err != nil {
+	if _, err := buildSyncStrategy(cfg, func() error { return nil }, nil, "", newBuilderPuller(), "main", "/data/content", "/data/content", builderIP{}, builderLogger(logs)); err != nil {
 		t.Fatalf("buildSyncStrategy: %v", err)
 	}
 
@@ -352,7 +352,7 @@ func TestBuildSyncStrategy_PollIntervalForPollIsSilent(t *testing.T) {
 // TestBuildSyncStrategy_WatchSetsDirs pins the watch arm.
 func TestBuildSyncStrategy_WatchSetsDirs(t *testing.T) {
 	strategy, err := buildSyncStrategy(builderConfig("watch", ""), func() error { return nil },
-		nil, "main", "", "/data/content", builderIP{}, builderLogger(io.Discard))
+		nil, "", nil, "main", "", "/data/content", builderIP{}, builderLogger(io.Discard))
 	if err != nil {
 		t.Fatalf("buildSyncStrategy: %v", err)
 	}
@@ -439,7 +439,7 @@ func TestBootstrapThenBuildSyncStrategy_NoPullerIsUntypedNil(t *testing.T) {
 		}
 
 		reloads := &reloadCounter{}
-		strategy, err := buildSyncStrategy(cfg, reloads.reload, pe, branch, dest, contentDir, builderIP{}, logger)
+		strategy, err := buildSyncStrategy(cfg, reloads.reload, nil, "", pe, branch, dest, contentDir, builderIP{}, logger)
 		if err != nil {
 			t.Fatalf("buildSyncStrategy: %v", err)
 		}
@@ -484,7 +484,7 @@ func TestBootstrapThenBuildSyncStrategy_NoPullerIsUntypedNil(t *testing.T) {
 			t.Fatalf("bootstrapContent returned a non-nil puller (%T) after an auth failure", pe)
 		}
 
-		strategy, err := buildSyncStrategy(cfg, func() error { return nil }, pe, branch, dest, contentDir, builderIP{}, logger)
+		strategy, err := buildSyncStrategy(cfg, func() error { return nil }, nil, "", pe, branch, dest, contentDir, builderIP{}, logger)
 		if err != nil {
 			t.Fatalf("buildSyncStrategy: %v", err)
 		}

@@ -474,8 +474,10 @@ and pages that need one return an error 500. See
   the layer root
 - **Lookup cache**: a lower layer's answer is remembered (up to 100,000 names) and skips
   the layers above, so an overriding file appears only after a content reload or a restart
-- **Hot reload**: a content reload reads the templates again. If the theme, content or
-  config directory is a link and you point it to another directory, restart BlogFlow
+- **Hot reload**: a content reload reads the templates again. With the `sidecar` strategy,
+  BlogFlow also follows git-sync's link in `--content`
+  ([Pattern 2](deployment-guide.md#key-sidecar-excerpt)). If you point any other link to a
+  theme, content or config directory at another directory, restart BlogFlow
 
 ---
 

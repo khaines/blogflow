@@ -2,10 +2,12 @@ package main
 
 import (
 	"log/slog"
+	"path/filepath"
 	"sync"
 
 	"github.com/khaines/blogflow/internal/config"
 	"github.com/khaines/blogflow/internal/gitops"
+	"github.com/khaines/blogflow/internal/overlayfs"
 )
 
 // buildSyncStrategy constructs the configured sync strategy and wires into it
@@ -23,10 +25,13 @@ import (
 //	poll + repo + puller + --content      -> pulls on its interval
 //	poll + repo + no puller / no --content-> Warn / Error, as above
 //	watch                                 -> watches --content when it is set
-//	sidecar                               -> untouched (the sidecar owns the pull)
+//	sidecar + --content                   -> checks the link in --content and relinks before each reload
+//	sidecar + no --content                -> Error: git-sync's link is not served or followed
 func buildSyncStrategy(
 	cfg *config.Config,
 	reloader gitops.ContentReloader,
+	relinker gitops.ContentRelinker,
+	startRevision string,
 	puller gitops.PullExecutor,
 	branch, dest, contentPath string,
 	resolver gitops.IPResolver,
@@ -65,6 +70,14 @@ func buildSyncStrategy(
 		if p := wirePullTarget(cfg, puller, branch, dest, contentPath, logger); p != nil {
 			s.SetPuller(p, cfg.Sync.Repo, branch, dest)
 		}
+	case *gitops.SidecarStrategy:
+		if contentPath == "" {
+			logger.Error("sync will not follow git-sync — --content is not set, so the site does not show your content; set --content to git-sync's link (for example --content=/data/content/current)",
+				"strategy", "sidecar")
+			break
+		}
+		s.SetDir(contentPath)
+		s.SetRelinker(relinker, startRevision)
 	}
 
 	return strategy, nil
@@ -173,4 +186,60 @@ func syncTargetDriftWarner(runningRepo, runningBranch, flagRepo, flagBranch stri
 			}
 		}
 	}
+}
+
+// startupRevision is the commit hash of the checkout that the startup scan read.
+// It comes from the directory the content layer serves, so a switch after the
+// scan cannot make the start line name a commit whose posts are not online.
+func startupRevision(contentPath string, ofs *overlayfs.OverlayFS) string {
+	if contentPath == "" || ofs == nil {
+		return ""
+	}
+	return overlayfs.CheckoutRevision(contentPath, ofs.LayerDir("content"))
+}
+
+// warnUnfollowedLinks says which paths keep the directory they have at startup,
+// so that an operator does not wait for a switch that is not followed.
+//
+// For --theme and --config, only a path that goes through a checkout is reported.
+// For --content, a link is reported when the path leads to no checkout, because
+// no switch of it would be followed.
+func warnUnfollowedLinks(sidecar bool, themePath, configPath, contentPath string, ofs *overlayfs.OverlayFS, logger *slog.Logger) {
+	if !sidecar {
+		return
+	}
+	for _, p := range []struct{ flag, dir string }{{"--theme", themePath}, {"--config", configPath}} {
+		if p.dir == "" || !throughCheckout(p.dir) {
+			continue
+		}
+		logger.Warn("git-sync updates are not followed for this directory — restart BlogFlow after each update, or move the directory out of the git-sync checkout",
+			"flag", p.flag, "dir", p.dir)
+	}
+	if contentPath == "" || startupRevision(contentPath, ofs) != "" || !throughLink(contentPath) {
+		return
+	}
+	logger.Warn("links in the --content path are read only at startup — they do not lead to a git-sync checkout; if you switch one, restart BlogFlow, or the old content stays online, including removed posts",
+		"dir", contentPath)
+}
+
+// throughCheckout reports whether p resolves through a link to a checkout.
+func throughCheckout(p string) bool {
+	resolved, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return false
+	}
+	return overlayfs.CheckoutRevision(p, resolved) != ""
+}
+
+// throughLink reports whether p, or a directory above it, is a link.
+func throughLink(p string) bool {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return false
+	}
+	return resolved != filepath.Clean(abs)
 }
