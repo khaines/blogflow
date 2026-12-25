@@ -642,6 +642,10 @@ kubectl apply -k examples/k8s/webhook/
 > passes `--content=/data/content` so the pulled checkout is the layer that is
 > served), create secrets (see [Secrets](#secrets) below), and update the Ingress
 > host before applying.
+>
+> Set the image tag in `deployment.yaml` to a version after 0.5.0. The default, 0.1.0, does
+> not know `sync.repo` and does not start with this ConfigMap. 0.5.0 starts, but it fetches
+> the repository only when it starts, not after a push.
 
 ### Key Webhook Excerpt
 
@@ -685,14 +689,22 @@ for the full Deployment):
 ### Secrets
 
 ```bash
-# Generate a strong webhook secret (min 32 characters)
+# Generate a strong webhook secret (min 32 bytes)
 WEBHOOK_SECRET=$(openssl rand -hex 32)
 
-kubectl create secret generic blogflow-secrets \
+kubectl create secret generic blogflow-webhook-secret \
   --from-literal=webhook-secret="$WEBHOOK_SECRET" \
+  -n blogflow
+
+kubectl create secret generic blogflow-secrets \
   --from-literal=git-token=ghp_YourTokenHere \
   -n blogflow
 ```
+
+If you deploy with `kubectl apply -k examples/k8s/webhook/`, put the webhook secret in
+`secret.yaml` instead of using the first `kubectl` command. Otherwise `apply` replaces your
+secret with the placeholder from that file, and BlogFlow does not start. That Deployment
+reads no git token: for a private repository, add the `BLOGFLOW_GIT_TOKEN` entry shown above.
 
 ### Config (site.yaml)
 
@@ -727,7 +739,7 @@ sync:
 
 cache:
   enabled: true
-  ttl: "5m"                   # lower TTL to reduce stale window after deploys
+  ttl: "5m"
 ```
 
 ### GitHub Webhook Setup
@@ -751,6 +763,7 @@ BODY='{"ref":"refs/heads/main"}'
 SIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" | cut -d' ' -f2)
 curl -s -X POST \
   -H "Content-Type: application/json" \
+  -H "X-GitHub-Event: push" \
   -H "X-Hub-Signature-256: sha256=$SIG" \
   -d "$BODY" \
   https://blog.example.com/api/webhook
@@ -1052,6 +1065,10 @@ defaults to `AuthNone`.
     catches up on the next accepted push, so alert on
     `verified_budget_exceeded` and raise `rate_limit` if it fires.
 
+    For requests that pass the signature check and are then refused, for their event, their
+    payload or this budget, BlogFlow logs at most one WARN line per minute for each address and
+    reason. The metric below counts all of them.
+
   Because the budgets are separate, unsigned traffic from the same IP as
   GitHub (for example every caller behind an ingress when
   `trusted_proxy_cidrs` is not set) cannot block real deliveries.
@@ -1069,21 +1086,20 @@ defaults to `AuthNone`.
   are no longer logged. Once a source is over its budget, its rejections
   (including `forbidden_ip`) are counted as `failure_budget_exceeded`
   instead, so `forbidden_ip` stops rising while that source floods.
-- **Deliveries are not replay-protected.** The signature covers the body only:
-  there is no `X-GitHub-Delivery` deduplication and no timestamp window, so
-  someone holding one captured signed body can replay it and cause fetches.
-  What bounds that today is the 10 s minimum gap between pull starts and the
-  verified-delivery budget, which is per client IP. Replay protection is
-  tracked in [#320](https://github.com/khaines/blogflow/issues/320) and
-  [#366](https://github.com/khaines/blogflow/pull/366). Do not describe the
-  webhook path as replay-proof.
+- **Deliveries are not replay-protected.** [Captured deliveries](#captured-deliveries)
+  says what someone who captured one can and cannot do.
+- **After a push that removes a post,** do not rely on the `200`. Wait until the log has
+  `webhook sync: content updated`, then open the post's address: it must answer `404`.
+  If the delivery got any other answer than `200`, or the pull failed, the post is still
+  online: correct the cause and push again. The content volume and the repository's
+  history can still hold the post.
 - Request body size is capped at 1 MB by default.
 - Behind a reverse proxy, list the proxy in `server.trusted_proxy_cidrs` so per-IP
   budgets and `allowed_ips` see the real client address. The proxy must also remove some
   headers that visitors send: follow the steps in
   [Client IP resolution](#client-ip-resolution).
-- The webhook secret must be set via `BLOGFLOW_WEBHOOK_SECRET` environment
-  variable — never in `site.yaml` (BlogFlow rejects YAML containing secrets).
+- Never put the webhook secret in `site.yaml`. Restart BlogFlow after you change the
+  secret or another webhook setting. See [Webhook secret](#webhook-secret).
 - Consider restricting webhook ingress to [GitHub's webhook IP
   ranges](https://api.github.com/meta) via NetworkPolicy or ingress annotations.
 - Apply a NetworkPolicy that allows ingress to TCP 8080 only from the ingress
@@ -1336,6 +1352,11 @@ BLOGFLOW_WEBHOOK_SECRET=your-webhook-secret-min-32-chars
 BLOGFLOW_GIT_TOKEN=ghp_YourTokenHere
 ```
 
+To keep the webhook secret out of the environment, mount a file under `volumes:`. Under
+`environment:`, replace the `BLOGFLOW_WEBHOOK_SECRET` line with
+`BLOGFLOW_WEBHOOK_SECRET_FILE=<path in the container>`, and remove the secret from `.env`:
+see [Webhook secret](#webhook-secret).
+
 ### Reverse proxy
 
 Place a reverse proxy (nginx, Caddy, Traefik) in front of BlogFlow for TLS
@@ -1403,7 +1424,8 @@ Follow the same steps as [Pattern 3](#github-webhook-setup):
 1. Content repo → Settings → Webhooks → Add webhook.
 2. Payload URL: `https://blog.example.com/api/webhook`
 3. Content type: `application/json`
-4. Secret: same as `BLOGFLOW_WEBHOOK_SECRET`
+4. Secret: the value of `BLOGFLOW_WEBHOOK_SECRET`, or of the file that
+   `BLOGFLOW_WEBHOOK_SECRET_FILE` names
 5. Events: push only.
 
 ### Volume strategy
@@ -1428,6 +1450,7 @@ Set credentials via environment variables in `.env`:
 | `BLOGFLOW_GIT_TOKEN_FILE` | Path to a file holding that token, for mounted secrets |
 | `BLOGFLOW_GIT_SSH_KEY` | Path to SSH deploy key (mount into container) |
 | `BLOGFLOW_WEBHOOK_SECRET` | HMAC-SHA256 shared secret (min 32 chars) |
+| `BLOGFLOW_WEBHOOK_SECRET_FILE` | Path to a file holding that secret, for mounted secrets. Set it in `docker-compose.yml`, not in `.env` |
 
 For SSH auth, mount the key into the container:
 
@@ -1606,6 +1629,13 @@ address. That can be your proxy, but also a Docker gateway or a Kubernetes node 
 requests from everyone. If it is your proxy, follow the steps above. If the line is missing,
 that proves nothing: many proxies send none of these headers, and a proxy or CDN that connects
 from a public address never causes it. Use the test in step 4.
+
+Behind a proxy that is not listed, the webhook's `allowed_ips` list is compared with the
+proxy's address. If the list does not contain that address, it refuses every delivery with `403`,
+or with `429` after many in one minute. If it does, it admits everyone who comes through the
+proxy. A delivery still needs a valid signature.
+BlogFlow logs `webhook allowed_ips without a trusted proxy` at startup if you use
+`allowed_ips` with an empty `server.trusted_proxy_cidrs`.
 
 **Changing the list**
 
@@ -2198,6 +2228,12 @@ helm install blogflow deploy/helm/blogflow/
 > ([#383](https://github.com/khaines/blogflow/issues/383)). The site shows only BlogFlow's
 > built-in pages. To serve a repository with git-sync, write your own Deployment as described in
 > [Pattern 2](#pattern-2-kubernetes--git-sync-sidecar).
+>
+> **Note:** With `sync.strategy=webhook`, the chart does not pass `--content`, `--config` or
+> the strategy to BlogFlow either
+> ([#383](https://github.com/khaines/blogflow/issues/383)), so the webhook address answers
+> `404`. To use a webhook, write your own Deployment as described in
+> [Pattern 3](#pattern-3-kubernetes--webhook--go-git-pull).
 
 ### Configuration
 
@@ -3280,10 +3316,123 @@ correct settings do not protect you from the old checkout.
 
 ### Webhook secret
 
-- Set via `BLOGFLOW_WEBHOOK_SECRET` (environment variable only — never YAML).
-- Must be at least 32 characters.
-- Used for HMAC-SHA256 signature validation on incoming webhooks.
-- Must match the secret configured in GitHub's webhook settings.
+With `sync.strategy: webhook`, BlogFlow checks the HMAC-SHA256 signature of every delivery
+with this secret. Use the same value in your Git provider's webhook settings or, if you use the
+workflow from [Content Deploy Setup](content-deploy-setup.md), in its GitHub Actions secret.
+The secret must be at least 32 bytes long, for example from `openssl rand -hex 32`. Never put
+it in `site.yaml`. Set it in one of two ways:
+
+| Variable | Value | BlogFlow version |
+|---|---|---|
+| `BLOGFLOW_WEBHOOK_SECRET_FILE` | The path of a file that contains only the secret | v0.2.0 and later |
+| `BLOGFLOW_WEBHOOK_SECRET` | The secret itself | All |
+
+Prefer the file. The variable can be read in the process environment, for example in
+`/proc/<pid>/environ` or with `docker inspect`.
+
+- **If both are set, the file wins.** If the file is missing, unreadable or too short, BlogFlow
+  does not start, even if the variable is correct. Remove the variable, or the secret stays in
+  the environment.
+- Set `BLOGFLOW_WEBHOOK_SECRET_FILE` to the path, not to the secret: BlogFlow logs this value
+  if it cannot read the file.
+- Spaces and line breaks at the start and the end of the file are ignored. In the variable,
+  they are part of the secret.
+- Only BlogFlow should be able to read the file. The container image runs as user 65532. In
+  Kubernetes, mount the Secret with `defaultMode: 0400`, and set `fsGroup: 65532` in the pod's
+  `securityContext`.
+- The Helm chart and `examples/k8s/webhook` set the variable, because their default image,
+  0.1.0, ignores the file ([#422](https://github.com/khaines/blogflow/issues/422)). They mount
+  the secret as a file too, but BlogFlow does not read that file.
+- v0.1.0 does not start with only `BLOGFLOW_WEBHOOK_SECRET_FILE`. Before you go back to it,
+  also set `BLOGFLOW_WEBHOOK_SECRET`, and follow the steps in
+  [Repository URL rules](#repository-url-rules).
+
+#### Change the secret or another webhook setting
+
+BlogFlow applies the secret, `sync.strategy` and everything under `sync.webhook` only when it
+starts. Restart it after every change. The old secret stays valid, and an address that you
+removed from `allowed_ips` stays allowed, until every old BlogFlow process has stopped. If you
+remove an address because of an attack, block it at your proxy or firewall first.
+
+If this restarts v0.5.0 or older, first read "Upgrading from v0.5.0 or older" in [Metrics
+exposure rules](#metrics-exposure-rules), which says what to check and save before a restart.
+
+If a content sync reloads a changed config, BlogFlow logs a WARN, such as
+`sync.webhook.allowed_ips change ignored until restart`. Do not wait for it: with the webhook
+strategy, BlogFlow reloads the config only after a delivery that it accepts. If the log
+contains `config reload failed`, for example because the new secret file is too short, correct
+the cause before you restart, or BlogFlow does not start.
+
+#### Replace the webhook secret
+
+From step 2 until the restart in step 4, BlogFlow refuses deliveries with `401`, or with `429`
+after many in one minute. This is expected. If you run v0.5.0 or older, first read "Upgrading
+from v0.5.0 or older" in [Metrics exposure rules](#metrics-exposure-rules), which says what to
+check and save before a restart.
+
+**If the old secret has leaked,** first read the paragraph about that after step 6: it says what
+to save before the restart.
+
+1. **Make a new secret** with `openssl rand -hex 32`.
+2. **Change it at every sender:** in the webhook settings of your Git provider or, for the
+   Deploy Content workflow, in the repository secret `BLOGFLOW_WEBHOOK_SECRET`. Then push to
+   the branch that BlogFlow serves, for example with
+   `git commit --allow-empty -m "Test the webhook secret" && git push`. The delivery, or the
+   workflow run, must show `401`. If it shows `200`, that sender still uses the old secret.
+3. **Give BlogFlow the new secret:** in the Kubernetes Secret, in the secret file, or in
+   `.env`. If the Kubernetes Secret comes from a manifest, such as `secret.yaml` in
+   `examples/k8s/webhook`, or from a secret store, change it there and apply it. Otherwise the
+   next `apply` or sync brings the old secret back.
+4. **Restart BlogFlow.** Until then, it does not use a changed file or Secret.
+   - **Kubernetes:** `kubectl rollout restart deployment/blogflow -n blogflow`, then
+     `kubectl rollout status deployment/blogflow -n blogflow`. It must end with
+     `successfully rolled out`. If it does not, the old pod still accepts the old secret:
+     look in the new pod's log, and see
+     [Troubleshooting](content-deploy-setup.md#troubleshooting).
+   - **Docker Compose:** `docker compose up -d --force-recreate blogflow`. Do not use
+     `docker compose restart`: it does not read a changed `.env`.
+   - **Without a container:** restart the service. The log must have a new `server ready` line.
+5. **Push once more.** The delivery must show `200`. If it shows `401`, BlogFlow and the sender
+   still have different secrets: check steps 2 to 4 again. For any other answer, check that
+   BlogFlow is running, and see [Webhook status codes](#webhook-status-codes).
+6. **Check the site.** v0.2.0 to v0.5.0 fetch only when they start: restart them once more
+   first. If a later version pulls, wait for the log line that starts with `webhook sync:` and
+   follows the delivery of step 5. If it says `pull failed` or `rescan failed`, correct the cause
+   and push again. Then the newest post must open. If you removed a post since step 2, its
+   address must answer `404`. Later versions that pull also do so when they start, so the restart
+   in step 4 already brings in the refused pushes.
+
+**If the old secret has leaked,** do the steps without a pause. Only the restart makes the old
+secret invalid. Save BlogFlow's log just before you restart, because the restart can delete it:
+it can show which addresses sent requests to the webhook path. The log also has the addresses of
+your visitors, so delete the copy when you no longer need it. If you cannot change a sender at
+once, do steps 1, 3 and 4 now, and then push once. The delivery must show `401`: this proves
+that BlogFlow refuses the old secret. If it shows `200`, BlogFlow still uses the old secret:
+check steps 3 and 4 again. Change the sender as soon as you can, without the test in step 2, and
+continue with step 5. If the Git token was in the same place, for example in `.env`, replace it
+too. Old manifests, `.env` files and Helm revisions still hold the old secret: do not go back to
+them.
+
+#### Captured deliveries
+
+BlogFlow accepts a correctly signed delivery again if someone sends it again. The signature
+covers only the body and does not expire. It does not cover `X-GitHub-Delivery`, so remembering
+delivery IDs would stop nobody.
+
+- **What a repeat does:** the same as a new delivery. BlogFlow publishes what your branch holds
+  now or, if it does not pull, what is on disk. The sender cannot choose the content, or bring
+  back a post that you removed there. If you turn off the webhook at your Git provider, repeats
+  still work.
+- **What limits it:** if BlogFlow pulls, each BlogFlow process starts at most one fetch every
+  10 seconds, from however many addresses the requests come. If it does not pull, each
+  accepted delivery rescans the disk, one after the other, and only `rate_limit` for each
+  client address limits them. Let only your sender's addresses reach the webhook path.
+- **What it can block:** repeats use up the budget of the address they come from. If your Git
+  provider reaches BlogFlow from the same address, for example behind a proxy that is not in
+  `server.trusted_proxy_cidrs`, a real push can get `429`. It is then not published until the
+  next accepted delivery. List the proxy, and after a `429` push again.
+- **If you think that somebody captured a delivery,**
+  [replace the secret](#replace-the-webhook-secret).
 
 ---
 
@@ -3297,7 +3446,8 @@ and feed options, see the inline comments in the config examples above.
 | `BLOGFLOW_SYNC_STRATEGY` | Sync strategy: `watch`, `webhook`, `sidecar` | `watch` | All patterns |
 | `BLOGFLOW_SYNC_REPO` | Content repo URL: `https://`, `ssh://` or `user@host:path`. See [Repository URL rules](#repository-url-rules) | — | Patterns with a content repo |
 | `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO` | Allow plaintext (`http://`, `git://`) and local (`file://`, bare path) repo URLs — development only | `false` | Local development |
-| `BLOGFLOW_WEBHOOK_SECRET` | HMAC-SHA256 webhook secret (≥ 32 bytes) | *(required for webhook)* | Webhook patterns (3, 4) |
+| `BLOGFLOW_WEBHOOK_SECRET` | HMAC-SHA256 webhook secret (≥ 32 bytes). See [Webhook secret](#webhook-secret) | *(this or the file is required for webhook)* | Webhook patterns (3, 4) |
+| `BLOGFLOW_WEBHOOK_SECRET_FILE` | Path to a file holding the webhook secret, for mounted secrets (v0.2.0 and later). Used instead of `BLOGFLOW_WEBHOOK_SECRET` if both are set | — | Webhook patterns (3, 4) |
 | `BLOGFLOW_GIT_TOKEN` | Git PAT or GitHub App token | — | Webhook patterns (3, 4) |
 | `BLOGFLOW_GIT_TOKEN_FILE` | Path to a file holding the git token, for mounted secrets. Used instead of `BLOGFLOW_GIT_TOKEN` if both are set | — | Webhook patterns (3, 4) |
 | `BLOGFLOW_GIT_SSH_KEY` | Path to SSH private key file | — | Webhook patterns (3, 4) |

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/khaines/blogflow/internal/config"
@@ -108,6 +109,9 @@ type contentInvalidator interface {
 // templates, and content (in that order), then flushes the render cache.
 // Config and theme reload failures are logged but do not prevent content
 // from being served — partial reload is better than no reload.
+//
+// Reloads never overlap, so the snapshot published last comes from the reload that
+// started last among those that succeeded; one reloader belongs to one Deps.
 func newContentReloader(
 	scanner *content.Scanner,
 	fsys fs.FS,
@@ -126,7 +130,12 @@ func newContentReloader(
 			"a path that missed during a sync may keep resolving to the embedded defaults until restart")
 	}
 
+	var mu sync.Mutex
+
 	return func() error {
+		mu.Lock()
+		defer mu.Unlock()
+
 		// 0. Drop cached layer misses before anything resolves through fsys: the
 		// theme reload and the content scan below both read the new checkout, and
 		// a miss observed while the checkout was being swapped would otherwise

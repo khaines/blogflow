@@ -71,7 +71,8 @@ sync:
   #   path: "/api/webhook"
   #   branch_filter: "main"
   #   rate_limit: 10          # Per client IP per minute: N rejected + N verified deliveries
-  #   secret: (use BLOGFLOW_WEBHOOK_SECRET env var — never put secrets here)
+  #   secret: (use BLOGFLOW_WEBHOOK_SECRET, or the file that
+  #   BLOGFLOW_WEBHOOK_SECRET_FILE names — never put secrets here)
 
 # ---------------------------------------------------------------------------
 # Feed — RSS/Atom feed generation

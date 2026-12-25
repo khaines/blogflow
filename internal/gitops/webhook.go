@@ -21,7 +21,8 @@ import (
 	"github.com/khaines/blogflow/internal/config"
 )
 
-const defaultMaxPayloadSize int64 = 1 << 20 // 1 MB
+// DefaultMaxPayloadSize is the limit the handler applies when max_body_size is 0.
+const DefaultMaxPayloadSize int64 = 1 << 20 // 1 MB
 
 // IPResolver extracts the client IP from an HTTP request.
 // The server.ClientIPResolver type satisfies this interface.
@@ -193,23 +194,37 @@ func (w *WebhookStrategy) Name() string { return "webhook" }
 type webhookLimits struct {
 	failures *rateLimiter // charged on every unauthenticated rejection (disallowed IP, bad signature, oversized or unreadable body)
 	verified *rateLimiter // charged on signature-verified deliveries that pass the event and branch filters
+	// signed bounds the refusal WARN lines after the signature check, one per
+	// address and reason per minute: a log budget, not a request budget.
+	signed *rateLimiter
 }
 
 func newWebhookLimits(limit int) webhookLimits {
-	return webhookLimits{failures: newRateLimiter(limit), verified: newRateLimiter(limit)}
+	return webhookLimits{
+		failures: newRateLimiter(limit),
+		verified: newRateLimiter(limit),
+		signed:   newRateLimiter(1),
+	}
 }
+
+// The reasons behind warnSigned's key: fixed, so it never holds request data.
+const (
+	warnReasonMissingEvent  = "missing_event"
+	warnReasonEventRejected = "event_rejected"
+	warnReasonInvalidJSON   = "invalid_payload"
+	warnReasonOverBudget    = "verified_budget"
+)
 
 // maxEchoedRefLen bounds the payload ref echoed back for a skipped branch.
 const maxEchoedRefLen = 256
 
-// truncatedDeliveryID bounds the X-GitHub-Delivery value written to the log. It
-// is an unsigned header, so it is only ever echoed, never trusted.
-func truncatedDeliveryID(id string) string {
-	if len(id) > maxEchoedRefLen {
-		return id[:maxEchoedRefLen]
+// truncatedEcho shortens a request-supplied value that a log line echoes.
+func truncatedEcho(value string) string {
+	if len(value) > maxEchoedRefLen {
+		return value[:maxEchoedRefLen]
 	}
 
-	return id
+	return value
 }
 
 func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
@@ -248,6 +263,16 @@ func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
 			http.Error(rw, msg, status)
 		}
 
+		// warnSigned logs a refusal of a signed request once per address and
+		// reason per minute; the request is still refused and counted.
+		warnSigned := func(reason, msg string, logArgs ...any) {
+			if !limits.signed.allow(reason + "\x00" + ip) {
+				return
+			}
+
+			w.logger.Warn(msg, logArgs...)
+		}
+
 		// Validate IP against allowlist before reading anything else. The
 		// rejection goes through reject so a disallowed source cannot flood
 		// the logs.
@@ -271,7 +296,7 @@ func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
 		// Limit request body size.
 		limit := w.config.MaxBodySize
 		if limit <= 0 {
-			limit = defaultMaxPayloadSize
+			limit = DefaultMaxPayloadSize
 		}
 		r.Body = http.MaxBytesReader(rw, r.Body, limit)
 
@@ -298,15 +323,15 @@ func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
 			event := r.Header.Get("X-GitHub-Event")
 			if event == "" {
 				webhookRequestsTotal.WithLabelValues(outcomeEventRejected).Inc()
-				w.logger.Warn("missing event header with active event filter",
+				warnSigned(warnReasonMissingEvent, "missing event header with active event filter",
 					"allowed", w.config.AllowedEvents)
 				http.Error(rw, "missing event header", http.StatusForbidden)
 				return
 			}
 			if !slices.Contains(w.config.AllowedEvents, event) {
 				webhookRequestsTotal.WithLabelValues(outcomeEventRejected).Inc()
-				w.logger.Warn("event type not allowed",
-					"event", event, "allowed", w.config.AllowedEvents)
+				warnSigned(warnReasonEventRejected, "event type not allowed",
+					"event", truncatedEcho(event), "allowed", w.config.AllowedEvents)
 				http.Error(rw, "event type not allowed", http.StatusForbidden)
 				return
 			}
@@ -320,7 +345,7 @@ func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
 
 			if err := json.Unmarshal(body, &payload); err != nil {
 				webhookRequestsTotal.WithLabelValues(outcomeInvalidPayload).Inc()
-				w.logger.Warn("invalid JSON payload", "error", err)
+				warnSigned(warnReasonInvalidJSON, "invalid JSON payload", "error", err)
 				http.Error(rw, "invalid payload", http.StatusBadRequest)
 				return
 			}
@@ -330,10 +355,7 @@ func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
 				webhookRequestsTotal.WithLabelValues(outcomeBranchSkipped).Inc()
 				w.logger.Debug("ignoring push to non-matching branch",
 					"ref", payload.Ref, "filter", w.config.BranchFilter)
-				ref := payload.Ref
-				if len(ref) > maxEchoedRefLen {
-					ref = ref[:maxEchoedRefLen]
-				}
+				ref := truncatedEcho(payload.Ref)
 				rw.Header().Set("X-Blogflow-Branch-Skipped", ref)
 				rw.WriteHeader(http.StatusAccepted)
 				_, _ = fmt.Fprintf(rw, "%s (no action)", ref)
@@ -346,7 +368,7 @@ func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
 		// and crowd out the delivery that matters.
 		if limits.verified != nil && !limits.verified.allow(ip) {
 			webhookRequestsTotal.WithLabelValues(outcomeVerifiedBudget).Inc()
-			w.logger.Warn("rate limited verified delivery", "ip", ip)
+			warnSigned(warnReasonOverBudget, "rate limited verified delivery", "ip", ip)
 			http.Error(rw, "rate limit exceeded", http.StatusTooManyRequests)
 			return
 		}
@@ -359,7 +381,7 @@ func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
 
 			webhookRequestsTotal.WithLabelValues(outcomeOK).Inc()
 			w.logger.Info("webhook delivery accepted",
-				"delivery_id", truncatedDeliveryID(r.Header.Get("X-GitHub-Delivery")),
+				"delivery_id", truncatedEcho(r.Header.Get("X-GitHub-Delivery")),
 			)
 			rw.WriteHeader(http.StatusOK)
 			_, _ = fmt.Fprint(rw, "ok")
@@ -378,7 +400,7 @@ func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
 
 		webhookRequestsTotal.WithLabelValues(outcomeOK).Inc()
 		w.logger.Info("webhook delivery accepted",
-			"delivery_id", truncatedDeliveryID(r.Header.Get("X-GitHub-Delivery")),
+			"delivery_id", truncatedEcho(r.Header.Get("X-GitHub-Delivery")),
 		)
 		rw.WriteHeader(http.StatusOK)
 		_, _ = fmt.Fprint(rw, "ok")
@@ -444,10 +466,8 @@ func verifySignature(secret, payload []byte, sigHeader string) bool {
 	return hmac.Equal(decoded, expected)
 }
 
-// resolveIP returns the client IP using the configured resolver, or the
-// built-in remoteIP heuristic when no resolver is set.
-// When resolver is nil, we fall back to RemoteAddr only (never XFF) to
-// prevent blind trust in untrusted X-Forwarded-For data.
+// resolveIP returns the client IP from the configured resolver. Without one it
+// uses RemoteAddr only, never X-Forwarded-For.
 func (w *WebhookStrategy) resolveIP(r *http.Request) string {
 	if w.ipResolver != nil {
 		return w.ipResolver.ClientIP(r)
@@ -459,26 +479,6 @@ func (w *WebhookStrategy) resolveIP(r *http.Request) string {
 		return host
 	}
 	return r.RemoteAddr
-}
-
-// remoteIP extracts the client IP from the request.
-// WARNING: This function blindly trusts X-Forwarded-For and must never be used
-// in production. It exists only to support unit tests that cannot inject a real
-// resolver. Production code always provides a resolver via NewWebhookStrategy.
-//
-//nolint:unused // DEPRECATED: no longer called by resolveIP — kept for backward-compat
-func remoteIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if idx := strings.Index(xff, ","); idx != -1 {
-			return strings.TrimSpace(xff[:idx])
-		}
-		return strings.TrimSpace(xff)
-	}
-	addr := r.RemoteAddr
-	if idx := strings.LastIndex(addr, ":"); idx != -1 {
-		return addr[:idx]
-	}
-	return addr
 }
 
 const defaultMaxClients = 10000

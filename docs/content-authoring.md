@@ -689,7 +689,8 @@ sync:
   strategy: "watch"                  # string — "watch", "webhook", or "sidecar"
   webhook:
     path: "/api/webhook"             # string — webhook endpoint path
-    # secret: — NEVER set in YAML; use BLOGFLOW_WEBHOOK_SECRET env var
+    # secret: — NEVER set in YAML; use BLOGFLOW_WEBHOOK_SECRET, or the file that
+    # BLOGFLOW_WEBHOOK_SECRET_FILE names (see the deployment guide's "Webhook secret")
     allowed_events:                  # []string — accepted GitHub event types
       - "push"
     branch_filter: "main"            # string — only sync pushes to this branch
@@ -740,6 +741,7 @@ All environment variables use the `BLOGFLOW_` prefix:
 | `BLOGFLOW_SYNC_REPO`               | `sync.repo`                  | string   |
 | `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO`| `sync.allow_insecure_repo`   | bool     |
 | `BLOGFLOW_WEBHOOK_SECRET`          | `sync.webhook.secret`        | string   |
+| `BLOGFLOW_WEBHOOK_SECRET_FILE`     | `sync.webhook.secret` (from a file; the file wins) | string |
 | `BLOGFLOW_SYNC_WEBHOOK_RATE_LIMIT` | `sync.webhook.rate_limit`    | int      |
 | `BLOGFLOW_FEED_TYPE`               | `feed.type`                  | string   |
 
@@ -748,8 +750,9 @@ All environment variables use the `BLOGFLOW_` prefix:
 BlogFlow enforces strict secret hygiene:
 
 - **Webhook secret** (`sync.webhook.secret`): Must be set via
-  `BLOGFLOW_WEBHOOK_SECRET` environment variable. Never place secrets in
-  `site.yaml`.
+  `BLOGFLOW_WEBHOOK_SECRET`, or with `BLOGFLOW_WEBHOOK_SECRET_FILE` pointing at a
+  mounted file ([Webhook secret](deployment-guide.md#webhook-secret)). Never
+  place secrets in `site.yaml`.
 - **Git tokens**: Use environment variables or mounted secrets (Kubernetes).
 - **Repo transport**: `sync.repo` must be `https://`, `ssh://` or
   `user@host:path`. For local development only, `sync.allow_insecure_repo: true`

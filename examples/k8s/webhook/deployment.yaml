@@ -62,12 +62,13 @@ spec:
               drop:
                 - ALL
 
-          # NOTE: BlogFlow currently reads the webhook secret from the
-          # BLOGFLOW_WEBHOOK_SECRET env var only (config field has yaml:"-").
-          # Until the app supports file-based secrets, operators must set the
-          # env var separately or patch the app. The file mount below is the
-          # recommended target state because env vars are visible in
-          # /proc/<pid>/environ to any process sharing the pid namespace.
+          # NOTE: the secret is passed in the environment because this manifest
+          # pins BlogFlow 0.1.0, which ignores BLOGFLOW_WEBHOOK_SECRET_FILE
+          # (that has worked since v0.2.0). The volume below mounts the secret as
+          # a file, but nothing reads it in this setup (#327, #422). With an
+          # image of v0.2.0 or later, replace this entry with
+          # BLOGFLOW_WEBHOOK_SECRET_FILE=/etc/blogflow/secrets/webhook-secret
+          # (webhook pulls need a version after 0.5.0).
           env:
             - name: BLOGFLOW_WEBHOOK_SECRET
               valueFrom:
@@ -128,8 +129,9 @@ spec:
               mountPath: /data/cache
             - name: tmp
               mountPath: /tmp
-            # Webhook secret mounted as a file — env vars are visible in
-            # /proc/<pid>/environ; file mounts are restricted by filesystem DAC.
+            # The webhook secret is mounted as a file for a later version, which
+            # reads BLOGFLOW_WEBHOOK_SECRET_FILE. The image pinned above, 0.1.0,
+            # does not read this file (#422, #327).
             - name: webhook-secret
               mountPath: /etc/blogflow/secrets
               readOnly: true

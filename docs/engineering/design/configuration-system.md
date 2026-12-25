@@ -19,8 +19,8 @@ The Configuration System (`internal/config`) is BlogFlow's centralized settings 
 - **Environment variable overrides** — `BLOGFLOW_` prefixed env vars override a defined subset of YAML values at runtime; `internal/config/loader.go`'s `envMap` is the source of truth for supported keys.
 - **Embedded zero-config defaults** — a compiled-in `defaults.yaml` ensures the binary is fully functional with no external files
 - **Startup validation** — fails fast on invalid configuration with actionable error messages
-- **Secret isolation** — enforces that sensitive values (webhook secrets, git tokens) are injected only via env vars, never in YAML files
-- **Config reloading** — supports file-change-triggered reload for the `watch` sync strategy without process restart
+- **Secret isolation** — enforces that sensitive values (webhook secrets, git tokens) come from environment variables or from the file that their `_FILE` variant names, never from YAML files
+- **Config reloading** — reads the configuration once at startup and again as the first part of each content reload; it watches no directory of its own, so a change is read when a sync strategy reloads; the values that §2.4 to §2.6 call startup-scoped or restart-scoped are applied only at a restart
 - **Typed access** — all settings are accessed through a strongly-typed Go struct with compile-time safety
 - **Layer isolation** — reads exclusively from config + defaults layers, preventing theme or content repos from shadowing operator configuration
 
@@ -36,7 +36,7 @@ Every BlogFlow subsystem needs configuration — the HTTP server needs a port, t
 | REQ-CFG-002 | v1 | P0 | Environment variable overrides with `BLOGFLOW_` prefix |
 | REQ-CFG-003 | v1 | P0 | Embedded `defaults.yaml` provides zero-config operation |
 | REQ-CFG-004 | v1 | P0 | Startup validation with fail-fast on invalid config |
-| REQ-CFG-005 | v1 | P0 | Secret values only via env vars — reject secret patterns in YAML |
+| REQ-CFG-005 | v1 | P0 | Secret values only via env vars or their `_FILE` variant — reject secret patterns in YAML |
 | REQ-CFG-006 | v1 | P1 | Config file hot-reload on file change |
 | REQ-CFG-007 | v1 | P1 | Structured logging and metrics for config operations |
 | REQ-CFG-008 | v1 | P0 | Strict YAML unmarshalling — reject unknown fields |
@@ -168,16 +168,16 @@ sequenceDiagram
     Main->>Main: Log ERROR, exit(1)
 ```
 
-#### Reload Path — File Change
+#### Reload Path — a Content Reload Re-reads the Configuration
 
 ```mermaid
 sequenceDiagram
-    participant Watcher as fsnotify (internal/gitops)
+    participant Watcher as Sync strategy (watch, poll, webhook, sidecar)
     participant Cfg as Config System
     participant OFS as OverlayFS (2-layer)
     participant Server as HTTP Server
 
-    Watcher->>Cfg: OnConfigChange()
+    Watcher->>Cfg: Reload()
     Cfg->>OFS: ReadFile(ctx, "site.yaml")
     OFS-->>Cfg: []byte (updated YAML)
     Cfg->>Cfg: StrictUnmarshal + Validate
@@ -288,7 +288,7 @@ type SyncConfig struct {
 
 type WebhookConfig struct {
     Path          string   `yaml:"path"           validate:"required_if=Strategy webhook,startswith=/"`
-    Secret        string   `yaml:"-"` // NEVER from YAML — env var only
+    Secret        string   `yaml:"-"` // NEVER from YAML — env var or its _FILE variant
     AllowedEvents []string `yaml:"allowed_events" validate:"required_if=Strategy webhook,dive,oneof=push ping"`
     BranchFilter  string   `yaml:"branch_filter"  validate:"required_if=Strategy webhook,max=250"`
     AllowedIPs    []string `yaml:"allowed_ips"` // empty = no filtering; non-empty = only listed IPs pass
@@ -538,19 +538,19 @@ Environment variables use a `BLOGFLOW_` prefix with underscore-separated paths f
 | `server.metrics_public` | `BLOGFLOW_SERVER_METRICS_PUBLIC` | `BLOGFLOW_SERVER_METRICS_PUBLIC=true` |
 | `server.metrics_port` (deprecated alias) | `BLOGFLOW_SERVER_METRICS_PORT` | `BLOGFLOW_SERVER_METRICS_PORT=9091` |
 | `cache.enabled` | `BLOGFLOW_CACHE_ENABLED` | `BLOGFLOW_CACHE_ENABLED=false` |
-| `sync.strategy` | `BLOGFLOW_SYNC_STRATEGY` | `BLOGFLOW_SYNC_STRATEGY=webhook` |
+| `sync.strategy` (startup-scoped) | `BLOGFLOW_SYNC_STRATEGY` | `BLOGFLOW_SYNC_STRATEGY=webhook` |
 | `sync.repo` (restart-scoped) | `BLOGFLOW_SYNC_REPO` | `BLOGFLOW_SYNC_REPO="git@github.com:org/content.git"` |
 | `sync.allow_insecure_repo` (restart-scoped) | `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO` | `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO=true` |
 | `sync.branch` (restart-scoped) | `BLOGFLOW_SYNC_BRANCH` | `BLOGFLOW_SYNC_BRANCH=main` |
-| `sync.webhook.rate_limit` | `BLOGFLOW_SYNC_WEBHOOK_RATE_LIMIT` | `BLOGFLOW_SYNC_WEBHOOK_RATE_LIMIT=20` |
-| `sync.webhook.allowed_ips` | `BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS` | `BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS="203.0.113.10,198.51.100.0/24"` |
+| `sync.webhook.rate_limit` (startup-scoped) | `BLOGFLOW_SYNC_WEBHOOK_RATE_LIMIT` | `BLOGFLOW_SYNC_WEBHOOK_RATE_LIMIT=20` |
+| `sync.webhook.allowed_ips` (startup-scoped) | `BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS` | `BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS="203.0.113.10,198.51.100.0/24"` |
 | `sync.poll_interval` (only read when `sync.strategy: poll`; ignored otherwise, and a startup WARN says so) | `BLOGFLOW_SYNC_POLL_INTERVAL` | `BLOGFLOW_SYNC_POLL_INTERVAL=5m` |
 | `sync.sparse_dirs` | `BLOGFLOW_SYNC_SPARSE_DIRS` | `BLOGFLOW_SYNC_SPARSE_DIRS="posts,pages"` |
 | `sync.clone_depth` | `BLOGFLOW_SYNC_CLONE_DEPTH` | `BLOGFLOW_SYNC_CLONE_DEPTH=10` |
 | `feed.type` | `BLOGFLOW_FEED_TYPE` | `BLOGFLOW_FEED_TYPE=rss` |
 | `content.posts_dir` | `BLOGFLOW_CONTENT_POSTS_DIR` | `BLOGFLOW_CONTENT_POSTS_DIR=posts` |
 | `content.pages_dir` | `BLOGFLOW_CONTENT_PAGES_DIR` | `BLOGFLOW_CONTENT_PAGES_DIR=pages` |
-| N/A (`yaml:"-"`) | `BLOGFLOW_WEBHOOK_SECRET` | `BLOGFLOW_WEBHOOK_SECRET=whsec_abc123` |
+| N/A (`yaml:"-"`) | `BLOGFLOW_WEBHOOK_SECRET`, or `BLOGFLOW_WEBHOOK_SECRET_FILE` | `BLOGFLOW_WEBHOOK_SECRET=whsec_abc123` |
 
 Git authentication environment variables used directly by `internal/gitops` are outside the configuration override `envMap` and are not listed here.
 
@@ -568,9 +568,29 @@ Git authentication environment variables used directly by `internal/gitops` are 
 
 > **Go version**: the `go` directive in `go.mod` sets the minimum (see REQ-OFS-008 in the overlay filesystem design).
 
+> **Reloads do not overlap.** A reload runs to the end before the next one starts, in every
+> strategy, so the site always shows the result of the reload that started last among those that
+> succeeded: a scan that read older content cannot be published after a newer one. A reload that
+> has to wait still runs; a webhook delivery that waits past `server.write_timeout` loses its
+> answer, not its reload.
+
+> **Startup-scoped webhook fields.** `sync.strategy` and everything under `sync.webhook` —
+> `path`, `allowed_events`, `allowed_ips`, `branch_filter`, `rate_limit`, `max_body_size` and
+> the secret — keep the value the process read at startup: the webhook handler is built from
+> them once. A reload that changes one applies it nowhere, so BlogFlow logs one WARN per
+> changed value, in the same shape as the server fields: `sync.strategy change ignored until
+> restart`, or `sync.webhook.allowed_ips change ignored until restart` when both the running and
+> the reloaded strategy are webhook. If the reloaded configuration names another strategy, only
+> the `sync.strategy` line appears, and the old webhook settings stay in force. The `allowed_ips` and secret lines carry no values — neither entries nor
+> counts, and no value, length or digest for the secret — because an entry can be one person's
+> address. A different spelling of the same list (`10.0.0.1` and `10.0.0.1/32`, order, host
+> bits, duplicates, spaces, `nil` against `[]`), another order of the same events or a repeat,
+> and `max_body_size: 0` against the 1 MiB default are not changes. The WARN only appears when
+> a reload actually happens, so its absence proves nothing: restart after every change.
+
 > **Restart-scoped sync fields.** `sync.repo`, `sync.branch` and `sync.allow_insecure_repo` are validated through the ordinary reload path, and the handlers do pick up new values, but the sync path captures the target at startup: the bootstrap clone in `cmd/blogflow/bootstrap.go` and the strategy's pull target are fixed for the life of the process. A reload that changes `sync.repo` or `sync.branch` logs `sync.repo change ignored until restart` (or the `sync.branch` twin) once per distinct configured value, and only when a restart would actually apply the change — a value supplied by `--content-repo` or `--content-branch` still wins after a restart, so a differing file value is not reported. While the process is still pulling an unencrypted or local repository, every successful reload also logs the `insecure content repository` WARN, keyed on the running target and not on the reloaded opt-in, because the opt-in cannot take effect until a restart either. Dropping the opt-in while `site.yaml` still names an unencrypted repository makes the reload fail validation: the old configuration stays active and `config reload failed` is logged. Treat all three as restart-scoped, like `search.enabled` (`001-full-text-search.md`), and never document a restart as optional for them. Tracking: #379.
 
-> **Reload debounce contract**: `internal/gitops` must debounce file-change events to ≤ 1/second. Additionally, the config loader enforces a minimum reload interval of 100ms as self-protection. Reload requests within this window are coalesced — only the last one takes effect. This prevents reload flooding from rapid fsnotify events or misconfigured watchers.
+> **Reload rate contract**: the active sync strategy decides when the configuration is read again, and the loader adds no interval of its own. The watch strategy waits for 500 ms without a further change; the poll strategy reloads at most once per `sync.poll_interval`, and only when the content changed; the webhook strategy reloads on its worker when a pull changed content or an earlier attempt failed, with pull starts at least 10 s apart, and without a puller once per accepted delivery, bounded by `sync.webhook.rate_limit` per client address; the sidecar strategy has its own contract (`overlay-filesystem.md`). The loader serialises reloads, so two callers cannot parse and swap at once, but it does not merge them: each call that arrives is served in turn.
 
 ### 2.7 Content Integrity & Isolation
 
@@ -656,6 +676,8 @@ If any pattern is detected, config loading fails with a `SecretInYAMLError` dire
 | 33 | Webhook path that the public listener answers with 404 | `sync.webhook.path: /metrics` (or `/metrics/`, `//metrics`, `/%6Detrics`) with `sync.strategy: webhook` | Refused whatever `metrics_public` is: `sync.webhook.path: must not be /metrics, which is reserved for metrics; use another path, for example /api/webhook, and change the webhook URL at your Git provider too`. `/metrics-hook`, `/metrics/hook` and `/api/metrics` load; so does `/metrics` with `sync.strategy: watch` |
 | 34 | Request ID and trace headers from an unlisted peer | A peer outside server.trusted_proxy_cidrs sends X-Request-Id, traceparent, tracestate and baggage | None of the sent values reaches a handler. The response, the access log and the request header carry one new UUID v4. The span is a new root with no parent and no link, and the request context holds no baggage |
 | 35 | Trusted proxies changed on reload | site.yaml changes server.trusted_proxy_cidrs | Reload succeeds and Get() returns the new list, but the process keeps trusting the startup list, including a proxy that was removed. One WARN: server.trusted_proxy_cidrs change ignored until restart. A different spelling of the same list (10.0.0.1 and 10.0.0.1/32, order, duplicates) does not warn |
+| 36 | Webhook settings changed on reload | `site.yaml` changes `sync.strategy` or, with the webhook strategy running, any value under `sync.webhook` (path, allowed_events, allowed_ips, branch_filter, rate_limit, max_body_size) | Reload succeeds and Get() returns the new values, but the running webhook handler keeps the ones it was built from. One WARN per changed value, once until the value changes again, and again after a value returns to the running one and changes away again: `sync.strategy change ignored until restart`, `sync.webhook.allowed_ips change ignored until restart` with no fields, and the twins for the other keys with `running_webhook_…` and `config_webhook_…`. The webhook rows appear only while both the running and the reloaded strategy are webhook; a reloaded configuration that names another strategy gives only the sync.strategy line, and the old webhook settings stay in force. Another spelling of the same address list, another order of the same events, a repeated event and `max_body_size: 0` against 1048576 do not warn |
+| 37 | Secret file rotated while running | `BLOGFLOW_WEBHOOK_SECRET_FILE` names a file whose contents were replaced | Reload succeeds and Get() returns the new secret, but the running handler keeps the old one: deliveries signed with the old secret are still `200` and deliveries signed with the new one are `401` until the process restarts. One WARN: `sync.webhook.secret change ignored until restart`, with no value, length or digest. A file that is missing, unreadable or shorter than 32 bytes after trimming fails the whole reload (`config reload failed`), the running configuration and secret stay, and no drift row fires |
 
 ### 3.3 Integration Test Boundaries
 
@@ -688,12 +710,12 @@ If any pattern is detected, config loading fails with a `SecretInYAMLError` dire
 
 ### 4.1 Expected Load Profile
 
-Configuration loading is an infrequent, cold-path operation. It happens once at startup and occasionally on file-change reloads. It is **not** on the hot path for HTTP request serving.
+Configuration loading is an infrequent, cold-path operation. It happens once at startup and again as the first part of each content reload. It is **not** on the hot path for HTTP request serving, except in one shape: a webhook install without a puller reloads, and so re-reads the configuration, on the request goroutine of an accepted delivery.
 
 | Operation | Frequency | Duration Budget |
 |-----------|-----------|----------------|
 | Startup load | Once per process start | ≤ 50 ms |
-| Reload (file change) | Rare (~1/hour for active blogs, less for most) | ≤ 50 ms |
+| Reload (per content reload) | Per strategy, see the reload rate contract in §2.6 | ≤ 50 ms |
 | `Get()` (hot path) | Every HTTP request (via subsystem) | ≤ 10 ns (atomic pointer load) |
 
 ### 4.2 Latency Targets
@@ -708,10 +730,10 @@ Configuration loading is an infrequent, cold-path operation. It happens once at 
 
 ### 4.3 Throughput Targets
 
-Config loading is not throughput-sensitive. The system loads config once at startup and reloads at most once per file-change event. Even under rapid git pushes, the reload rate is bounded by fsnotify debouncing (typically 100ms–1s).
+Config loading is not throughput-sensitive. The system loads config once at startup and reloads only when the active sync strategy does, which bounds it per strategy: a watched change waits for 500 ms of quiet, a poll at most once per interval, a webhook pull at least 10 s apart, and a webhook without a puller once per accepted delivery.
 
 - **Sustained**: Not applicable (not a throughput-driven component)
-- **Burst**: At most 1 reload/second (debounced by the file watcher)
+- **Burst**: Bounded by the strategy: with a puller at most one per pull that changed content or follows a failed attempt, pull starts at least 10 s apart; without one, one per accepted delivery, within `rate_limit` per address; 500 ms of quiet for the watch strategy
 - **`Get()` throughput**: Millions/sec — atomic pointer load, no contention
 
 ### 4.4 Scaling Strategy
@@ -762,7 +784,7 @@ The config system does not handle authentication or authorization. It is an inte
 |-------------|----------------|:-----------------:|:--------------------:|
 | `site.yaml` (user config) | Internal | N/A (filesystem) | N/A (local read) |
 | `defaults.yaml` (embedded) | Public | N/A (compiled in) | N/A (local read) |
-| `BLOGFLOW_WEBHOOK_SECRET` | Confidential | ✅ (K8s Secret / KMS) | N/A (env var, in-memory) |
+| `BLOGFLOW_WEBHOOK_SECRET` / `BLOGFLOW_WEBHOOK_SECRET_FILE` | Confidential | ✅ (K8s Secret / KMS) | N/A (env var or mounted file, in-memory) |
 | `BLOGFLOW_GIT_TOKEN` | Confidential | ✅ (K8s Secret / KMS) | N/A (env var, in-memory) |
 | Config struct (in-memory) | Internal | N/A (runtime memory) | N/A (not transmitted) |
 
