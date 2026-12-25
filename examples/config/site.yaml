@@ -132,7 +132,8 @@ sync:
     path: "/api/webhook"      # URL path for the webhook endpoint
     allowed_events:           # GitHub events to accept
       - push
-    # secret: (set via BLOGFLOW_WEBHOOK_SECRET env var, never here!)
+    # secret: (set via BLOGFLOW_WEBHOOK_SECRET, or the file that
+    #   BLOGFLOW_WEBHOOK_SECRET_FILE names — never here!)
     #   Must be >= 32 bytes. Used for HMAC-SHA256 signature validation.
     branch_filter: "main"     # Only process pushes to this branch
     rate_limit: 10            # Per client IP per minute (1–100): N rejected + N verified deliveries

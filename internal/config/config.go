@@ -219,7 +219,7 @@ type WebhookConfig struct {
 	// worked before. Slash variants and percent-encoded forms are refused too,
 	// because they reach the same route.
 	Path          string   `yaml:"path"`
-	Secret        string   `yaml:"-"` // never from YAML — env var only
+	Secret        string   `yaml:"-"` // never from YAML — env var or its _FILE variant
 	AllowedEvents []string `yaml:"allowed_events"`
 	AllowedIPs    []string `yaml:"allowed_ips"`
 	BranchFilter  string   `yaml:"branch_filter"`

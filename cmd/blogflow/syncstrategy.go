@@ -63,6 +63,7 @@ func buildSyncStrategy(
 			s.SetDirs(contentPath)
 		}
 	case *gitops.WebhookStrategy:
+		warnWebhookAllowlistWithoutProxy(cfg, logger)
 		if p := wirePullTarget(cfg, puller, branch, dest, contentPath, logger); p != nil {
 			s.SetPuller(p, cfg.Sync.Repo, branch, dest)
 		}
@@ -81,6 +82,20 @@ func buildSyncStrategy(
 	}
 
 	return strategy, nil
+}
+
+// webhookAllowlistHint is a hint: a direct connection is correct as it is.
+const webhookAllowlistHint = "correct if your Git provider connects to BlogFlow directly; behind a proxy, allowed_ips is compared with the proxy's address, so the list refuses every delivery or, if it contains that address, admits everyone who comes through the proxy. List the proxy in server.trusted_proxy_cidrs. If you cannot, put the proxy's address in allowed_ips and limit the webhook path at the proxy. See Client IP resolution in the deployment guide"
+
+// warnWebhookAllowlistWithoutProxy logs one WARN at startup when a webhook
+// allowlist is set and no proxy is trusted: behind a proxy the list then refuses
+// every delivery or admits everyone the proxy forwards.
+func warnWebhookAllowlistWithoutProxy(cfg *config.Config, logger *slog.Logger) {
+	if cfg.Sync.Strategy != "webhook" || len(cfg.Sync.Webhook.AllowedIPs) == 0 || len(cfg.Server.TrustedProxyCIDRs) > 0 {
+		return
+	}
+
+	logger.Warn("webhook allowed_ips without a trusted proxy", "hint", webhookAllowlistHint)
 }
 
 // wirePullTarget decides whether a strategy may pull. It returns the puller to

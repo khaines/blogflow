@@ -48,12 +48,13 @@ spec:
             {{- end }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
-          {{- /* NOTE: BlogFlow currently reads the webhook secret from the
-               BLOGFLOW_WEBHOOK_SECRET env var only (config field has yaml:"-").
-               Until the app supports file-based secrets, operators must set the
-               env var separately or patch the app. The file mount is the
-               recommended target state because env vars are visible in
-               /proc/<pid>/environ to any process sharing the pid namespace. */}}
+          {{- /* NOTE: the secret is passed in the environment because the chart
+               installs BlogFlow 0.1.0 unless you change image.tag (#422). That
+               version ignores BLOGFLOW_WEBHOOK_SECRET_FILE, which has worked
+               since v0.2.0. The volume below mounts the secret as a file, but
+               nothing reads it in this setup (#327). The variable can be read in
+               /proc/<pid>/environ, so this moves to the file when the image
+               moves. */}}
           {{- if or (eq .Values.sync.strategy "webhook") .Values.env $injectOps }}
           env:
             {{- if eq .Values.sync.strategy "webhook" }}
@@ -94,8 +95,9 @@ spec:
             - name: tmp
               mountPath: /tmp
             {{- if eq .Values.sync.strategy "webhook" }}
-            # Webhook secret mounted as a file — env vars are visible in
-            # /proc/<pid>/environ; file mounts are restricted by filesystem DAC.
+            # The webhook secret is mounted as a file for a later version, which
+            # reads BLOGFLOW_WEBHOOK_SECRET_FILE. The image this chart installs,
+            # 0.1.0, does not read this file (#422, #327).
             - name: webhook-secret
               mountPath: /etc/blogflow/secrets
               readOnly: true

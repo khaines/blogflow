@@ -47,9 +47,10 @@ func applyRepoOverride(cfg *config.Config, repo, branch string, logger *slog.Log
 // reloaded opt-in cannot take effect until a restart, so keying on it would go
 // silent in exactly the window where the process keeps pulling the old target.
 //
-// runningServer is what server.New read at startup — the listener timeouts, and
-// the two flags that decide which port serves what. It is passed in rather than
-// read back from the server so this package needs no accessor on it.
+// runningServer is what the process read at startup — the listener timeouts, the
+// port and health flags, the content security policy, the trusted proxies, and the
+// sync strategy with its webhook settings — passed in rather than read back, so
+// this package needs no accessor on it.
 func newReloadHandler(setConfig func(*config.Config), runningRepo, runningBranch, flagRepo, flagBranch string, runningServer startupServerConfig, logger *slog.Logger) func(*config.Config) {
 	if logger == nil {
 		logger = slog.Default()

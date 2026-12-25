@@ -477,6 +477,12 @@ env:
         key: BLOGFLOW_WEBHOOK_SECRET
 ```
 
+**The webhook secret can stay out of the environment.** Point
+`BLOGFLOW_WEBHOOK_SECRET_FILE` at the mounted file instead, with
+`defaultMode: 0400` and `fsGroup` set to BlogFlow's group, because the image runs
+as user 65532. The key is then not in `/proc/<pid>/environ`
+([Webhook secret](../deployment-guide.md#webhook-secret)).
+
 ### Recommendations
 
 - **Rotate secrets regularly** and redeploy pods to pick up new values.

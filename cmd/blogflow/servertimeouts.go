@@ -1,21 +1,40 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"log/slog"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/khaines/blogflow/internal/config"
 	"github.com/khaines/blogflow/internal/csp"
+	"github.com/khaines/blogflow/internal/gitops"
 	"github.com/khaines/blogflow/internal/server"
 )
 
-// startupServerConfig is the set of server.* values the running process read
-// once, at startup, and bound into its listeners and its route table: the three
-// timeouts (bound by server.New), which ports serve what (MetricsPublic), and
-// whether the health endpoints are private (PrivateHealth). It is a plain value
-// taken once, so no reload can change what the process does.
+// unlogged is a value warnStartupServerDrift compares but prints no fields for.
+type unlogged string
+
+// startupWebhookConfig is what the webhook handler was built from at startup.
+type startupWebhookConfig struct {
+	path          string
+	allowedIPs    unlogged
+	allowedEvents string // sorted, without duplicates, joined with ","
+	branchFilter  string
+	rateLimit     int
+	maxBodySize   int64
+	secret        unlogged
+}
+
+// startupServerConfig is the set of startup-scoped values the running process
+// read once, at startup, and bound into its listeners and its route table: the
+// three timeouts (bound by server.New), which ports serve what (MetricsPublic),
+// whether the health endpoints are private (PrivateHealth), the trusted proxies,
+// and the sync strategy with its webhook settings. No reload can change them.
 //
 // csp is the strict policy the process sends, composed once from the startup
 // configuration; server.csp.*, site.base_url and server.tls_terminated all feed
@@ -31,6 +50,8 @@ type startupServerConfig struct {
 	privateHealth  bool
 	csp            string
 	trustedProxies string
+	syncStrategy   string
+	webhook        startupWebhookConfig
 }
 
 // startupServerConfigFrom takes those values out of a loaded config.
@@ -42,21 +63,46 @@ func startupServerConfigFrom(cfg *config.Config) startupServerConfig {
 		metricsPublic:  cfg.Server.MetricsPublic,
 		privateHealth:  cfg.Server.PrivateHealth,
 		csp:            csp.Policy(cfg, csp.Strict),
-		trustedProxies: trustedProxiesFrom(cfg),
+		trustedProxies: canonicalNetworks(cfg.Server.TrustedProxyCIDRs),
+		syncStrategy:   cfg.Sync.Strategy,
+		webhook:        startupWebhookConfigFrom(cfg),
 	}
 }
 
-// trustedProxiesFrom renders the trusted-proxy list in the one form the server
-// enforces and logs, through the same resolver server.New builds. Comparing this
-// string means a different spelling of the same list — 10.0.0.1 and 10.0.0.1/32,
-// host bits, order, duplicates, surrounding spaces, nil versus [] — never reads
-// as a change. A list the resolver refuses falls back to the joined raw entries
-// instead of panicking; server.New refuses the same list a moment later.
-func trustedProxiesFrom(cfg *config.Config) string {
-	resolver, err := server.NewClientIPResolver(cfg.Server.TrustedProxyCIDRs)
-	if err != nil {
-		return strings.Join(cfg.Server.TrustedProxyCIDRs, ",")
+// startupWebhookConfigFrom takes those values out of a loaded config.
+func startupWebhookConfigFrom(cfg *config.Config) startupWebhookConfig {
+	w := cfg.Sync.Webhook
+	bodyLimit := w.MaxBodySize
+	if bodyLimit <= 0 {
+		bodyLimit = gitops.DefaultMaxPayloadSize // the same limit, written differently
 	}
+
+	digest := sha256.Sum256([]byte(w.Secret))           // never the key: a line must not print it
+	events := append([]string(nil), w.AllowedEvents...) // sorted on a copy, never in place
+	sort.Strings(events)
+
+	return startupWebhookConfig{
+		path:          w.Path,
+		allowedIPs:    unlogged(canonicalNetworks(w.AllowedIPs)),
+		allowedEvents: strings.Join(slices.Compact(events), ","),
+		branchFilter:  w.BranchFilter,
+		rateLimit:     w.RateLimit,
+		maxBodySize:   bodyLimit,
+		secret:        unlogged(hex.EncodeToString(digest[:])),
+	}
+}
+
+// canonicalNetworks renders an address list in the one form the server enforces,
+// so another spelling of the same list (10.0.0.1 and 10.0.0.1/32, host bits,
+// order, duplicates, spaces, nil versus []) is not a change. A list the resolver
+// refuses falls back to the joined raw entries; validation refuses such a list
+// wherever the list is enforced (allowed_ips only with the webhook strategy).
+func canonicalNetworks(list []string) string {
+	resolver, err := server.NewClientIPResolver(list)
+	if err != nil {
+		return strings.Join(list, ",")
+	}
+
 	return resolver.TrustedProxies()
 }
 
@@ -67,8 +113,9 @@ const cspDriftMessage = "Content-Security-Policy change ignored until restart �
 
 // warnStartupServerDrift reports that a hot reload changed a value the running
 // process cannot adopt: server.New copies the timeouts into both listeners and
-// builds the route table and the public-path guard once, at startup, and only a
-// restart applies a change.
+// builds the route table and the public-path guard once, at startup, and the sync
+// strategy is built from its settings once too, so only a restart applies a
+// change.
 //
 // It remembers only the last value reported for each field, so repeated reloads
 // of the same value log once. It forgets that value when the field returns to the
@@ -83,6 +130,11 @@ func warnStartupServerDrift(running startupServerConfig, logger *slog.Logger) fu
 		defer mu.Unlock()
 
 		next := startupServerConfigFrom(newCfg)
+
+		if running.syncStrategy != "webhook" || next.syncStrategy != "webhook" {
+			next.webhook = running.webhook
+		}
+
 		for _, f := range []struct {
 			name                string
 			message             string
@@ -97,6 +149,14 @@ func warnStartupServerDrift(running startupServerConfig, logger *slog.Logger) fu
 			// The policy has no server.* name of its own: it is composed from
 			// three server.csp lists, site.base_url and server.tls_terminated.
 			{"csp", cspDriftMessage, running.csp, next.csp},
+			{"strategy", "sync.strategy change ignored until restart — the sync strategy is fixed at startup", running.syncStrategy, next.syncStrategy},
+			{"webhook_path", "sync.webhook.path change ignored until restart — webhook settings are fixed at startup", running.webhook.path, next.webhook.path},
+			{"webhook_allowed_ips", "sync.webhook.allowed_ips change ignored until restart — the old list stays in force until then", running.webhook.allowedIPs, next.webhook.allowedIPs},
+			{"webhook_allowed_events", "sync.webhook.allowed_events change ignored until restart — webhook settings are fixed at startup", running.webhook.allowedEvents, next.webhook.allowedEvents},
+			{"webhook_branch_filter", "sync.webhook.branch_filter change ignored until restart — webhook settings are fixed at startup", running.webhook.branchFilter, next.webhook.branchFilter},
+			{"webhook_rate_limit", "sync.webhook.rate_limit change ignored until restart — webhook settings are fixed at startup", running.webhook.rateLimit, next.webhook.rateLimit},
+			{"webhook_max_body_size", "sync.webhook.max_body_size change ignored until restart — webhook settings are fixed at startup", running.webhook.maxBodySize, next.webhook.maxBodySize},
+			{"webhook_secret", "sync.webhook.secret change ignored until restart — the old secret stays valid until then, and deliveries signed with the new one are refused", running.webhook.secret, next.webhook.secret},
 		} {
 			if f.configured == f.running {
 				delete(reported, f.name)
@@ -106,10 +166,13 @@ func warnStartupServerDrift(running startupServerConfig, logger *slog.Logger) fu
 				continue
 			}
 			reported[f.name] = f.configured
-			logger.Warn(f.message,
-				"running_"+f.name, f.running,
-				"config_"+f.name, f.configured,
-			)
+
+			args := []any{"running_" + f.name, f.running, "config_" + f.name, f.configured}
+			if _, quiet := f.configured.(unlogged); quiet {
+				args = nil
+			}
+
+			logger.Warn(f.message, args...)
 		}
 	}
 }

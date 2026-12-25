@@ -67,7 +67,8 @@ sync:
     path: "/api/webhook"
     allowed_events:
       - push
-    # secret: Set via BLOGFLOW_WEBHOOK_SECRET env var (never in YAML files)
+    # secret: Set via BLOGFLOW_WEBHOOK_SECRET, or the file that
+    #   BLOGFLOW_WEBHOOK_SECRET_FILE names (never in YAML files)
     branch_filter: "main"
     # allowed_ips: list of IP addresses/CIDRs permitted to call the webhook endpoint
     # empty = no filtering (all IPs allowed)
