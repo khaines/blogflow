@@ -389,7 +389,10 @@ you want to change. Everything else falls through to the defaults.
 ### Level 3 — Separate Content and Theme Repos
 
 For teams, keep content and theme in separate Git repositories. Use git-sync
-sidecars or webhooks to deploy.
+sidecars or webhooks to deploy. With git-sync, BlogFlow follows new commits in the
+content repository only. If `--theme` goes through a git-sync link, restart BlogFlow
+after each commit in the theme repository. See
+[Pattern 2](deployment-guide.md#pattern-2-kubernetes--git-sync-sidecar).
 
 ```
 # Content repo (authors own this)
@@ -502,9 +505,11 @@ The cache exposes two invalidation methods:
 
 #### Current Behavior: Cache Is Flushed on Reload
 
-When a sync strategy triggers a content reload, `InvalidateAll()` is called
-automatically after the content index is rebuilt. This ensures that stale
-rendered HTML is never served after a content change.
+When a sync strategy triggers a content reload, `InvalidateAll()` is called automatically
+after the content index is rebuilt, so later requests get the new content. If a reload fails,
+the previous content stays online, including posts that you deleted. To check that a deleted
+post is offline, see
+[Removing a post](deployment-guide.md#removing-a-post).
 
 This means that after a content reload:
 

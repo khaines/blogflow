@@ -14,6 +14,12 @@ import (
 // ContentReloader is called when content changes are detected.
 type ContentReloader func() error
 
+// ContentRelinker points the content layer at the directory that the configured
+// content path leads to now. dir is the directory that the layer uses after the
+// call and changed reports whether it is a new one; on an error the layer keeps
+// its directory.
+type ContentRelinker func() (dir string, changed bool, err error)
+
 // Strategy defines the interface for content sync mechanisms.
 type Strategy interface {
 	// Start begins watching/listening for content changes.

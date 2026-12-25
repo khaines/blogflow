@@ -27,6 +27,13 @@ import (
 	"time"
 )
 
+// relinkBuiltHook is a test synchronization point in RelinkLayer, between
+// building the new value and installing it. It is nil in production.
+var relinkBuiltHook atomic.Pointer[relinkBuiltHookFunc]
+
+// relinkBuiltHookFunc is the type of relinkBuiltHook.
+type relinkBuiltHookFunc func()
+
 // negCacheShardCount spreads exact-LRU bookkeeping across independent locks.
 // Sixteen shards keeps hot-path contention low without making invalidation,
 // which is infrequent and locks all shards, unnecessarily expensive.
@@ -723,7 +730,7 @@ func (o *OverlayFS) InvalidateAll() {
 // directory layer, and clears the negative cache entries that the change can
 // make wrong. For a directory layer it returns an error and changes nothing:
 // the new fs.FS would not have the layer's rules for links, .git and the
-// reserved namespace. No method swaps a directory layer yet (#319).
+// reserved namespace. RelinkLayer is the way to change a directory layer.
 func (o *OverlayFS) ReplaceLayer(layerIndex int, newFS fs.FS) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -733,11 +740,18 @@ func (o *OverlayFS) ReplaceLayer(layerIndex int, newFS fs.FS) error {
 	}
 	if _, isDisk := o.layers[layerIndex].(*diskLayer); isDisk {
 		// A directory layer carries the rules for links, .git and the reserved
-		// namespace; a replacement fs.FS would not have them. Nothing swaps a
-		// directory layer yet (#319).
+		// namespace; a replacement fs.FS would not have them.
 		return fmt.Errorf("overlayfs: layer %d (%s) is a directory layer and cannot be replaced", layerIndex, o.layerNameLocked(layerIndex))
 	}
-	o.layers[layerIndex] = newFS
+	o.installLayerLocked(layerIndex, newFS)
+	return nil
+}
+
+// installLayerLocked makes next the value of the layer at index and clears the
+// negative cache entries that the change can make wrong. Callers hold the write
+// lock, so a reader sees the new value and the cleared cache together.
+func (o *OverlayFS) installLayerLocked(layerIndex int, next fs.FS) {
+	o.layers[layerIndex] = next
 
 	o.lockAllNegCacheShards()
 	defer o.unlockAllNegCacheShards()
@@ -756,7 +770,83 @@ func (o *OverlayFS) ReplaceLayer(layerIndex int, newFS fs.FS) error {
 		}
 	}
 	o.negCacheGen.Add(1)
-	return nil
+}
+
+// RelinkLayer points the named directory layer at the directory that its
+// configured path leads to now. dir is the directory that the layer uses after
+// the call, and changed reports whether it is a new one.
+//
+// Nothing changes if the path still leads to the same directory, or if the
+// first directory contains no full commit hash that is absent from the
+// configured path. Otherwise, another directory is accepted only if it differs
+// from the first one in exactly one path element: the last such hash, replaced
+// by another full commit hash. The first directory is the one that the path led
+// to when the layer was made, however many relinks came after it.
+//
+// The new layer has the same rules for links, .git and the reserved namespace.
+// The negative cache entries that the change can make wrong are cleared in the
+// same step.
+//
+// On an error the layer keeps its directory, and the other results have no
+// meaning. The error does not name the target. An unknown name and a layer that
+// is not a directory layer are errors.
+func (o *OverlayFS) RelinkLayer(name string) (dir string, changed bool, err error) {
+	o.mu.RLock()
+	index := -1
+	var current *diskLayer
+	for i, layer := range o.layers {
+		if o.layerNameLocked(i) == name {
+			index = i
+			current, _ = layer.(*diskLayer)
+			break
+		}
+	}
+	o.mu.RUnlock()
+	if index < 0 {
+		return "", false, fmt.Errorf("overlayfs: no layer named %q", name)
+	}
+	if current == nil {
+		return "", false, fmt.Errorf("overlayfs: layer %q is not a directory layer", name)
+	}
+
+	next, err := current.relink()
+	if err != nil {
+		return "", false, err
+	}
+	// A test acts between building the value and installing it; nothing in
+	// production sets this.
+	if hook := relinkBuiltHook.Load(); hook != nil {
+		(*hook)()
+	}
+	if next == current {
+		return current.dir, false, nil
+	}
+
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if index >= len(o.layers) || o.layers[index] != fs.FS(current) {
+		return "", false, errRelinkRace
+	}
+	o.installLayerLocked(index, next)
+	return next.dir, true, nil
+}
+
+// LayerDir returns the directory that the named directory layer serves, and ""
+// for an unknown name or a layer that is not a directory layer. It is the
+// directory that a scan of the layer reads, without resolving anything again.
+func (o *OverlayFS) LayerDir(name string) string {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	for i, layer := range o.layers {
+		if o.layerNameLocked(i) != name {
+			continue
+		}
+		if disk, ok := layer.(*diskLayer); ok {
+			return disk.dir
+		}
+		return ""
+	}
+	return ""
 }
 
 // LayerCount returns the number of active layers.

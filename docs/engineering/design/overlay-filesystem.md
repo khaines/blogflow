@@ -19,7 +19,7 @@ The Overlay Filesystem is BlogFlow's core file resolution abstraction. It implem
 - **Union directory listing** — merges directory entries from all layers, with higher layers winning on name collisions
 - **Standard `io/fs.FS` compatibility** — any Go code expecting `fs.FS`, `fs.ReadFileFS`, `fs.ReadDirFS`, or `fs.StatFS` works without modification
 - **Progressive customization** — the binary ships with complete defaults; users override any file by placing it in an external directory
-- **Hot-reload readiness** — changed files inside a directory layer are picked up without a restart (§2.4 says when). A layer cannot be pointed at another path at runtime (#319)
+- **Hot-reload readiness** — changed files inside a directory layer are picked up without a restart (§2.4 says when). The content layer can also follow git-sync's link to a new checkout (§5.4)
 - **Zero-config operation** — with no external files, the embedded defaults layer provides a fully functional blog
 
 ### 1.3 Why It Is Important
@@ -241,7 +241,7 @@ close at shutdown.
 Not every request looks in every layer. When a lower layer answers a name, the negative
 cache remembers it, and later lookups of that name skip the layers above. So a file that is
 added to a higher layer, also by replacing its directory, stays hidden behind the lower
-layer's file until a content reload or a restart. Other files under `/static/` follow a
+layer's file until a content reload, a relink or a restart. Other files under `/static/` follow a
 change at the next request. Posts, pages, the feed, the search and the templates change
 after a reload or a restart, and a CDN can keep its copy until it is purged.
 
@@ -250,9 +250,13 @@ without a link. If that path, or a parent of it, has become a link, the layer se
 that is looked up in it, and lower layers do not answer instead. The exception is a link that
 leaves the path without a target. The layer directory is then missing, and lower layers
 answer, as they do after it is deleted. A name that a lower layer has already answered keeps
-that answer until a content reload. A restart resolves the path again. The configured path may be a link from the start, as with git-sync (§5.4). The
-rules for links, `.git` and the reserved namespace belong to this value, so a layer cannot
-be separated from them.
+that answer until a content reload or a relink. The rules for links, `.git` and the reserved
+namespace belong to this value, so a layer cannot be separated from them.
+
+The configured path may go through a link from the start. The layer then uses the directory
+that the link led to when the layer was made. Two things give it another directory: a restart,
+and a relink with `RelinkLayer`. BlogFlow relinks only the content layer, and only with the
+`sidecar` strategy. §5.4 says which directories a relink accepts.
 
 ### 2.5 API Surface
 
@@ -309,11 +313,36 @@ func (o *OverlayFS) InvalidateAll()
 // directory layer, and clears the negative cache entries that the change can
 // make wrong. For a directory layer it returns an error and changes nothing:
 // the new fs.FS would not have the layer's rules for links, .git and the
-// reserved namespace. No method swaps a directory layer yet (#319).
+// reserved namespace. RelinkLayer is the way to change a directory layer.
 func (o *OverlayFS) ReplaceLayer(layerIndex int, newFS fs.FS) error
+
+// RelinkLayer points the named directory layer at the directory that its
+// configured path leads to now. dir is the directory that the layer uses after
+// the call, and changed reports whether it is a new one.
+//
+// Nothing changes if the path still leads to the same directory, or if the
+// first directory contains no full commit hash that is absent from the
+// configured path. Otherwise, another directory is accepted only if it differs
+// from the first one in exactly one path element: the last such hash, replaced
+// by another full commit hash. The first directory is the one that the path led
+// to when the layer was made, however many relinks came after it.
+//
+// The new layer has the same rules for links, .git and the reserved namespace.
+// The negative cache entries that the change can make wrong are cleared in the
+// same step.
+//
+// On an error the layer keeps its directory, and the other results have no
+// meaning. The error does not name the target. An unknown name and a layer that
+// is not a directory layer are errors.
+func (o *OverlayFS) RelinkLayer(name string) (dir string, changed bool, err error)
 
 // LayerCount returns the number of active layers.
 func (o *OverlayFS) LayerCount() int
+
+// LayerDir returns the directory that the named directory layer serves, and ""
+// for an unknown name or a layer that is not a directory layer. A switch of the
+// link changes it only at a relink.
+func (o *OverlayFS) LayerDir(name string) string
 
 // resolveInfo is internal — exposed only via tracing span attributes
 // and debug logging. Must NOT appear in HTTP responses or
@@ -431,7 +460,7 @@ Error classification:
 | `embed` (stdlib) | Library | In-process | N/A (compile-time, always available) |
 | `os` (stdlib) | Library | Filesystem I/O | Return `fs.ErrNotExist` or wrapped OS error |
 | `sync` (stdlib) | Library | In-process | N/A (concurrency primitives) |
-| `internal/gitops` | Internal | Layer invalidation callback | If watcher fails, negative cache may serve stale misses until explicit invalidation or process restart. Risk bounded by watcher reliability and maxNegCacheEntries limit. |
+| `internal/gitops` | Internal | Layer invalidation and relink callbacks | If the watcher fails, the negative cache may serve stale misses until explicit invalidation or process restart. Risk bounded by watcher reliability and maxNegCacheEntries limit. If a relink fails, the layer keeps its directory and `internal/gitops` tries again (§5.4). |
 | `fsnotify` | Library | In-process (via `internal/gitops`) | Retry watch; degrade to polling or serve stale |
 
 ### 2.7 Content Integrity & Isolation
@@ -442,7 +471,7 @@ Error classification:
 - The overlay calls `fs.ValidPath()` before any layer access. It rejects absolute paths and `..`.
 - A relative link is followed while it stays inside the layer. A link that climbs above the layer directory is refused, even if it comes back into it.
 - An absolute link is followed only if its target starts with the path of its own layer: as configured, with links resolved, or as configured but without `//`, `.` and `..` if that still leads to the same directory. The rest of the target is walked from the layer root under the same rules. Any other absolute link is refused.
-- `NewFromPaths` resolves links in each base path once, when the layer is made.
+- `NewFromPaths` resolves links in each base path once, when the layer is made. The content path is resolved again when git-sync's link is followed (§5.4).
 - BlogFlow must be able to read and enter the layer directory and every directory on the way to a file. Listing a directory also reads the metadata of each entry, so a directory that can be read but not entered fails as a whole.
 - A layer that is not a directory layer (`embed.FS`, or any `fs.FS` passed to `NewOverlayFS`) is served as given. The overlay refuses `.git` and reserved names in the requested path, but it cannot check links there.
 
@@ -578,6 +607,9 @@ listed in §6.4.
 | 32 | Kubernetes atomic-writer mount | A ConfigMap or Secret mounted at the theme root, at `static/` or at `static/css/`; `GET /static/css/main.css` | The file. Exactly one `..<timestamp>` element may be dropped from the resolved path if that gives back the requested name; `..data` is never exempt, and a real directory named `..data` stays refused |
 | 33 | Static homepage that is or goes through a hidden link | `site.homepage: "static:docs/index.html"`, `docs/index.html -> ../.env` | The post list, one WARN `static homepage refused` per content reload, and nothing cached; a homepage file the server may not read is not reported as refused, because the errno tells the two apart |
 | 34 | Link to a public name elsewhere in the layer | Content repo commits `static/media -> ../media`; `GET /static/media/images/hero.png` | The file. The rule is about names and hidden elements, not about a subtree; a public-named backup file such as `static/backup.sql` is served too (#416) |
+| 39 | Content link switched to another checkout | `current` goes from `.worktrees/<commit A>` to `.worktrees/<commit B>`, then `RelinkLayer("content")` | The next lookup reads checkout B, also for a name that was missing in A. Links that lead out, `.git` and the reserved namespace are refused as before |
+| 40 | Content link switched to a target that is not accepted | The link names a directory outside the rule in §5.4, a file, or nothing | `RelinkLayer` returns an error that does not name the target. The layer keeps its directory |
+| 41 | Lookup during a relink | A lookup took the layer before the relink, and the old checkout is deleted before it opens the directory | A lower layer may answer this one lookup. The next lookup reads the new checkout. A file that was already open stays readable |
 
 ### 3.3 Integration Test Boundaries
 
@@ -729,7 +761,7 @@ No data handled by the overlay FS is classified as confidential or restricted. C
 |-------|---------------|-----------------|
 | `fs.ValidPath(name)` | Go stdlib — rejects empty, absolute, `..`, backslash, null bytes, trailing slash | Path traversal, null byte injection |
 | Walk and `os.Root` confinement | Each path element is checked and opened inside the directory that holds it (§2.7) | Directory escape, also by a link swapped in during a read |
-| `filepath.EvalSymlinks` on base paths | Links in the base path are resolved when the layer is made | A base path that is itself a link |
+| `filepath.EvalSymlinks` on base paths | Links in the base path are resolved when the layer is made, and for the content layer again at a relink, which accepts only another checkout (§5.4) | A base path that is itself a link, and a link that is switched to another place |
 | Non-interpretation of file content | Overlay returns raw bytes; parsing is the caller's responsibility | Injection via file content |
 | VCS metadata exclusion | Any requested path with a `.git` element (case-insensitive) is refused by name before layer lookup; on directory layers, a link that leads to or through a `.git` element is also refused. Both return `fs.ErrPermission` from `Open`/`ReadFile`/`Stat`/`ReadDir`; `.git` is omitted from merged listings and from directory handles returned by `Open` on every layer | Publishing `.git/config` (which can hold the remote URL and credentials) through a committed symlink |
 | Reserved namespace exclusion | Any requested path with an element starting with `.blogflow-` (case-insensitive) is refused by name before layer lookup, through the same predicate and at the same sites as `.git` (`Open`, `ReadFile`, `Stat`, `ReadDir`, `Resolve`); on directory layers a link that leads to or through it is refused too. Reserved names are omitted from merged listings and from directory handles. `ReservedPrefix` is exported by this package so the owner of the namespace cannot drift from it | Publishing a parked checkout's files — content deleted upstream for a takedown or an erasure — through a latent route that serves the content root, or through a committed symlink |
@@ -753,8 +785,14 @@ No data handled by the overlay FS is classified as confidential or restricted. C
 
 **TOCTOU mitigation**: Callers should prefer `Open()`-then-`Stat()` on the returned file handle (atomic, single layer resolution) over `Stat()`-then-`Open()` (two-phase, may resolve from different layers during concurrent invalidation). The API provides `OpenFile(name string) (fs.File, fs.FileInfo, error)` as a convenience that returns both atomically.
 
-**Git-sync symlink swap:**
-- git-sync updates content by atomically switching a link, for example `/data/content` from `/data/content-rev1` to `/data/content-rev2`. The layer resolved that link when it was made, so a switched link has no effect until BlogFlow restarts. If git-sync then removes the old directory, the layer has no files and the lower layers answer. `InvalidateLayer` does not change this, and `ReplaceLayer` refuses a directory layer. #319 tracks following the link.
+**Git-sync link switch:**
+- git-sync publishes a commit by switching a link, for example `/data/content/current` from `.worktrees/<old commit>` to `.worktrees/<new commit>`. With the `sidecar` strategy and `--content` at that link, BlogFlow checks the link once a second and follows a switch without a restart.
+- **What is followed.** The new directory may differ from the directory at startup in exactly one path element, where one full commit hash replaces another. The replaced hash is the last one in the startup directory that is not written in `--content`. If there is none, no switch is followed until a restart, and BlogFlow logs a warning at startup if the path goes through a link. A directory behind the link, such as `/data/content/current/docs`, is followed too. Every switch is compared with the directory at startup, so a series of switches cannot lead anywhere else. Every other target is refused.
+- **What is trusted.** The directory at startup is accepted as it is and is not checked against this rule (§6.4, item 13). A restart therefore accepts whatever the link names at that moment.
+- **What a switch replaces.** The whole layer changes in one step and keeps its rules (§2.7). Names that a lower layer answered before are looked up again. Then BlogFlow reloads the content.
+- **When a switch cannot be followed.** The layer keeps its directory, and nothing is reloaded. Pages, the feed and the search keep the previous content. If git-sync has deleted that directory, lower layers answer for `/static/`, or the answer is 404. BlogFlow keeps trying and reloads once the link is good again. If the link was followed but the reload fails, pages, the feed and the search also keep the previous content, including posts that the new commit removed, while `/static/` already comes from the new checkout. BlogFlow tries the reload again.
+- **What is not atomic.** Until BlogFlow has seen a switch, `/static/` comes from the previous checkout, or from lower layers if that checkout is deleted. If the link switches again during a reload, the published content can be mixed or incomplete until the next check reloads it. A lookup that is running during a relink can still get its answer from the previous checkout or from a lower layer. That answer is not remembered.
+- `InvalidateLayer` does not change which directory a layer uses, and `ReplaceLayer` refuses a directory layer.
 
 ---
 
@@ -798,7 +836,7 @@ graph LR
 |-------------|----------------|------------|
 | Malicious content author | Content layer files (markdown, front matter) | Inject XSS via markdown, overwrite templates, escalate access |
 | Compromised theme repo | Theme layer files (templates, CSS, JS) | Inject malicious JavaScript via template control, deface site, bypass CSP headers, exfiltrate visitor data. Note: html/template auto-escaping does NOT protect here — the attacker controls the template itself. |
-| Compromised git-sync sidecar | Symlink swap mechanism | Replace content root, inject arbitrary files |
+| Compromised git-sync sidecar | The files in its checkout, and the link that names the checkout | Publish content of its choice, or point the content layer at another directory that BlogFlow can read |
 | Path traversal attacker | Any `Open`/`ReadFile`/`Stat` call with crafted path | Read files outside overlay boundary (e.g., `/etc/passwd`, env vars) |
 | Denial-of-service | Thousands of requests for nonexistent paths | Exhaust filesystem I/O with stat storms |
 | User-authored symlink in content/theme git repo | Content/theme layer files (symlinks) | Escape overlay root to read credentials, secrets, or system files; or point *within* the root at `.git/config` to publish the remote URL and any credentials in it |
@@ -811,7 +849,7 @@ graph LR
 | **S**poofing | ❌ | Overlay FS has no identity/auth — not applicable | N/A |
 | **T**ampering | ✅ | Attacker modifies files in a disk layer to alter rendered output (e.g., inject `<script>` in a template) | Templates from user-controlled layers (theme, content) are treated as semi-trusted input. `html/template` auto-escaping protects data values injected INTO templates but does NOT protect against a malicious template itself. Actual mitigations: (a) operator controls which theme repo is mounted, (b) git commit signing recommended for theme repos (REQ-OFS-009), (c) template function allowlist — only safe functions registered (no functions returning `template.HTML`, `template.JS`, or `template.URL` types), (d) monitoring for unexpected template changes. |
 | **R**epudiation | ✅ | Attacker modifies content and denies responsibility | Git history provides audit trail. Overlay FS logs layer resolution at DEBUG level. |
-| **I**nformation Disclosure | ✅ | Path traversal escapes overlay root to read sensitive files (`/etc/passwd`, secrets mount); in-root symlink to `.git/config` publishes the git remote URL | `fs.ValidPath()` + the walk and `os.Root` confinement (§2.7) + `filepath.EvalSymlinks` on the base paths at construction. VCS metadata exclusion (§5.3) refuses any path that leads to or through `.git`. Templates never served raw — only rendered output. |
+| **I**nformation Disclosure | ✅ | Path traversal escapes overlay root to read sensitive files (`/etc/passwd`, secrets mount); in-root symlink to `.git/config` publishes the git remote URL | `fs.ValidPath()` + the walk and `os.Root` confinement (§2.7) + `filepath.EvalSymlinks` on the base paths at construction. When BlogFlow follows git-sync's link, it resolves the content path again and checks the target before it uses it (§5.4). VCS metadata exclusion (§5.3) refuses any path that leads to or through `.git`. Templates never served raw — only rendered output. |
 | **D**enial of Service | ✅ | Flood of requests for nonexistent paths causes a storm of lookups across all 4 layers | The limits in §2.7 bound the cost of one lookup. A name that no layer has is not cached, so each request for it goes through every layer. Rendered HTML cache absorbs repeated page hits. BlogFlow limits the request rate only for the webhook; a proxy must do it for pages and `/static/`. |
 | **E**levation of Privilege | ✅ | Attacker places a file in a higher-priority layer to shadow a safe default (e.g., override `base.html` to remove CSP headers) | Layer priority is explicit and documented. **Namespace partitioning**: the config loader reads ONLY from the config and defaults layers (bypassing theme and content layers). This prevents content repo authors from shadowing operator config. Template and content resolution uses all layers. Operators control which directories are mounted. Monitoring alerts on unexpected theme/config changes. |
 
@@ -827,7 +865,7 @@ graph LR
 | In-root symlink to `.git` | VCS metadata exclusion on every directory layer (§5.3), checked at every element before it is opened | **Low**: the rule is about names. A hard link to a `.git` file, or a renamed `.git`, is not recognized. Both need write access to the volume |
 | In-root symlink to a hidden file under `/static/` | `PublicSub` refuses a resolved path with a dot-prefixed element, except one Kubernetes atomic-writer timestamp directory (§2.7) | **Low** — a dotfile, a `.git` file, an editor swap file and a listing are unreachable, but a *public-named* file of any type is still served: `static/backup.sql`, `static/server.pem` and `static/id_rsa` are one URL away from disclosure, and only a file-type policy closes that (#416). A link to another public name in the layer is published on purpose (scenario 34) |
 | Tree changes during a read | After each open, the name must still lead directly to the opened object; four attempts, then an error | **Low**: see "What remains open" below |
-| git-sync compromise | Out of scope for overlay FS; mitigated by K8s RBAC and pod security | **Accepted** — if the sidecar is compromised, it can write arbitrary files to the volume. Overlay FS cannot prevent this; defense is at the cluster level. |
+| git-sync compromise | While BlogFlow runs, the content layer follows git-sync's link only from one checkout to another in the same place (§5.4). Pod security and RBAC limit what else git-sync can reach | **Accepted**: git-sync decides what the site publishes. It can write any file into its checkout, and it can choose the first target of the link (item 13 below) |
 
 **What remains open:**
 
@@ -843,6 +881,7 @@ graph LR
 10. **Unconfined layers.** A plain `os.DirFS` passed to `NewOverlayFS` gets the requested-name rule only. BlogFlow does not do this.
 11. **Public names of any file type** are still served (#416).
 12. **A directory that is replaced during a read.** A name in it can look missing for a moment, and a lower layer then answers. If one does, that answer stays until the next content reload.
+13. **The first target of the link.** When BlogFlow starts, the content layer accepts the directory that the configured path leads to. Someone who can write to the volume can point the link at another directory and wait for a restart. Mount only what BlogFlow needs into its container.
 
 ---
 
@@ -864,6 +903,8 @@ DEBUG-level logs are sampled at 1% in production (configurable via `BLOGFLOW_OVE
 
 All log entries include `component="overlayfs"` for filtering. Path traversal warnings include the request context (`request_id`, `remote_addr`) when available.
 
+The overlay does not log a relink. The `sidecar` strategy in `internal/gitops` logs a switch after its content is published, and each reason why it could not follow or publish one. These lines name the configured path. The line at startup and the line for a published switch also name the commit hash. They never name a refused target.
+
 ### 7.2 Metrics & Dashboards
 
 | Metric | Type | Labels | Description |
@@ -884,6 +925,8 @@ All log entries include `component="overlayfs"` for filtering. Path traversal wa
 - Resolve latency heatmap (p50/p95/p99)
 - Path rejection rate (security anomaly detection)
 - Negative cache hit ratio (efficiency indicator)
+
+Failed relinks and the reloads of the `sidecar` strategy are counted by `internal/gitops` in `blogflow_sync_reload_total`. The [deployment guide](../../deployment-guide.md) explains its outcomes.
 
 ### 7.3 Distributed Tracing
 
@@ -920,7 +963,7 @@ The overlay FS is a foundational library component — it is not deployed indepe
 1. **Phase 1 — Library implementation**: Implement `OverlayFS` with full test coverage. Merge to `main` via PR.
 2. **Phase 2 — Integration**: Wire overlay FS into config loader, theme engine, and content pipeline. Each integration is a separate PR. Pre-condition: embed.FS defaults directory must contain at minimum one template and one config default before Phase 2 integration PRs are merged.
 3. **Phase 3 — Default theme**: Populate `defaults/` with the embedded default theme and config. Verify the binary works with zero external files.
-4. **Phase 4 — Hot-reload**: Follow a git-sync link switch (#319) and add `InvalidateLayer` integration with fsnotify for in-place file edits.
+4. **Phase 4 — Hot-reload**: The content layer follows a git-sync link switch (§5.4). Still open: `InvalidateLayer` integration with fsnotify for in-place file edits.
 
 Since this is a library, there is no canary or blue-green deployment. Quality is ensured by test coverage, benchmarks, and integration testing in the CI pipeline.
 
@@ -940,7 +983,7 @@ Since this is a library, there is no canary or blue-green deployment. Quality is
 | Negative cache goes stale (file added to upper layer but cache says "not there") | Medium | Low | Invalidation signal from file watcher clears cache; cache bounded by maxNegCacheEntries (default 100K) |
 | `embed.FS` path prefix mismatch (e.g., `defaults/templates/` vs. `templates/`) | Low | High | Impact: High — all template rendering fails; blog is completely inoperable until binary is redeployed with corrected prefix. No graceful degradation possible. The `fs.Sub()` call is a critical correctness requirement covered by unit tests. |
 | ReadDir union merge is O(N×M) for N layers × M entries | Low | Low | Typical blogs have < 50 templates and < 1000 content files; merge is fast |
-| Disk full on content PVC | Medium | High | PVC capacity alert at 80%; git-sync --max-sync-failures with alerting |
+| Disk full on content PVC | Medium | High | PVC capacity alert at 80%; alert on failed syncs in git-sync's own metrics (`git_sync_count_total{status="error"}`) |
 | Inode exhaustion on ext4 PVC | Low | High | Monitor node_filesystem_files_free; document inode density requirements in deployment guide |
 | NFS latency spike (EFS/Filestore) | Medium | Medium | Recommend local-disk PVC for production; add NFS caveat to §4.2 latency targets; negative cache critical for NFS environments |
 

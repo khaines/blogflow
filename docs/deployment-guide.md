@@ -152,18 +152,26 @@ graph LR
 
     subgraph Pod ["☸ Kubernetes Pod"]
         GS["git-sync<br/>sidecar"]:::external -- "symlink swap" --> Vol[("Shared Volume<br/>/data/content")]:::storage
-        Vol -- "fsnotify<br/>detects swap" --> BF["BlogFlow<br/>(sidecar mode)"]:::primary
+        Vol -- "checks the link<br/>every second" --> BF["BlogFlow<br/>(sidecar mode)"]:::primary
     end
 
     BF --> Svc["K8s Service<br/>:8080"]:::muted
 ```
 
-**How it works:** The [git-sync](https://github.com/kubernetes/git-sync)
-sidecar container polls the git remote on a configurable interval (default
-60 s). When new commits are found, it clones them into a new directory and
-atomically swaps a symlink to point at the new content. BlogFlow's `sidecar`
-strategy watches `/data/content` with fsnotify and detects the symlink
-Create/Remove/Rename events, then triggers a debounced content reload.
+**How it works:** [git-sync](https://github.com/kubernetes/git-sync) runs beside
+BlogFlow and checks the git remote at a fixed interval, every 60 seconds in the
+configuration below. It puts each new commit into a new directory, called a checkout. Then it points a
+symbolic link, `/data/content/current`, at that directory. You pass this link to
+BlogFlow with `--content`. The `sidecar` strategy checks every second where the link
+leads. When it leads to a new commit, BlogFlow reads the posts, pages, static files and
+templates from there. You do not need to restart it.
+
+This needs a BlogFlow version after 0.5.0 and all the settings in
+[Key Sidecar Excerpt](#key-sidecar-excerpt). Do not use these settings with 0.5.0 or
+older. After a push, those versions show an empty site, or they keep showing the old
+content, including posts that you removed, until you restart them. If you have to go back
+to one of those versions, follow "Before every rollback" in
+[Repository URL rules](#repository-url-rules).
 
 **Why choose this pattern:**
 - No inbound webhook needed — ideal for restricted networks or air-gapped clusters
@@ -173,49 +181,227 @@ Create/Remove/Rename events, then triggers a debounced content reload.
 
 ### Quick Start
 
-Production-ready manifests (Deployment, Service, ConfigMap, Namespace) are in
-[`examples/k8s/sidecar/`](../examples/k8s/sidecar/). Deploy with Kustomize:
+The example manifests (Deployment, Service, ConfigMap, Namespace) are in
+[`examples/k8s/sidecar/`](../examples/k8s/sidecar/).
 
-```bash
-kubectl apply -k examples/k8s/sidecar/
-```
+> **The example and the Helm chart do not show your repository yet.** They start
+> BlogFlow without `--content` and install version 0.1.0, so the site shows only
+> BlogFlow's built-in pages
+> ([#387](https://github.com/khaines/blogflow/issues/387),
+> [#383](https://github.com/khaines/blogflow/issues/383),
+> [#422](https://github.com/khaines/blogflow/issues/422)). Change the example as
+> described here.
 
-> **Tip:** Edit the `--repo` arg in `deployment.yaml` and create a
-> `blogflow-git-credentials` Secret before applying. See the manifests for
-> full details.
+1. Copy the directory `examples/k8s/sidecar/`.
+2. In `deployment.yaml`, change the pod to match the
+   [excerpt below](#key-sidecar-excerpt). Keep the ports, the resource
+   limits, the other probes and the other volumes. In `readinessProbe`, change the path to
+   `/readyz?strict=true`, so that a pod without posts gets no visitors.
+3. In `configmap.yaml`, replace the whole `site.yaml` with the one under
+   [Config](#config-siteyaml-1). BlogFlow does not start with the `theme.path` of the
+   example.
+4. Apply your copy:
+
+   ```bash
+   kubectl apply -k ./your-copy/
+   ```
+
+5. For a private repository, create the secret as described under
+   [Authentication setup](#authentication-setup). The pod waits until the secret exists.
 
 ### Key Sidecar Excerpt
 
-The critical piece is the git-sync sidecar container definition (see
-[`examples/k8s/sidecar/deployment.yaml`](../examples/k8s/sidecar/deployment.yaml)
-for the full Deployment):
+This is the part of the pod that matters for the sync. Use all of it together.
 
 ```yaml
-        # --- git-sync sidecar container ---
-        - name: git-sync
-          image: registry.k8s.io/git-sync/git-sync:v4.4.0
-          args:
-            - --repo=https://github.com/your-org/blog-content.git
-            - --ref=main
-            - --root=/data/content
-            - --period=60s
-            - --link=current
-          env:
-            - name: GITSYNC_USERNAME
-              value: "x-access-token"
-            - name: GITSYNC_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: blogflow-git-credentials
-                  key: token
-          securityContext:
-            runAsUser: 65532
-            runAsNonRoot: true
-            readOnlyRootFilesystem: true
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop: ["ALL"]
+# spec.template.spec of the Deployment
+spec:
+  # BlogFlow and git-sync do not use the Kubernetes API.
+  automountServiceAccountToken: false
+
+  securityContext:
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+
+  initContainers:
+    # Fetches the repository once, so that the link exists when BlogFlow starts.
+    - name: git-sync-init
+      image: registry.k8s.io/git-sync/git-sync:v4.4.0
+      args:
+        - --repo=https://github.com/your-org/blog-content.git
+        - --ref=main
+        - --root=/data/content
+        - --link=current
+        - --period=60s
+        - --stale-worktree-timeout=10s
+        - --one-time
+      env:
+        - name: GITSYNC_USERNAME
+          value: "x-access-token"
+        - name: GITSYNC_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: blogflow-git-credentials
+              key: token
+      securityContext:
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+      volumeMounts:
+        - name: content
+          mountPath: /data/content
+        - name: tmp-gitsync
+          mountPath: /tmp
+
+  containers:
+    - name: blogflow
+      # Replace <version> with a version after 0.5.0.
+      image: "ghcr.io/khaines/blogflow:<version>"
+      args:
+        - --content=/data/content/current   # the link, not /data/content
+        - --config=/data/config
+      env:
+        - name: BLOGFLOW_SYNC_STRATEGY
+          value: "sidecar"
+      securityContext:
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+      volumeMounts:
+        - name: content
+          mountPath: /data/content
+          readOnly: true
+        - name: config
+          mountPath: /data/config
+          readOnly: true
+        - name: tmp
+          mountPath: /tmp
+
+    # Fetches new commits for as long as the pod runs.
+    - name: git-sync
+      image: registry.k8s.io/git-sync/git-sync:v4.4.0
+      args:
+        - --repo=https://github.com/your-org/blog-content.git
+        - --ref=main
+        - --root=/data/content
+        - --link=current
+        - --period=60s
+        - --stale-worktree-timeout=10s
+        - --max-failures=-1
+      env:
+        - name: GITSYNC_USERNAME
+          value: "x-access-token"
+        - name: GITSYNC_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: blogflow-git-credentials
+              key: token
+      securityContext:
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+      volumeMounts:
+        - name: content
+          mountPath: /data/content
+        - name: tmp-gitsync
+          mountPath: /tmp
+
+  volumes:
+    - name: content
+      emptyDir: {}
+    - name: config
+      configMap:
+        name: blogflow-config
+    - name: tmp
+      emptyDir:
+        medium: Memory
+        sizeLimit: 64Mi
+    - name: tmp-gitsync
+      emptyDir:
+        medium: Memory
+        sizeLimit: 64Mi
 ```
+
+For a public repository, remove `GITSYNC_USERNAME` and `GITSYNC_PASSWORD` from both
+git-sync containers. For a private one, keep both: git-sync does not start with a
+password but no username.
+
+| Setting | Why you need it |
+|---|---|
+| `--content=/data/content/current` | BlogFlow follows this link. The path is `--root` plus `--link` of git-sync |
+| `BLOGFLOW_SYNC_STRATEGY=sidecar` | Only this strategy follows the link |
+| `--link=current` | Gives the link a fixed name. Without it, the link has the name of your repository |
+| `--stale-worktree-timeout=10s` | Keeps the old commit on disk until BlogFlow has changed to the new one. Without it, static files can be missing for about a second after a push |
+| `--max-failures=-1` | git-sync tries again when it cannot reach the git remote. Without it, git-sync stops at the first failed sync |
+| Init container with `--one-time` | Creates the link before BlogFlow starts. It has no `--max-failures`, so a wrong URL or credential shows at once as a failed init container |
+
+**What BlogFlow follows**
+
+- **The next commit.** BlogFlow follows the link to a directory in the same place whose
+  name is another full commit hash. If the link leads anywhere else, or nowhere, the old
+  posts and pages stay online. BlogFlow tries again until the link is right.
+  If you switch a link yourself, to directories with other names, restart BlogFlow after
+  each switch.
+- **Only the link in `--content`.** BlogFlow follows links in the `--config` and `--theme`
+  paths only when it starts. Keep both directories outside the git-sync directory, as in
+  the excerpt. You can keep templates and static files in your content repository, in
+  `templates/` and `static/`.
+- **Also a subdirectory.** If your content is in `docs/` in the repository, use
+  `--content=/data/content/current/docs`. This directory must exist in every commit.
+  Otherwise the old posts stay online, including posts that you removed. Git does not keep
+  an empty directory, so keep a file in it, such as `docs/.gitkeep`.
+
+Paths in `site.yaml` start at the directory in `--content`. Write `posts_dir: posts`, not
+`posts_dir: current/posts`.
+
+With the `sidecar` strategy, BlogFlow does not create the directories in `--content`,
+`--theme` and `--config`. If one of them does not exist when BlogFlow starts, BlogFlow logs
+a line such as `content directory not found` and exits. In Kubernetes, the init container
+creates the link in time. With Docker or Compose, run git-sync once before BlogFlow, or give
+the BlogFlow container a restart policy.
+
+If `--config` goes through git-sync's link, set the strategy with `BLOGFLOW_SYNC_STRATEGY`
+and not only in `site.yaml`: BlogFlow cannot read that file before the link exists, and it
+would create a directory where git-sync needs its link.
+
+### Check an update
+
+After a push, look for this line in the BlogFlow log:
+
+```
+level=INFO msg="sidecar sync: content updated" dir=/data/content/current revision=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+```
+
+`revision` is the commit that the site now shows. After a problem, the line is
+`sidecar sync: working again, content updated`. After a start of BlogFlow, it is
+`sidecar strategy started`. When `--content` leads to a git-sync checkout, both also have
+`revision`. If the start line has no `revision`, `--content` did not lead to a git-sync
+checkout. BlogFlow then does not follow a link in this path: restart it after each switch.
+
+If the update line does not appear after a push, check the git-sync log first: it shows
+whether git-sync has fetched your commit. Then look for one of these lines in the BlogFlow
+log:
+
+| Log line | What it means | What to do |
+|---|---|---|
+| `sidecar sync: cannot follow the link` with `reason="no such file or directory"` | The link leads nowhere, or the directory in `--content` is not in the new commit | Check the git-sync log. If `--content` names a subdirectory, such as `docs/`, check that the new commit has it. If it is missing, add a file to it, such as `docs/.gitkeep`, and push. BlogFlow continues by itself when the directory exists |
+| `sidecar sync: cannot follow the link` with `reason="link does not lead to a git-sync checkout in the same place as at startup"` | Something other than git-sync changed the link, or the git-sync settings changed | Check where the link leads. If that is correct, restart BlogFlow: when it starts, it accepts the directory that the link leads to. If it is not correct, do not restart BlogFlow, because a restart accepts that directory too. Find out what changed the link first |
+| `sidecar sync: cannot follow the link` with `reason="permission denied"` | BlogFlow may not read the new directory | Give UID 65532 permission to read and to enter it |
+| `sidecar sync: content reload failed` | A file in the new commit stops the update, for example because two posts have the same slug | Correct the file that `err` names, and push again |
+| `theme reload failed` | `templates/base.html` or a file in `templates/partials/` has an error, or a template cannot be read. The new posts are online with all the old templates | Correct the file that `error` names, and push again. Do not restart BlogFlow before that, because it does not start with this error |
+| `page template failed to parse` | Another template in the new commit, such as `post.html` or `list.html`, has an error. The new posts are online, but every page that uses this template answers 500 | Correct the file that `template` names, and push again |
+
+BlogFlow repeats the first four lines once an hour while the problem lasts. The last two
+lines do not stop an update, so `content updated` appears too. Look for them after every
+change to a template. See also
+[Template errors](theme-development.md#template-errors).
 
 ### Config (site.yaml)
 
@@ -259,6 +445,56 @@ writes to it; BlogFlow mounts it as `readOnly: true`. Using `emptyDir` instead
 of a PVC is intentional — git-sync fully repopulates it on startup, so there is
 nothing to persist across pod restarts.
 
+### Removing a post
+
+To take a post offline, delete its file from the content repository and push. Remove its
+images and other static files in the same way. The steps below need a version after 0.5.0 and
+all the settings in [Key Sidecar Excerpt](#key-sidecar-excerpt). For v0.5.0 and older, see "Before every rollback" in
+[Repository URL rules](#repository-url-rules).
+
+1. **Check the log of every pod.** Each pod logs a line with `revision=` and the
+   commit that it serves, when it starts and each time it has published a push. The newest one must be the commit that
+   removed the post, or a later one:
+
+   ```bash
+   kubectl logs -n blogflow -l app.kubernetes.io/name=blogflow -c blogflow \
+     --tail=-1 --prefix | grep 'revision='
+   ```
+
+   Save this line if you may have to show when the post went offline.
+2. **Open the old addresses.** `/posts/<slug>` must answer `404`, and so must the static files
+   that you removed. If BlogFlow has a built-in file with the same name, such as
+   `/static/css/main.css`, you see that file instead.
+3. **Purge the whole CDN cache.** Browsers and proxies may also keep the feed and the sitemap
+   for one hour. Feed readers and search engines can keep their copies for longer.
+
+**If the new revision does not appear, the post is still online.** Look for a warning or an
+error in BlogFlow's log, and correct its cause as described under
+[Check an update](#check-an-update). BlogFlow then tries again by
+itself. If there is none, read git-sync's log: BlogFlow does not notice when git-sync cannot
+fetch. Deleting files on the volume does not help, because BlogFlow keeps the posts in memory.
+To take the post offline without waiting, first restart BlogFlow. Each new pod fetches the
+newest commit before it starts:
+
+```bash
+kubectl rollout restart deployment/blogflow -n blogflow
+```
+
+If the new pods do not become ready, the old pods stay and still show the post. Then stop all
+pods. This takes the whole site offline:
+
+```bash
+kubectl scale deployment/blogflow --replicas=0 -n blogflow
+```
+
+If `--theme` or `--config` also goes through git-sync's link, restart BlogFlow after you
+remove something there. It reads those two paths through the link only when it starts.
+
+**Offline is not erased.** git-sync keeps the replaced checkout on the volume for a while
+(`--stale-worktree-timeout`). BlogFlow does not serve it. The history of your repository also
+still contains the post. To erase it, rewrite the history upstream and then delete the pods:
+their `emptyDir` volumes, with git-sync's copies, are deleted with them. Handle forks, clones
+and backups separately.
 ### Authentication setup
 
 git-sync handles all git authentication. BlogFlow itself needs no git
@@ -283,31 +519,39 @@ kubectl create secret generic blogflow-git-ssh \
   -n blogflow
 ```
 
-Update the git-sync container to use SSH:
+Change **both** git-sync containers, `git-sync-init` and `git-sync`:
+
+1. Remove `GITSYNC_USERNAME` and `GITSYNC_PASSWORD`.
+2. Change `--repo`, and add the two `--ssh-…` arguments. Keep all the other arguments.
+3. Add the `git-ssh` mount. Keep the other mounts.
+4. Add `runAsUser: 65533` to the `securityContext` of both git-sync containers, and keep its
+   other lines. SSH works only with a user that the git-sync image knows. BlogFlow keeps UID
+   65532.
 
 ```yaml
 args:
   - --repo=git@github.com:your-org/blog-content.git
-  - --ref=main
-  - --root=/data/content
-  - --period=60s
   - --ssh-key-file=/etc/git-secret/ssh-key
   - --ssh-known-hosts-file=/etc/git-secret/known_hosts
 volumeMounts:
   - name: git-ssh
     mountPath: /etc/git-secret
     readOnly: true
+```
 
-# Add to volumes:
-- name: git-ssh
-  secret:
-    secretName: blogflow-git-ssh
-    defaultMode: 0400
+Add the volume to the pod:
+
+```yaml
+volumes:
+  - name: git-ssh
+    secret:
+      secretName: blogflow-git-ssh
+      defaultMode: 0400
 ```
 
 ### Security notes
 
-- Both containers run as UID 65532 (nonroot) with all capabilities dropped.
+- All containers run as UID 65532 (nonroot) with all capabilities dropped. With an SSH key, the git-sync containers run as UID 65533 (nonroot).
 - Root filesystem is read-only; only explicit `emptyDir` volumes are writable.
 - No inbound webhook endpoint is needed — no ingress path to protect.
 - Network policy: allow egress TCP 443 (git HTTPS) and UDP/TCP 53 (DNS) only.
@@ -1634,6 +1878,7 @@ ports. The ops port has no authentication, so let only your scraper reach it. Se
 | Overlay FS metrics | Layer hit rate, cache hit ratio, resolve duration, negative-cache size |
 | Webhook outcomes | `blogflow_webhook_requests_total{outcome}` — every webhook request by result (see [Pattern 3](#pattern-3-kubernetes--webhook--go-git-pull) security notes) |
 | Sync pulls | `blogflow_sync_pull_total{trigger,outcome}` and `blogflow_sync_pull_duration_seconds{trigger,outcome}` — the *pull* a delivery triggered, by result: `changed`, `unchanged`, `pull_failed`, `reload_failed` |
+| Sidecar reloads | `blogflow_sync_reload_total{strategy,outcome}` — with the `sidecar` strategy, each attempt to publish new content, by result: `ok`, `relink_failed`, `reload_failed` (see [Sidecar reload health](#sidecar-reload-health)) |
 | Content scan skips | `blogflow_content_scan_skipped_files{reason}` — files the most recent successful scan left off the site, by `reason`: `size`, `read`, `parse`, `render`, `slug` |
 | Go runtime | Goroutines, memory, GC pause duration, open file descriptors |
 | Grafana dashboard | [Pre-built JSON](../examples/grafana/) — import and go |
@@ -1666,6 +1911,32 @@ caught up: read the `webhook sync:` log lines to see the current state, and
 `blogflow_sync_pull_total{outcome="changed"}` to see whether a pull has
 succeeded since.
 
+#### Sidecar reload health
+
+With the `sidecar` strategy, `blogflow_sync_reload_total{strategy="sidecar"}` counts each
+attempt to publish new content, after a push or after another change in the content
+directory:
+
+| `outcome` | Meaning | What to do |
+|---|---|---|
+| `ok` | BlogFlow published the posts and pages that it read | Nothing. To check that a certain commit is online, look for its `revision` ([Check an update](#check-an-update)). Errors in `site.yaml` and in templates do not change this outcome. If the site title is wrong, look for `config reload failed` in the log. If pages look wrong or return an error 500, look for `theme reload failed`, `page template failed to parse` or `template render failed` ([Template errors](theme-development.md#template-errors)) |
+| `relink_failed` | BlogFlow did not follow git-sync's link. The posts from before stay online, also those that the new commit removed. Files under `/static/` can be missing | Find the log line and its cause under [Check an update](#check-an-update) |
+| `reload_failed` | BlogFlow followed the link but could not read the new posts or pages. The posts from before stay online, also those that the new commit removed | Find the log line and its cause under [Check an update](#check-an-update) |
+
+BlogFlow keeps trying and counts a lasting failure about every 30 seconds. This alert fires
+while the failure lasts, and stops within about five minutes after it is fixed:
+
+```promql
+# The site has not followed the repository for about two minutes (warning severity)
+increase(blogflow_sync_reload_total{outcome=~"relink_failed|reload_failed"}[5m]) > 3
+```
+
+The readiness endpoints do not report this failure, because the pod still has posts to serve.
+
+The metric does not show that git-sync cannot reach the repository, because then there is
+nothing new to publish. With `--max-failures=-1`, git-sync keeps running and logs
+`error syncing repo, will retry`. To alert on it, start git-sync with `--http-bind` and
+`--http-metrics`, and watch `git_sync_count_total{status="error"}`.
 #### Skipped content files
 
 `blogflow_content_scan_skipped_files{reason}` is a gauge, not a counter: it
@@ -1922,6 +2193,12 @@ helm install blogflow deploy/helm/blogflow/ \
 helm install blogflow deploy/helm/blogflow/
 ```
 
+> **Note:** With `sync.strategy=sidecar`, the chart starts git-sync, but BlogFlow does not
+> serve your repository yet: the chart does not pass `--content` or the strategy to BlogFlow
+> ([#383](https://github.com/khaines/blogflow/issues/383)). The site shows only BlogFlow's
+> built-in pages. To serve a repository with git-sync, write your own Deployment as described in
+> [Pattern 2](#pattern-2-kubernetes--git-sync-sidecar).
+
 ### Configuration
 
 All options are documented in
@@ -2083,10 +2360,15 @@ If one of these permissions is missing for the theme, content or config director
 or for a directory under `posts/`, `pages/` or `templates/`, BlogFlow does not start.
 
 `site.homepage: "static:<path>"` may name an `index.html`. If the file is a link to a
-hidden file, BlogFlow shows the post list and logs `static homepage refused`. This
-includes a path that goes through git-sync's link, such as
+hidden file, BlogFlow shows the post list and logs `static homepage refused`. With
+`--content=/data/content`, this includes a path that goes through git-sync's link, such as
 `static:current/docs/index.html`, because git-sync keeps its checkouts in a hidden
 directory. Use one of these instead:
+
+- `static:docs/index.html` shows the same file if you pass git-sync's link with
+  `--content`. The path then starts inside your repository, and the page updates with each
+  push. This needs a version after 0.5.0 and all the settings in
+  [Key Sidecar Excerpt](#key-sidecar-excerpt).
 
 - `page:<slug>` shows a Markdown page from your pages directory.
 - `static:home.html` shows an HTML file that you save as `home.html` in the directory
@@ -2097,9 +2379,12 @@ After you change `site.homepage` in `site.yaml`, or this file, BlogFlow can show
 homepage until the next content reload or restart. `BLOGFLOW_SITE_HOMEPAGE` overrides
 `site.yaml`, and a new value takes effect only when BlogFlow starts with it.
 
-Do not point `--content` at git-sync's link to keep the old path. BlogFlow follows that
-link only at startup ([#319](https://github.com/khaines/blogflow/issues/319)), so your
-posts can disappear at the next git-sync update.
+If git-sync fetches your content, pass its link with `--content`, such as
+`--content=/data/content/current`, together with the other settings in
+[Key Sidecar Excerpt](#key-sidecar-excerpt). Do this only with a version after 0.5.0,
+together with the upgrade or later. BlogFlow then serves `static/` from your
+repository and follows each push. With `--content=/data/content`, BlogFlow does not serve
+the `static/` directory of the repository.
 
 At startup and after each content reload, BlogFlow checks `static/` and logs the
 hidden files and refused links that it finds, naming the first 20:
@@ -2208,7 +2493,7 @@ Personal data includes the names and email addresses in the history in `.git`.
    | `static` itself, or something in it, is a link to a hidden file or directory, or leads through one, and your pages need it | Replace the link with a copy that has a public name, without any private files. Otherwise those files return 404 after the upgrade |
    | Another hidden file that a page, app or service uses by its URL, such as `.well-known/security.txt` | If it contains nothing private, save it under a public name and update the URL. If the URL must stay the same, have your proxy or CDN answer it from the new name, as described above for `security.txt` |
    | `index.html` | Rename it, for example to `guide.html`, and update links to it and to its directory |
-   | `site.homepage` goes through git-sync's link, such as `static:current/docs/index.html` | Change it before the upgrade to one of the two replacements described above; both also work in v0.5.0. Otherwise the homepage becomes the post list |
+   | `site.homepage` goes through git-sync's link, such as `static:current/docs/index.html` | Change it before the upgrade to `page:<slug>` or `static:home.html`, as described above; both also work in v0.5.0. Or pass git-sync's link with `--content` and use the path inside your repository, but only together with the upgrade. Otherwise the homepage becomes the post list |
    | Any other hidden file with nothing private in it, such as `.gitkeep` | Nothing. It returns 404 after the upgrade |
 
    Step 1 does not show a `static` link that you made on the content volume yourself.
@@ -2779,7 +3064,7 @@ rollout will not start.
 
 **Rolling back to v0.5.0 or older**
 
-Before every rollback, do all eight, in this order:
+Before every rollback, do all nine, in this order:
 
 - **Remove hidden files.** Do step 1 under "Rolling back to v0.5.0 or older" in
   [Static asset rules](#static-asset-rules), if you have not done it yet, and then
@@ -2871,6 +3156,23 @@ Before every rollback, do all eight, in this order:
   back to your Git provider's addresses in the same change: with only the list restored, every
   delivery gets a `403`, and with neither, everyone who comes through the proxy still passes
   `allowed_ips`.
+
+- **Plan a restart after every push.** Do this only if `--content` goes through git-sync's
+  link, such as `/data/content/current`. Those versions read the link only when they start.
+  After a push, the site is empty, or it still shows the old content with the posts that you
+  removed, until you restart BlogFlow.
+
+  1. Remove `--stale-worktree-timeout` from git-sync's arguments, together with the version
+     change. git-sync then deletes the old checkout at once, so a forgotten restart normally
+     shows as an empty site and not as a removed post that stays online.
+  2. Keep `--content`, `--link` and the init container. Without the init container, v0.5.0 can
+     create a directory where git-sync needs its link, and git-sync then cannot publish.
+  3. While the old version runs, restart BlogFlow after every push, for example with
+     `kubectl rollout restart deployment/blogflow -n blogflow`. Then open a page that the push
+     changed. If the push removed a post, check that its address returns 404.
+
+  When you return to the new version, add `--stale-worktree-timeout=10s` again, together with
+  the version change.
 
 - **Remove three keys from `site.yaml`, last.** First read the rest of this section. Remove
   the keys together with the version change, or just before you start the old version, and

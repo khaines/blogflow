@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"syscall"
@@ -77,7 +78,12 @@ type diskLayer struct {
 	dir        string // absolute, links resolved
 	configured string // absolute, as the operator wrote it
 	cleaned    string // configured without "//", "." and "..", or dir if that leads elsewhere
-	hook       func(p walkPoint, rel string)
+	// start is dir when the path names a git-sync checkout, and "" otherwise. It
+	// is copied unchanged into every later value, so each relink is judged against
+	// the directory of the start and a series of switches cannot walk away from
+	// it.
+	start string
+	hook  func(p walkPoint, rel string)
 }
 
 // want says what the caller needs from the last element of the walk.
@@ -119,10 +125,10 @@ func newDiskLayer(p string) (*diskLayer, error) {
 		return nil, err
 	}
 	if !os.SameFile(configuredInfo, info) {
-		return nil, fmt.Errorf("%s does not lead to the directory it resolved to", p)
+		return nil, errLinkChanged
 	}
 	if !info.IsDir() {
-		return nil, fmt.Errorf("not a directory")
+		return nil, errNotDirectory
 	}
 	root, err := os.OpenRoot(resolved)
 	if err != nil {
@@ -137,7 +143,139 @@ func newDiskLayer(p string) (*diskLayer, error) {
 	if again, err := filepath.EvalSymlinks(cleaned); err != nil || again != resolved {
 		cleaned = resolved
 	}
-	return &diskLayer{dir: resolved, configured: strings.TrimRight(abs, "/"), cleaned: cleaned}, nil
+	layer := &diskLayer{dir: resolved, configured: strings.TrimRight(abs, "/"), cleaned: cleaned}
+	if CheckoutRevision(layer.configured, layer.dir) != "" {
+		layer.start = layer.dir
+	}
+	return layer, nil
+}
+
+// commitHash matches a full git hash: the leaf element of the directory that a
+// git-sync link names.
+var commitHash = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+
+// CheckoutRevision returns the commit hash that a linked directory is a checkout
+// of, and "" when it names no checkout.
+func CheckoutRevision(configured, dir string) string {
+	if i := checkoutElement(configured, dir); i >= 0 {
+		return strings.Split(dir, string(filepath.Separator))[i]
+	}
+	return ""
+}
+
+// checkoutElement returns the index of the last element of dir that is a full git
+// hash and that does not occur in configured, and -1 when there is none. A hash
+// the operator wrote in the path is not mistaken for a checkout.
+func checkoutElement(configured, dir string) int {
+	configured = absoluteForm(configured)
+	elems := strings.Split(absoluteForm(dir), string(filepath.Separator))
+	for i := len(elems) - 1; i >= 0; i-- {
+		if !commitHash.MatchString(elems[i]) {
+			continue
+		}
+		if elementOf(configured, elems[i]) {
+			continue
+		}
+		return i
+	}
+	return -1
+}
+
+// absoluteForm returns p as an absolute path, cleaned, or p itself when the
+// working directory cannot be read. A relative configured path has to be
+// compared with a resolved directory in the same form.
+func absoluteForm(p string) string {
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return p
+	}
+	return filepath.Clean(abs)
+}
+
+// elementOf reports whether p holds e as one of its path elements.
+func elementOf(p, e string) bool {
+	for _, element := range strings.Split(p, string(filepath.Separator)) {
+		if element == e {
+			return true
+		}
+	}
+	return false
+}
+
+// relink resolves the configured path again and returns the value a layer should
+// have. It returns d itself when the path named no checkout at the start, or when
+// it still leads to the same directory. A target that allowedTarget refuses, or
+// that cannot be read, is an error.
+func (d *diskLayer) relink() (*diskLayer, error) {
+	if d.start == "" {
+		return d, nil
+	}
+	// The first resolve only says whether anything changed, so that an unchanged
+	// link costs one call and no directory is built.
+	resolved, err := filepath.EvalSymlinks(d.configured)
+	if err != nil {
+		return nil, reasonOf(err)
+	}
+	if resolved == d.dir {
+		return d, nil
+	}
+	next, err := newDiskLayer(d.configured)
+	if err != nil {
+		return nil, reasonOf(err)
+	}
+	if next.dir == d.dir {
+		return d, nil
+	}
+	if err := allowedTarget(d.configured, d.start, next.dir); err != nil {
+		return nil, err
+	}
+	next.start = d.start
+	return next, nil
+}
+
+// allowedTarget reports whether a switch from start to next may be followed: the
+// same path, with the checkout element of the start replaced by another full
+// commit hash and every other element equal. configured only decides which
+// element is the checkout's.
+func allowedTarget(configured, start, next string) error {
+	if next == start {
+		return nil
+	}
+	index := checkoutElement(configured, start)
+	if index < 0 {
+		return errTargetRefused
+	}
+	a := strings.Split(absoluteForm(start), string(filepath.Separator))
+	b := strings.Split(absoluteForm(next), string(filepath.Separator))
+	if len(a) != len(b) || index >= len(b) {
+		return errTargetRefused
+	}
+	if !commitHash.MatchString(b[index]) {
+		return errTargetRefused
+	}
+	for i := range a {
+		if i != index && a[i] != b[i] {
+			return errTargetRefused
+		}
+	}
+	return nil
+}
+
+// reasonOf reduces an error of newDiskLayer to the reason a caller logs: the
+// errno, or one fixed text. It never carries a path.
+func reasonOf(err error) error {
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return errno
+	}
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) && pathErr.Err != nil {
+		return pathErr.Err
+	}
+	return err
 }
 
 // Open implements fs.FS.

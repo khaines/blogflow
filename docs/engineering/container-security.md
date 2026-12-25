@@ -645,7 +645,11 @@ spec:
   traffic is only routed to ready pods.
 - **git-sync sidecar**: Runs with the same security constraints as the main
   container (including `runAsUser: 65532`, `runAsNonRoot: true`, and full
-  capability drop). Pulls content changes on a 60-second interval.
+  capability drop). The git-sync settings in the
+  manifest above are not enough to show your repository. Take the
+  arguments, the environment and the init container from
+  [Pattern 2](../deployment-guide.md#pattern-2-kubernetes--git-sync-sidecar) in the
+  deployment guide.
 
 ---
 
