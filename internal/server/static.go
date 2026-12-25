@@ -23,12 +23,13 @@ import (
 // previous release, v0.5.0, served "static/.git/…" as well, because the overlay
 // refused nothing then, which is why that rule is not redundant.
 //
-// Three rules live here and nowhere else, and this type is the only place they
-// are applied to a request:
+// Three rules are applied here, and this type is where a request meets them:
 //
 //   - the requested-name rule: no path element may begin with "." ("." and ".."
-//     included). isPublicStaticPath implements it, with no exception, not even
-//     for .well-known.
+//     included). isPublicStaticPath implements it here, with no exception, not
+//     even for .well-known. The PublicSub("static") view refuses a hidden name that
+//     resolves to itself, but not a hidden link to a public file, so this rule is
+//     not redundant.
 //   - the regular-file rule: only a regular file is served. A directory answers
 //     404, so it can never be listed. A named pipe, a socket and a device are
 //     refused one layer down, by the PublicSub view, before it opens them: opening
@@ -40,9 +41,11 @@ import (
 //
 // The resolved-path rule — a symlink whose target resolves through a
 // dot-prefixed element — lives in internal/overlayfs.PublicSub, the view main.go
-// mounts here, together with the refusal of special files and the one permission
-// error that is the host's rather than a refusal. Two homes, on purpose: the name
-// of a request and the target of a link are different questions.
+// mounts here, together with the refusal of special files and the distinction
+// between a host permission error and a refusal. Its layer decides that rule
+// before the file is opened, so the path that is checked is the path that is
+// served. Two homes, on purpose: the name of a request and the target of a link
+// are different questions.
 type safeStaticFS struct {
 	fsys fs.FS
 }
@@ -58,8 +61,8 @@ func newSafeStaticFS(fsys fs.FS) fs.FS {
 // fs.ErrNotExist otherwise. A refusal is the same 404 a missing file gets, so a
 // refused path normally looks like a missing one; the design doc's limits
 // (overlay-filesystem.md, "Static mount guarantee") say where that stops: a link
-// whose target does not exist falls through to the next layer, so the answer can
-// still show whether the target exists.
+// to a missing target inside its layer falls through to the next layer, so the
+// answer can still show whether the target exists.
 func (s safeStaticFS) Open(name string) (fs.File, error) {
 	if !isPublicStaticPath(name) || !isServableStaticName(name) {
 		return nil, notExistError("open", name)

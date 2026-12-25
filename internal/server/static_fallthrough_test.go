@@ -97,12 +97,19 @@ func TestStaticOverlay_LinkFallThrough(t *testing.T) {
 			t.Fatalf("target present: body = %q, want no bytes", rec.Body.String())
 		}
 
+		// A link out of the layer is refused where the walk resolves it, so the
+		// answer does not change when the target it points at disappears: the
+		// lower layer is never consulted, and the answer says nothing about
+		// whether the target exists.
 		if err := os.Remove(filepath.Join(outside, "file")); err != nil {
 			t.Fatalf("remove: %v", err)
 		}
 		rec = get(s, "/static/out")
-		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "LOWER") {
-			t.Fatalf("target removed: GET /static/out = %d %q, want the lower layer's bytes", rec.Code, rec.Body.String())
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("target removed: GET /static/out = %d, want 404", rec.Code)
+		}
+		if strings.Contains(rec.Body.String(), "OUTSIDE") || strings.Contains(rec.Body.String(), "LOWER") {
+			t.Fatalf("target removed: body = %q, want no bytes", rec.Body.String())
 		}
 	})
 

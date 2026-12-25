@@ -283,3 +283,95 @@ func TestMainHomepageRefusedFallsBack(t *testing.T) {
 	}
 	waitForLogLine(t, out, `msg="static homepage refused, falling back to post list" path=docs/index.html`, 1)
 }
+
+// TestMainHomepageDirectoryCannotBeEntered pins the fallback for a homepage file
+// that cannot be reached: the file is public and is not a link, but a directory on
+// the way to it cannot be entered. The site shows the post list, and the log names
+// the overlay path, never the host path.
+func TestMainHomepageDirectoryCannotBeEntered(t *testing.T) {
+	if testing.Short() {
+		t.Skip("subprocess test")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("a mode-0600 fixture says nothing when run as root")
+	}
+	bin := buildBlogflowBinary(t)
+	contentDir, themeDir := staticAssetFixture(t)
+	port := freePort(t)
+
+	docs := filepath.Join(contentDir, "docs")
+	// Readable but not enterable, which is the shape this test needs. The modes are
+	// named, so gosec's file-mode rule (G302) does not read them as a file
+	// fixture: a directory may legitimately be looser than 0600.
+	unenterable := os.FileMode(0o600)
+	restorable := os.FileMode(0o750)
+	if err := os.MkdirAll(docs, restorable); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(docs, "index.html"), []byte("<html>homepage</html>"), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := os.Chmod(docs, unenterable); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(docs, restorable) })
+
+	//nolint:gosec // G204: bin is built by this test and the arguments are temp dirs
+	cmd := exec.Command(bin,
+		"--content", contentDir,
+		"--theme", themeDir,
+		"--port", strconv.Itoa(port),
+	)
+	cmd.Env = append(envWithout(os.Environ(), "BLOGFLOW_", "OTEL_"),
+		"BLOGFLOW_SITE_HOMEPAGE=static:docs/index.html")
+	out := &lockedBuffer{}
+	cmd.Stdout = out
+	cmd.Stderr = out
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	w := startWaiter(cmd)
+	t.Cleanup(func() {
+		if !w.exited() {
+			_ = cmd.Process.Kill()
+		}
+		_ = w.wait(5 * time.Second)
+	})
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/healthz", port)) //nolint:noctx,gosec // test-only
+		if err == nil {
+			_ = resp.Body.Close()
+			break
+		}
+		if w.exited() {
+			t.Fatalf("process exited before it served; output:\n%s", out.String())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	code, body := getStatusAndBody(t, port, "/")
+	if code != http.StatusOK {
+		t.Fatalf("GET / = %d, want 200", code)
+	}
+	if strings.Contains(body, "homepage</html>") {
+		t.Fatalf("GET / served the homepage file from a directory it may not enter: %q", body)
+	}
+	if !strings.Contains(body, "Hello") {
+		t.Fatalf("GET / = %q, want the post list", body)
+	}
+	waitForLogLine(t, out, `msg="static homepage file not found, falling back to post list" path=docs/index.html`, 1)
+	// The homepage and static scan lines name the overlay path. Other lines, such
+	// as the gitops watcher's about a directory it cannot walk, can name the host
+	// path and are not this check's subject.
+	for _, line := range strings.Split(out.String(), "\n") {
+		if !strings.Contains(line, "static homepage") && !strings.Contains(line, "static file refused") {
+			continue
+		}
+		for _, host := range []string{contentDir, themeDir, filepath.Dir(contentDir)} {
+			if strings.Contains(line, host) {
+				t.Fatalf("a static line names the host path %q: %s", host, line)
+			}
+		}
+	}
+}

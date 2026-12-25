@@ -20,9 +20,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
-	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -48,20 +45,12 @@ var (
 	negCacheInvalidationLockedHook atomic.Pointer[negCacheTestHook]
 )
 
-// layerMeta stores resolved root paths for disk-backed layers.
-// Used for symlink escape detection on non-Linux platforms.
-type layerMeta struct {
-	rootPath string // empty for non-disk layers (embed.FS, MapFS)
-	isDisk   bool
-}
-
 // OverlayFS is a layered filesystem where higher-priority layers
 // shadow lower ones. It implements fs.FS, fs.StatFS, fs.ReadFileFS,
 // and fs.ReadDirFS.
 type OverlayFS struct {
 	layers     []fs.FS
 	layerNames []string
-	layerMeta  []layerMeta
 
 	mu sync.RWMutex // protects layers slice during hot-reload
 
@@ -132,7 +121,6 @@ func NewOverlayFS(layers ...fs.FS) *OverlayFS {
 	return &OverlayFS{
 		layers:             filtered,
 		layerNames:         filteredNames,
-		layerMeta:          make([]layerMeta, len(filtered)),
 		maxNegCacheEntries: 100_000,
 	}
 }
@@ -166,13 +154,8 @@ func (o *OverlayFS) WithLayerNames(names []string) *OverlayFS {
 // The defaults embed.FS is always included as the lowest layer.
 // The defaults parameter should already have its prefix stripped via fs.Sub.
 func NewFromPaths(themePath, contentPath, configPath string, defaults fs.FS) (*OverlayFS, error) {
-	if !goVersionAtLeast(1, 22) {
-		panic(fmt.Sprintf("blogflow: Go 1.22+ required for os.DirFS symlink hardening, got %s", runtime.Version()))
-	}
-
 	var layers []fs.FS
 	var names []string
-	var resolvedPaths []string
 
 	paths := []struct {
 		path string
@@ -187,20 +170,12 @@ func NewFromPaths(themePath, contentPath, configPath string, defaults fs.FS) (*O
 		if p.path == "" {
 			continue
 		}
-		resolved, err := filepath.EvalSymlinks(p.path)
+		layer, err := newDiskLayer(p.path)
 		if err != nil {
-			return nil, fmt.Errorf("overlayfs: resolve %s path %q: %w", p.name, p.path, err)
+			return nil, fmt.Errorf("overlayfs: %s path %q: %w", p.name, p.path, err)
 		}
-		info, err := os.Stat(resolved)
-		if err != nil {
-			return nil, fmt.Errorf("overlayfs: stat %s path %q: %w", p.name, resolved, err)
-		}
-		if !info.IsDir() {
-			return nil, fmt.Errorf("overlayfs: %s path %q is not a directory", p.name, resolved)
-		}
-		layers = append(layers, os.DirFS(resolved))
+		layers = append(layers, layer)
 		names = append(names, p.name)
-		resolvedPaths = append(resolvedPaths, resolved)
 	}
 
 	if defaults != nil {
@@ -208,13 +183,7 @@ func NewFromPaths(themePath, contentPath, configPath string, defaults fs.FS) (*O
 		names = append(names, "defaults")
 	}
 
-	ofs := NewOverlayFS(layers...).WithLayerNames(names)
-	for i, rp := range resolvedPaths {
-		if i < len(ofs.layerMeta) {
-			ofs.layerMeta[i] = layerMeta{rootPath: rp, isDisk: true}
-		}
-	}
-	return ofs, nil
+	return NewOverlayFS(layers...).WithLayerNames(names), nil
 }
 
 // NewFromEmbed is a convenience constructor for embedding defaults from an embed.FS.
@@ -236,13 +205,14 @@ func (o *OverlayFS) Open(name string) (fs.File, error) { return o.open(name, nil
 // open is Open with an optional resolved-path policy. allow is called with the
 // path name resolves to inside the layer that serves it, slash-separated and
 // relative to that layer's root; false refuses the name with fs.ErrPermission.
-// A nil allow is the historical behaviour exactly, and is what every caller
-// outside PublicSub uses.
+// A nil allow means that there is no such policy; every caller outside PublicSub
+// passes nil.
 //
-// The policy is decided from the same layer snapshot and the same open that
-// produced the handle, so the layer that is checked is the layer that is served:
-// there is no second lookup that could pick a different layer. A refusal closes
-// the handle and never falls through to a lower layer.
+// A directory layer decides the policy inside its own walk, before it opens the
+// file, so the path that is checked is the path that is served and there is no
+// second lookup that could pick a different layer. A layer that is not a
+// directory layer has no links to resolve, so only the requested path is
+// available to the policy. A refusal never falls through to a lower layer.
 //
 // remember false resolves the name in the same way but records nothing in the
 // negative cache, so a reader that must not change what a later request sees (the
@@ -289,25 +259,8 @@ func (o *OverlayFS) open(name string, allow func(rel string) bool, remember bool
 	}
 
 	for i := startLayer; i < len(layers); i++ {
-		if allow != nil && i < len(o.layerMeta) && o.layerMeta[i].isDisk {
-			// Opening a named pipe blocks until a writer appears, and a device can
-			// block or stream forever. Refuse anything that is neither a directory
-			// nor a regular file before opening it; errors are left for Open to
-			// report. fs.Stat follows a link, so a link to a pipe is refused too.
-			if info, statErr := fs.Stat(layers[i], name); statErr == nil &&
-				!info.IsDir() && !info.Mode().IsRegular() {
-				return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrPermission}
-			}
-		}
-		f, err := layers[i].Open(name)
+		f, err := openInLayer(layers[i], name, allow)
 		if err == nil {
-			// S1: refuse a symlink escape; with allow set, also apply the
-			// caller's policy to the path resolved in this layer. Both are
-			// decided here, after this layer's own open.
-			if checkErr := o.checkLayer(i, name, allow, false); checkErr != nil {
-				_ = f.Close()
-				return nil, checkErr
-			}
 			// Cache: record that layers [0, i) don't have this path
 			if remember && i > 0 && (!negCacheHit || i != cachedFirstCandidateLayer) {
 				o.negCacheStoreWithGeneration(name, negCacheEntry{firstCandidateLayer: i}, negCacheGen)
@@ -316,22 +269,13 @@ func (o *OverlayFS) open(name string, allow func(rel string) bool, remember bool
 				o.metrics.resolveDuration.WithLabelValues("open").Observe(time.Since(start).Seconds())
 				o.metrics.layerHitTotal.WithLabelValues(o.layerName(i)).Inc()
 			}
-			if i < len(o.layerMeta) && o.layerMeta[i].isDisk {
-				return hideDeniedInDir(f), nil
-			}
-			return f, nil
+			// The VCS-metadata and reserved-namespace rule is a policy of the
+			// overlay, not of one kind of layer, so it applies to directory
+			// handles from every layer.
+			return hideDeniedInDir(f), nil
 		}
 		if !isNotExist(err) {
-			if allow != nil {
-				// The policy still decides a refused name when this layer answered
-				// with another error: a link to an unreadable hidden file must
-				// answer like a link to a readable one. Only a refusal replaces the
-				// layer's error; a fault is the layer's to report.
-				if checkErr := o.checkLayer(i, name, allow, true); checkErr != nil && IsRefusal(checkErr) {
-					return nil, checkErr
-				}
-			}
-			return nil, err // EACCES, EIO — propagate immediately
+			return nil, err // EACCES, EIO, a refusal, or a tree that would not hold still
 		}
 	}
 
@@ -385,21 +329,14 @@ func (o *OverlayFS) ReadFile(name string) ([]byte, error) {
 	}
 
 	for i := startLayer; i < len(layers); i++ {
-		f, err := layers[i].Open(name)
+		f, err := openInLayer(layers[i], name, nil)
 		if err == nil {
-			// S1: Check symlink escape for disk layers.
-			if i < len(o.layerMeta) && o.layerMeta[i].isDisk {
-				if symlinkErr := checkSymlinkSafe(o.layerMeta[i].rootPath, name); symlinkErr != nil {
-					_ = f.Close()
-					return nil, symlinkErr
-				}
-			}
 			// Always bound the payload read. Stat is advisory for mutable or
 			// synthetic filesystems, and fs.ReadFileFS may allocate the whole file.
 			data, readErr := readAll(f)
 			_ = f.Close()
 			if readErr != nil {
-				return nil, readErr
+				return nil, pathError("readfile", name, readErr)
 			}
 			o.recordReadFileHit(name, i, negCacheHit, cachedFirstCandidateLayer, negCacheGen, start)
 			return data, nil
@@ -457,13 +394,6 @@ func (o *OverlayFS) ReadDir(name string) ([]fs.DirEntry, error) {
 	found := false
 
 	for i := len(layers) - 1; i >= 0; i-- {
-		// Same policy as Open: disk layers must not list a directory that
-		// escapes the layer root or lies inside .git.
-		if i < len(o.layerMeta) && o.layerMeta[i].isDisk {
-			if err := checkSymlinkSafe(o.layerMeta[i].rootPath, name); err != nil {
-				return nil, err
-			}
-		}
 		entries, err := fs.ReadDir(layers[i], name)
 		if err != nil {
 			if isNotExist(err) {
@@ -546,12 +476,6 @@ func (o *OverlayFS) Stat(name string) (fs.FileInfo, error) {
 
 	for i := startLayer; i < len(layers); i++ {
 		if sfs, ok := layers[i].(fs.StatFS); ok {
-			// S1: Check symlink escape for disk layers before stat
-			if i < len(o.layerMeta) && o.layerMeta[i].isDisk {
-				if symlinkErr := checkSymlinkSafe(o.layerMeta[i].rootPath, name); symlinkErr != nil {
-					return nil, symlinkErr
-				}
-			}
 			info, err := sfs.Stat(name)
 			if err == nil {
 				if i > 0 && (!negCacheHit || i != cachedFirstCandidateLayer) {
@@ -568,15 +492,8 @@ func (o *OverlayFS) Stat(name string) (fs.FileInfo, error) {
 			}
 		} else {
 			// Fallback: open and stat
-			f, err := layers[i].Open(name)
+			f, err := openInLayer(layers[i], name, nil)
 			if err == nil {
-				// S1: Check symlink escape for disk layers
-				if i < len(o.layerMeta) && o.layerMeta[i].isDisk {
-					if symlinkErr := checkSymlinkSafe(o.layerMeta[i].rootPath, name); symlinkErr != nil {
-						_ = f.Close()
-						return nil, symlinkErr
-					}
-				}
 				info, statErr := f.Stat()
 				_ = f.Close()
 				if statErr == nil {
@@ -802,15 +719,23 @@ func (o *OverlayFS) InvalidateAll() {
 	o.negCacheGen.Add(1)
 }
 
-// ReplaceLayer atomically replaces a layer's backing fs.FS and clears
-// its negative cache entries. Used after git-sync symlink swaps where
-// the base directory path has changed.
+// ReplaceLayer atomically replaces the fs.FS of a layer that is not a
+// directory layer, and clears the negative cache entries that the change can
+// make wrong. For a directory layer it returns an error and changes nothing:
+// the new fs.FS would not have the layer's rules for links, .git and the
+// reserved namespace. No method swaps a directory layer yet (#319).
 func (o *OverlayFS) ReplaceLayer(layerIndex int, newFS fs.FS) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
 	if layerIndex < 0 || layerIndex >= len(o.layers) {
 		return fmt.Errorf("overlayfs: layer index %d out of range [0, %d)", layerIndex, len(o.layers))
+	}
+	if _, isDisk := o.layers[layerIndex].(*diskLayer); isDisk {
+		// A directory layer carries the rules for links, .git and the reserved
+		// namespace; a replacement fs.FS would not have them. Nothing swaps a
+		// directory layer yet (#319).
+		return fmt.Errorf("overlayfs: layer %d (%s) is a directory layer and cannot be replaced", layerIndex, o.layerNameLocked(layerIndex))
 	}
 	o.layers[layerIndex] = newFS
 
@@ -871,15 +796,8 @@ func (o *OverlayFS) resolveInfo(name string) (*Resolution, error) {
 	o.mu.RUnlock()
 
 	for i := 0; i < len(layers); i++ {
-		f, err := layers[i].Open(name)
+		f, err := openInLayer(layers[i], name, nil)
 		if err == nil {
-			// S1: Check symlink escape for disk layers
-			if i < len(o.layerMeta) && o.layerMeta[i].isDisk {
-				if symlinkErr := checkSymlinkSafe(o.layerMeta[i].rootPath, name); symlinkErr != nil {
-					_ = f.Close()
-					return nil, symlinkErr
-				}
-			}
 			_ = f.Close()
 			layerName := fmt.Sprintf("layer-%d", i)
 			if i < len(names) {
@@ -896,6 +814,14 @@ func (o *OverlayFS) resolveInfo(name string) (*Resolution, error) {
 		}
 	}
 	return nil, &fs.PathError{Op: "resolve", Path: name, Err: fs.ErrNotExist}
+}
+
+// layerNameLocked is layerName for a caller that already holds mu.
+func (o *OverlayFS) layerNameLocked(i int) string {
+	if i < len(o.layerNames) {
+		return o.layerNames[i]
+	}
+	return fmt.Sprintf("layer-%d", i)
 }
 
 // layerName returns the name for layer at index i.
@@ -929,92 +855,22 @@ func readAll(f fs.File) ([]byte, error) {
 	return data, nil
 }
 
-// checkSymlinkSafe verifies the opened path hasn't escaped the layer root
-// via symlink. This is defense-in-depth for platforms without openat2/RESOLVE_BENEATH.
-//
-// It also refuses any path that is, or resolves to, something inside a .git
-// directory. Content layers are git clones, and .git/config can hold the
-// remote URL; a symlink committed to the content repo (e.g.
-// static/x -> ../.git/config) must not be able to publish it.
-//
-// A path this layer does not have is not a symlink problem, so the caller may
-// still fall through to a lower layer; that part of the contract is unchanged.
-func checkSymlinkSafe(root, name string) error {
-	if root == "" {
-		return nil // non-disk layer, skip check
+// openInLayer opens name in one layer. A directory layer decides the caller's
+// policy and the type rule inside its walk; any other layer has no links to
+// resolve, so only the requested path is available to the policy.
+func openInLayer(layer fs.FS, name string, allow func(rel string) bool) (fs.File, error) {
+	if dl, ok := layer.(*diskLayer); ok {
+		return dl.open(name, allow)
 	}
-	_, err := resolveInLayer(root, name)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	return err
-}
-
-// resolveInLayer resolves name inside the layer rooted at root and returns the
-// slash-separated path relative to root. A denied component is refused with
-// fs.ErrPermission and a path that resolves outside root with fs.ErrInvalid;
-// errors from the resolution itself are returned unchanged.
-func resolveInLayer(root, name string) (string, error) {
-	if hasDeniedComponent(name) {
-		return "", &fs.PathError{Op: "open", Path: name, Err: fs.ErrPermission}
-	}
-	fullPath := filepath.Join(root, filepath.FromSlash(name))
-	resolved, err := filepath.EvalSymlinks(fullPath)
+	f, err := layer.Open(name)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	// Verify the resolved path is still under root
-	if !strings.HasPrefix(resolved, root+string(filepath.Separator)) && resolved != root {
-		return "", &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
+	if allow != nil && !allow(name) {
+		_ = f.Close()
+		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrPermission}
 	}
-	rel, relErr := filepath.Rel(root, resolved)
-	if relErr != nil {
-		return "", relErr
-	}
-	relSlash := filepath.ToSlash(rel)
-	if hasDeniedComponent(relSlash) {
-		return "", &fs.PathError{Op: "open", Path: name, Err: fs.ErrPermission}
-	}
-	return relSlash, nil
-}
-
-// checkLayer applies the rules of layer i to name. With allow nil it is
-// checkSymlinkSafe, unchanged: the historical contract every other reader relies
-// on. With allow set the path is resolved once inside this layer and the policy
-// decides. Resolution failures are closed rather than ignored, and a permission
-// error while resolving is a refusal, so a refused name answers the same whether
-// or not the file it points at happens to be readable.
-func (o *OverlayFS) checkLayer(i int, name string, allow func(rel string) bool, openFailed bool) error {
-	root := ""
-	if i < len(o.layerMeta) && o.layerMeta[i].isDisk {
-		root = o.layerMeta[i].rootPath
-	}
-	if allow == nil {
-		return checkSymlinkSafe(root, name)
-	}
-	rel := name // a non-disk layer has no links to resolve
-	if root != "" {
-		resolved, err := resolveInLayer(root, name)
-		if err != nil {
-			if !isHostPermissionErr(err) {
-				return err // already a refusal, or the filesystem's own error
-			}
-			// A permission error while resolving is the host's own error only when
-			// the request path names no link, the walk stopped on an unreadable
-			// directory, and policy allows the requested name. Every other outcome
-			// is a refusal: a hidden request name stays a 404, and an error after a
-			// successful open stays a refusal.
-			if openFailed && allow(name) && blockedByHost(root, name) {
-				return err // the caller keeps the original Open error
-			}
-			return &fs.PathError{Op: "open", Path: name, Err: fs.ErrPermission}
-		}
-		rel = resolved
-	}
-	if !allow(rel) {
-		return &fs.PathError{Op: "open", Path: name, Err: fs.ErrPermission}
-	}
-	return nil
+	return f, nil
 }
 
 // hideDeniedInDir wraps an opened directory so its ReadDir omits the names the
@@ -1089,25 +945,6 @@ func isDeniedName(name string) bool {
 		return false
 	}
 	return strings.EqualFold(name[:len(ReservedPrefix)], ReservedPrefix)
-}
-
-// goVersionAtLeast checks if the runtime Go version is at least major.minor.
-func goVersionAtLeast(major, minor int) bool {
-	v := runtime.Version()
-	v = strings.TrimPrefix(v, "go")
-	// Handle versions like "1.22.1" or "1.22"
-	parts := strings.SplitN(v, ".", 3)
-	if len(parts) < 2 {
-		return false
-	}
-	var maj, min int
-	if _, err := fmt.Sscan(parts[0], &maj); err != nil {
-		return false
-	}
-	if _, err := fmt.Sscan(parts[1], &min); err != nil {
-		return false
-	}
-	return maj > major || (maj == major && min >= minor)
 }
 
 // Compile-time interface checks.

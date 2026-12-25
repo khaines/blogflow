@@ -3,9 +3,6 @@ package overlayfs
 import (
 	"errors"
 	"io/fs"
-	"os"
-	"path/filepath"
-	"strings"
 	"syscall"
 )
 
@@ -36,32 +33,4 @@ func IsRefusal(err error) bool {
 func isHostPermissionErr(err error) bool {
 	var errno syscall.Errno
 	return errors.As(err, &errno) && (errno == syscall.EACCES || errno == syscall.EPERM)
-}
-
-// blockedByHost reports whether walking name inside the layer rooted at root
-// stops on a directory the process may not enter, with no link on the way. That
-// is the only case where a permission error is the host's to report rather than a
-// refusal: the request names no link, so the answer says nothing about a target.
-// A walk that finishes without a link is not this case either, and neither is a
-// walk that hits a link first.
-func blockedByHost(root, name string) bool {
-	p := root
-	if p == "" {
-		return false
-	}
-	for _, elem := range strings.Split(name, "/") {
-		p = filepath.Join(p, elem)
-		info, err := os.Lstat(p)
-		if err != nil {
-			var errno syscall.Errno
-			if errors.As(err, &errno) && (errno == syscall.EACCES || errno == syscall.EPERM) {
-				return true
-			}
-			return false
-		}
-		if info.Mode()&fs.ModeSymlink != 0 {
-			return false // a link came first: the path is about a target
-		}
-	}
-	return false
 }

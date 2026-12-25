@@ -20,11 +20,11 @@
 
 ### 1\. Content-Security-Policy header missing on non-HTML responses ✅ [✓] Closed
 
-**Resolved**: `internal/server/csp_coverage_test.go` (`TestCSPOn404`, `TestCSPViaMiddlewareOnMetricsServer`, `TestCSPOnSeparateMetricsPort`) verify CSP headers are present on 404 responses, on the metrics server response, and on the main server response when a separate metrics port is configured. Coverage verified.
+**Resolved**: `internal/server/csp_coverage_test.go` (`TestCSPOn404`, `TestCSPViaMiddlewareOnOpsServer`, `TestCSPOnSeparateMetricsPort`) verify CSP headers are present on 404 responses, on the metrics server response, and on the main server response when a separate metrics port is configured. Coverage verified.
 
 ### 2\. Symlink path-traversal bypass from theme overlays accessing outside-layer files ✅ [✓] Closed
 
-**Resolved**: `internal/overlayfs/symlink_escape_test.go` (`TestCheckSymlinkSafe_RejectsEscapeFromOverlay`, `TestCheckSymlinkSafe_RejectsRootSymlinkEscape`, `TestCheckSymlinkSafe_RejectsNestedChainEscape`, `TestOverlayFS_SymlinkOpen`) covers symlink escape detection in overlay FS under path-traversal conditions, confirming tests exist that prevent symlinks from escaping layer boundaries.
+**Resolved**: the layer's own walk refuses every shape of link that leaves it. `internal/overlayfs/disklayer_test.go` (`TestDiskLayer_LinkTable` for the five readers, `TestDiskLayer_AbsoluteLinks`) and `internal/overlayfs/disklayer_race_test.go` (`TestWalkR1_LastElementBecomesALinkIntoGit`, `TestWalkR2_DirectoryBecomesALinkIntoGit`, `TestWalkR4c_FileBecomesAPipe`, `TestWalkR8_FileBecomesALinkToAMissingGitFile`) prove the walk: deleting the proof after the open, or the per-element refusal, makes tests among them fail. `TestDiskLayer_PipeNeverBlocks`, `TestDiskLayer_Limits` and `TestDiskLayer_StepLimit` pin the type rule and the limits. `os.Root`'s own part is proven separately: `TestWalkR3_EnteredDirectoryIsExchanged` fails when `cur.Lstat` is replaced by the full-path `os.` call, `TestWalkR3b_DirectoryBecomesALinkToAPipeOutside` when `cur.OpenRoot` is, and `TestWalkR4_FileIsExchangedWithItsDirectory` when `cur.OpenFile` is.
 
 ### 3\. Webhook IP allowlist enforcement gap ✅ [✓] Closed
 
@@ -77,7 +77,7 @@ No direct test validates that sync triggers (webhook/git-sync/hot-watch) invalid
 
 ### 14\. stat.Symlink path traversal detection tested ✅ [✓] Closed
 
-**Resolved**: `internal/overlayfs/symlink_escape_test.go` covers symlink escape checks against actual symlinks pointing outside configured layer boundaries, addressing the security implications previously flagged.
+**Resolved**: `internal/overlayfs/disklayer_test.go` (`TestDiskLayer_LinkTable`, `TestDiskLayer_AbsoluteLinks`) cover links that point outside the layer, at the element where they are refused; the link table does so for all five readers. `TestWalkR1_LastElementBecomesALinkIntoGit` and `TestWalkR2_DirectoryBecomesALinkIntoGit` cover a link into `.git` that is swapped in during a read. What the fix does not close is listed under "What remains open" in `docs/engineering/design/overlay-filesystem.md` §6.4.
 
 ### 15\. Overlay FS max read size limit enforcement ✅ [✓] Closed
 
@@ -118,7 +118,7 @@ Each accepted issue must satisfy:
    - See CI workflow `.github/workflows/ci.yml` smoke tests for baseline HTTP endpoint checks. CSP header coverage for 404 and `/metrics` is now resolved by `internal/server/csp_coverage_test.go`; rate-limit edge-path coverage remains separate from those closed CSP checks.
 3. Theme dev guide `docs/theme-development.md` covers static asset serving rules (§7-8 sections). CSS injection prevention and partial include error-path tests remain useful follow-ups; CSP header presence on non-page responses is resolved by `internal/server/csp_coverage_test.go`.
 4. GitOps webhook security patterns for IP allowlist enforcement and secret validation minimum length checks are now covered by `internal/gitops/webhook_ip_allowlist_test.go` and `internal/gitops/sync_test.go` (`TestNewWebhookStrategy_SecretBoundary`).
-5. Overlay FS symlink-escape path traversal coverage is now resolved by `internal/overlayfs/symlink_escape_test.go`; `internal/overlayfs/max_read_size_test.go` covers the `maxReadSize` guard.
+5. Overlay FS symlink-escape path traversal coverage is now resolved by `internal/overlayfs/disklayer_test.go` and `internal/overlayfs/disklayer_race_test.go`, whose mutations were run; `internal/overlayfs/max_read_size_test.go` covers the `maxReadSize` guard.
 
 ---
 
@@ -135,6 +135,6 @@ Historical note: these follow-up issues were subsequently filed, including #216 
 **Status Checklist**: Each item gets: `[ ]` for "not covered", `[ ✓] when test passes, `[ ?] if pending design doc review`. Mark coverage status as we add tests incrementally rather than waiting for full PR cycle first (allows early visibility into missing areas). This helps prioritize security-sensitive gaps before lower-risk enhancements.
 
 **Review Checklist Per Persona**:
-- Security SME: Re-check closed security coverage (#1 CSP, #2/#14 symlink escape, #3 webhook IP allowlist, #5 secret length) only if those areas change again.
+- Security SME: Re-check closed security coverage (#1 CSP, #2/#14 symlink escape, #3 webhook IP allowlist, #5 secret length) only if those areas change again. #2 and #14 were re-checked when the layers moved to a per-operation `os.Root`: every shape in `TestDiskLayer_LinkTable` and the swap rows in `disklayer_race_test.go` were re-run, each with a mutation that must fail it, and the limits that remain are those in `overlay-filesystem.md` §6.4.
 - Systems Engineer: Verify remaining open implementation/test gaps for theme/template behavior (#7, #8, #10) and targeted hot-reload invalidation (#12).
 - Cloud-Native SRE: Confirm remaining open cache reload performance regression benchmark coverage (#18).

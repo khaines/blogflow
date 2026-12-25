@@ -204,10 +204,12 @@ func TestStaticScan_EachIncompleteCause(t *testing.T) {
 }
 
 // TestStaticScan_HostPermissionPaths pins the path each unreadable shape names.
-// A directory with the read bit but no execute bit can be listed, so the entries
-// inside it fail one by one and are named: a public file is unreadable and a
-// hidden one is refused. Only a directory without the read bit makes the listing
-// itself fail, and then the directory is the path.
+// Both shapes fail the listing itself, and then the directory is the path: a
+// directory the process may not enter cannot be listed through the layer, because
+// the layer opens every directory it walks and looks at each entry of the one it
+// lists. The scan reports one host error for the directory, names nothing inside
+// it, and never calls either shape a refusal. A request for a file inside it is
+// still 403 (TestStaticOverlay_LinkFallThrough, "lower layer cannot be entered").
 func TestStaticScan_HostPermissionPaths(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("mode-000 fixtures say nothing when run as root")
@@ -220,14 +222,13 @@ func TestStaticScan_HostPermissionPaths(t *testing.T) {
 		absent []string
 	}{
 		{
-			name: "0600: listable, not enterable",
+			name: "0600: not enterable",
 			mode: 0o600,
-			want: map[string]string{"refused": "1", "unreadable": "1", "complete": "false"},
+			want: map[string]string{"refused": "0", "unreadable": "1", "complete": "false"},
 			exact: []string{
-				`msg="static file unreadable" path=static/noexec/b.css error="permission denied"`,
-				`msg="static file refused" path=static/noexec/.env`,
+				`msg="static file unreadable" path=static/noexec error="permission denied"`,
 			},
-			absent: []string{"path=static/noexec error="},
+			absent: []string{"path=static/noexec/"},
 		},
 		{
 			name: "0000: not listable",

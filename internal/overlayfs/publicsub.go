@@ -19,27 +19,30 @@ import (
 var atomicWriterDir = regexp.MustCompile(`^\.\.\d{4}_\d{2}_\d{2}_\d{2}_\d{2}_\d{2}\.\d+$`)
 
 // PublicSub returns a view of dir in which only public paths are published: no
-// element of the requested name and no element of the path it resolves to inside
-// its layer may begin with ".", except for the single atomic-writer directory a
-// Kubernetes mount inserts. A view of "." also accepts a requested path that is
-// already hidden, which is how the static homepage serves a file its operator
-// named in configuration.
+// element of the path that a name resolves to inside its layer may begin with ".",
+// except for the single atomic-writer directory a Kubernetes mount inserts. A view
+// of "." also accepts a hidden name that is not a link, because an operator named
+// that file in configuration.
 //
-// This view is the one home of the resolved-path rule. internal/server's
-// safeStaticFS adds the requested-name rule, the regular-file rule and the HTTP
-// error mapping on top; a requested dot name never reaches this view through
-// /static/, because safeStaticFS refuses it first.
+// This view holds the resolved-path rule. The layer's walk decides it before the
+// file is opened, so the path that is checked is the path that is served.
+// internal/server's safeStaticFS adds the requested-name rule, the regular-file rule
+// and the HTTP error mapping on top. This view alone judges the path that a name
+// resolves to: in a view of a subdirectory, a hidden name that is not a link is
+// refused, but a hidden link to a public file is served, and safeStaticFS is what
+// refuses that name.
 //
 // The view also refuses anything that is neither a directory nor a regular file —
 // a named pipe, a socket or a device — before it opens it, because opening a pipe
 // blocks until a writer appears. safeStaticFS's regular-file rule still handles
 // directories, which are opened and refused there.
 //
-// One permission error is not a refusal: a path that names no link and stops on a
-// directory the process may not enter is the host's own error (the caller answers
-// 403), so a permission mistake is not reported as a hidden file. A path that goes
-// through a link into such a directory stays a refusal. A permission error after a
-// successful open is a refusal too.
+// A host permission error is not a refusal: a path that names no link and stops on
+// a file or a directory the process may not read or enter is the host's own error
+// (the caller answers 403), so a permission mistake is not reported as a hidden
+// file. A file the process may not read keeps that error through a link too; a
+// path that goes through a link into such a directory stays a refusal. The rule is
+// decided before the file is opened.
 //
 // The view offers Open and ReadFile only. It deliberately has no Stat, ReadDir or
 // other door: listing goes through the overlay itself, and the static scan (see
@@ -97,10 +100,9 @@ func (p publicSub) ReadFile(name string) ([]byte, error) {
 //
 // A path that did not move (resolved == requested) is the operator's own choice
 // only in the root view, which is what the static homepage uses to serve a file
-// named in configuration. The /static/ view refuses a hidden requested name here
-// as well, so the view is safe on its own rather than only behind
-// safeStaticFS: a lower, non-disk layer (the embedded defaults) reports the
-// requested path as its own resolution, and would otherwise publish it.
+// named in configuration. The /static/ view refuses a hidden name that did not
+// move: a lower, non-disk layer (the embedded defaults) reports the requested path
+// as its own resolution, and would otherwise publish it.
 func (p publicSub) allows(requested, resolved string) bool {
 	if resolved == requested {
 		if p.dir == "." {

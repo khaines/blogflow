@@ -458,17 +458,24 @@ than one page, so check those too. BlogFlow also reads backup copies whose names
 `templates/`, it is logged but does not change your site. A template file that BlogFlow
 cannot read has the same effect as an error in `base.html`. This includes a link to a
 file that does not exist, such as the lock file `.#post.html` that Emacs creates while
-you edit.
+you edit. Only if a lower layer has a file with the same name does BlogFlow use that file
+instead. A template that is a link into `.git` or out of the theme directory always has
+this effect, even if the target does not exist or is back inside the theme. Use relative
+links to files inside the theme, such as `templates/partials/nav.html -> header.html`. Do
+not make a directory under `templates/` a link, not even to a directory in the theme:
+BlogFlow starts, but reads no file in it, also not the built-in files of that directory,
+and pages that need one return an error 500. See
+[Static asset rules](deployment-guide.md#static-asset-rules).
 
 ### Safety Features
 
 - **Max file size**: 64 MB per file
 - **Symlink escape detection**: disk-backed layers reject symlinks that escape
   the layer root
-- **Negative cache**: absent paths are cached (up to 100,000 entries) to avoid
-  repeated layer traversal
-- **Hot reload**: layers can be invalidated and replaced at runtime (used by
-  sync strategies)
+- **Lookup cache**: a lower layer's answer is remembered (up to 100,000 names) and skips
+  the layers above, so an overriding file appears only after a content reload or a restart
+- **Hot reload**: a content reload reads the templates again. If the theme, content or
+  config directory is a link and you point it to another directory, restart BlogFlow
 
 ---
 

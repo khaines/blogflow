@@ -2054,13 +2054,33 @@ hidden if its name, or the name of a directory above it, starts with `.`.
 | `/static/docs/index.html` | Redirects to `/static/docs/`, which returns 404. Give the file another name |
 | `/static/.env`, `/static/.well-known/security.txt` | 404 |
 | A symbolic link to a hidden file, into `.git`, or to a file outside the theme, content or config directory that holds the link | 404 |
-| A file that BlogFlow has no permission to read, or any public name in a directory that it has no permission to enter | 403. Fix the permissions. If the path goes through a link into such a directory, the response is 404 |
+| A file that BlogFlow has no permission to read, or any public name in a directory that it has no permission to read or to enter | 403. Fix the permissions. If the path goes through a link into such a directory, the response is 404 |
 
 Every refused request gets the same 404 as a missing file. A link to any other file in
-the same directory tree is followed, so that file is public. File types are not
-restricted: a file with a public name, such as `static/backup.sql`, is served. Files
-mounted from a Kubernetes ConfigMap or Secret work as usual, although Kubernetes links
-them through hidden directories.
+the same directory tree is followed, so that file is public. A link to a directory
+publishes every file below it that is not hidden, so `static/r -> ..` also publishes
+drafts, and `site.yaml` if it is there. File types are not restricted: a file with a
+public name, such as `static/backup.sql`, is served. Files mounted from a Kubernetes
+ConfigMap or Secret work as usual, although Kubernetes links them through hidden
+directories.
+
+Write links as relative paths that stay inside the directory, such as
+`static/logo.svg -> ../images/logo.svg`. In a repository, use only relative links. On a
+volume or bind mount that you fill yourself, an absolute link also works, but only if its
+target starts exactly with the path that you pass with `--theme`, `--content` or
+`--config`, such as `/data/content/`, or with the real path of that directory. BlogFlow
+refuses every other absolute link, a link into `.git`, and a link that leaves its
+directory, even if its target does not exist or is back inside, such as
+`static/logo.svg -> ../../content/images/logo.svg`. Under `static/`, a refused link and
+every address below it return 404, even if a directory that comes later in the order
+above has the file. If a template, `site.yaml`, or the `templates`, posts or pages
+directory is such a link, BlogFlow does not start. A post or page file that is such a
+link is left out of the site, and BlogFlow logs `skipping file` with its path.
+
+The user that runs BlogFlow, UID 65532 in the container image, needs permission to read
+and to enter (`r` and `x`) these directories and every directory in them that it uses.
+If one of these permissions is missing for the theme, content or config directory itself,
+or for a directory under `posts/`, `pages/` or `templates/`, BlogFlow does not start.
 
 `site.homepage: "static:<path>"` may name an `index.html`. If the file is a link to a
 hidden file, BlogFlow shows the post list and logs `static homepage refused`. This
@@ -2089,7 +2109,7 @@ level=WARN msg="static file refused" path=static/.env
 level=INFO msg="static scan completed" refused=1 unreadable=0 linked_dirs_skipped=0 complete=true
 ```
 
-These lines are a notice. They do not replace the `find` command below. Only `refused=0`
+These lines are a notice. They do not replace the `find` commands below. Only `refused=0`
 together with `complete=true` means that BlogFlow found nothing to refuse when the check
 ran. `complete=false` means that there can be more files that it did not report: it
 stopped at 10,000 entries, could not read a file or directory, or skipped a directory
@@ -2138,18 +2158,53 @@ Personal data includes the names and email addresses in the history in `.git`.
 
    If the first command shows `static -> …`, `static` itself is a link: check where it
    leads. If it is not a link and `find` prints nothing, `static/` needs no changes now,
-   but still do the homepage check below and read steps 2 to 4. For each link, check
+   but still do the other checks in this step and read steps 2 to 4. For each link, check
    the final target and every directory on the way to it. For a hidden directory, or a
-   link to a directory, check the files in it too.
+   link to a directory, check every file below it too, also hidden files and `.git`.
 
    If `site.homepage` starts with `static:`, check whether that file, or a directory in
    its path, is a link.
+
+   Then list all links in the same directory, also outside `static/`, and compare each one
+   with the rules for links above:
+
+   ```bash
+   find . -name .git -prune -o -type l -ls
+   ```
+
+   These commands show only the links of today. To list every link in the history of the
+   repository, with its target, run this in a full clone:
+
+   ```bash
+   git log --all -m --raw --no-renames --no-abbrev --format= |
+     grep '^:[0-7]* 120000 ' | sort -u |
+     while read -r a b c blob d link; do
+       printf '%s -> %s\n' "$link" "$(git cat-file -p "$blob")"
+     done | sort -u
+   ```
+
+   No output means no links. Commits that a force push removed are not covered.
+
+   A relative target starts at the directory that holds the link. If BlogFlow clones the
+   repository itself (`sync.repo`), a target that starts with `/` starts at the top of the
+   repository. v0.5.0 published what `static` or a link in it led to: a file, or every
+   file below a directory, also hidden files, `.git` and files only on the volume.
+   For example, `static/r -> ..` published everything beside `static/`. Follow each link
+   to its end, also through links outside `static/` and links in a linked directory. Treat
+   two more kinds of target as public: one outside the directory that you pass to BlogFlow,
+   because the link could change while it was being opened, and one that a linked template,
+   `.md` file or `static:` homepage led to, because its text could appear on a page.
+
+   What counts is what the target held while the link existed, even if the link or the
+   file is gone now. If you are not sure, treat it as public. Do steps 2 to 4 for
+   everything private that you find, and for `.git`.
 2. Handle each result. More than one row can apply:
 
    | Found | What to do |
    |---|---|
-   | A hidden file, or a link to one, that contains a password, token or key, personal data or other private data | It was public. Remove the file or link now. Replace each password, token or key (step 3). For personal data, also start step 4 now: there can be a legal deadline |
-   | A link into `.git` | Remove it. If the repository URL ever contained a username, password or token, replace that credential (step 3). If the link was to the whole `.git` directory and the repository is private, its history can have been public too, with removed files and the names and email addresses of authors. Check it as in steps 3 and 4 |
+   | A hidden file, or any file that a link leads to, also below a linked directory, that contains a password, token or key, personal data or other private data | It was public. Remove the file or link now. Replace each password, token or key (step 3). For personal data, also start step 4 now: there can be a legal deadline |
+   | A link into `.git`, or to a directory that contains `.git`, such as `static/r -> ..` | Remove it. If the repository URL ever contained a username, password or token, replace that credential (step 3). If the link was to the whole `.git` directory, or to a directory that contains it, and the repository is private, its history can have been public too, with removed files and the names and email addresses of authors. Check it as in steps 3 and 4 |
+   | A link that the rules for links above do not allow, in `static/` or elsewhere, that your site needs | Replace it with a relative link that stays inside the directory, or with a copy of the file or directory. Both also work in v0.5.0. Otherwise it stops working after the upgrade, or BlogFlow does not start, as described above |
    | `static` itself, or something in it, is a link to a hidden file or directory, or leads through one, and your pages need it | Replace the link with a copy that has a public name, without any private files. Otherwise those files return 404 after the upgrade |
    | Another hidden file that a page, app or service uses by its URL, such as `.well-known/security.txt` | If it contains nothing private, save it under a public name and update the URL. If the URL must stay the same, have your proxy or CDN answer it from the new name, as described above for `security.txt` |
    | `index.html` | Rename it, for example to `guide.html`, and update links to it and to its directory |
@@ -2184,11 +2239,12 @@ Personal data includes the names and email addresses in the history in `.git`.
    must report, even if you removed the file earlier.
 
    - Before you stop, restart or upgrade BlogFlow, save the access log entries for the
-     file and for any link to it, from BlogFlow and from your proxy or CDN. Otherwise
-     the container logs can be lost. The entries can show who opened the file, but BlogFlow
-     does not log requests that a CDN answered from its cache. They contain IP
-     addresses, so save only the entries that you need, limit who can read them, and
-     delete them when you no longer need them.
+     file, for any link to it, and for every address below a link to a directory, such as
+     `/static/r/`, from BlogFlow and from your proxy or CDN. Otherwise the container logs
+     can be lost. The entries can show who opened the file, but BlogFlow does not log
+     requests that a CDN answered from its cache. They contain IP addresses, so save only
+     the entries that you need, limit who can read them, and delete them when you no
+     longer need them.
    - Find out now whether you must tell a data protection authority or the people
      affected, but do not wait for the answer before you upgrade: v0.5.0 can keep the
      file public. The rules and deadlines depend on the laws that apply to you. For
@@ -2212,11 +2268,17 @@ there as in steps 2 to 4: v0.5.0 may have published it.
 Those versions publish hidden files, link targets and directory listings again, and
 do not log `static file refused`. Before you roll back:
 
-1. Remove hidden files that contain private data, and links to them, from the content
-   and theme repositories, or from the source of a bind mount or ConfigMap. Clean the
-   repository, not only the volume: with an `emptyDir` volume, the old version makes a
-   fresh clone. Run the `find` command above again. Rely on its result, because the log
-   names only the first 20 files and does not check every directory.
+1. Remove hidden files that contain private data, and every link that leads to private
+   data, into `.git`, to a directory that contains either, or out of its own directory.
+   Do this in the content and theme repositories, or in the source of a bind mount or
+   ConfigMap. Clean the repository, not only the volume: with an `emptyDir` volume, the
+   old version makes a fresh clone.
+
+   To find them, run both `find` commands above again and follow each link to its end.
+   Check the links outside `static/` too: v0.5.0 can show the target of a linked template,
+   `.md` file or `static:` homepage on a page. Rely on this check, not on the log: the log
+   names only the first 20 refused files under `static/`, and does not check every
+   directory.
 
    Then restart BlogFlow and check that the change has arrived. If BlogFlow pulls the
    content, the log must say `content bootstrap: repository already up to date` or
