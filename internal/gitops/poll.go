@@ -8,6 +8,10 @@ import (
 	"time"
 )
 
+// pollPullTimeout bounds one poll pull. Not derived from the interval, which may
+// be 30 s; longer than the startup's 2 minutes, so a tick can finish its clone.
+const pollPullTimeout = 10 * time.Minute
+
 // PollStrategy periodically pulls from a git remote and reloads content
 // when changes are detected. This ensures all replicas eventually sync,
 // even when webhook delivery only reaches one pod.
@@ -21,6 +25,7 @@ type PollStrategy struct {
 	destPath string
 	cancel   context.CancelFunc
 	stopOnce sync.Once
+	stopErr  error
 	done     chan struct{}
 	mu       sync.Mutex
 	started  bool
@@ -76,22 +81,32 @@ func (p *PollStrategy) Start(ctx context.Context) error {
 	return nil
 }
 
-// Stop gracefully shuts down polling. Idempotent via sync.Once.
-// Blocks until the background goroutine exits.
-func (p *PollStrategy) Stop(_ context.Context) error {
+// Stop cancels polling and waits for the loop, bounded by ctx: an unpacking pull
+// does not see the cancel (#397). A second call returns the first result.
+func (p *PollStrategy) Stop(ctx context.Context) error {
 	p.stopOnce.Do(func() {
-		if p.cancel != nil {
-			p.cancel()
+		p.mu.Lock()
+		started := p.started
+		cancel := p.cancel
+		p.mu.Unlock()
+
+		if started {
+			cancel()
+			select {
+			case <-p.done:
+			case <-ctx.Done():
+				p.stopErr = ctx.Err()
+				p.logger.Warn("poll sync: the in-flight pull did not finish inside the stop budget",
+					"action", "poll_pull_abandoned",
+					"repo", SanitizeURL(p.repoURL),
+					"error", ctx.Err(),
+				)
+			}
 		}
 		p.logger.Info("poll strategy stopped")
 	})
-	p.mu.Lock()
-	started := p.started
-	p.mu.Unlock()
-	if started {
-		<-p.done
-	}
-	return nil
+
+	return p.stopErr
 }
 
 // Name returns the strategy name.
@@ -133,8 +148,16 @@ func (p *PollStrategy) loop(ctx context.Context) {
 func (p *PollStrategy) tick(ctx context.Context) {
 	p.logger.Debug("poll tick: pulling content")
 
-	changed, err := p.puller.CloneOrPull(ctx, p.repoURL, p.branch, p.destPath)
+	pullCtx, cancel := context.WithTimeout(ctx, pollPullTimeout)
+	defer cancel()
+
+	changed, err := p.puller.CloneOrPull(pullCtx, p.repoURL, p.branch, p.destPath)
 	if err != nil {
+		// A cancelled parent is a shutdown, not a failed sync.
+		if ctx.Err() != nil {
+			p.logger.Info("poll pull cancelled — shutting down", "error", err)
+			return
+		}
 		p.logger.Error("poll pull failed", "error", err)
 		return
 	}

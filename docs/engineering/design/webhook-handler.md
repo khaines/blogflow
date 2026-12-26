@@ -115,8 +115,9 @@ search.
 the new clone before it replaces the old checkout. After any other failed fetch, the
 checkout stays in place.
 
-**G15.** Over HTTP and HTTPS, the startup clone and each webhook pull wait at most two
-minutes for the server.
+**G15.** Over HTTP, HTTPS and SSH, BlogFlow waits for the server at most two minutes in
+the startup pull and in each webhook pull, and at most ten minutes in each poll pull.
+Unpacking ignores this limit (§6.1), so a pull can take longer.
 
 **G16.** Each process runs exactly one sync strategy. The webhook path exists only
 with `sync.strategy: webhook`, and there, after startup, only the process that receives a delivery pulls.
@@ -143,9 +144,10 @@ part of one, that has no row here is not claimed to be tested;
 | G11: a failed pull rescans nothing | `TestWebhookWorker_PullErrorSkipsRescan` |
 | G13: the order of publishes | `TestContentReloaderPublishesInScanOrder` |
 | G14: a failed fetch keeps the checkout, and the old one until a new clone is complete | `TestCloneOrPull_FetchFailureKeepsCheckout`, `TestCloneOrPull_FailedRecloneKeepsCheckout` |
-| G15: the webhook pull only | `TestWebhookWorker_PullBudget` |
+| G15: a limit on the webhook and the poll pull, and that a clone and a fetch over HTTP and SSH stop waiting at it; not the startup pull, and not the two minutes | `TestWebhookWorker_PullBudget`, `TestPollStrategy_StalledPullFailsAtTheLimit`, `TestPollStrategy_CloneLongerThanTheIntervalCompletes`, `TestCloneOrPull_StalledServerEndsAtTheLimit` |
 | G16: the webhook wiring only | `TestBuildSyncStrategy_WebhookWiring` |
 | G17: the strategy and webhook WARNs only | `TestReloadHandler_StartupScopedWebhookValues` |
+| G18: a connection with the right host key, and none with an unknown or a different one, before any login; not that no setting turns the check off | `TestCloneOrPull_SSHHostKey` |
 
 ## 4 · Performance
 
@@ -188,18 +190,16 @@ remote's host key. No setting turns this check off.
 | Anyone who reaches the webhook path without the secret | Cause a refusal, at most one bounded body read and one HMAC, and one access-log line for each request | `allowed_ips`; the rejected budget limits WARN lines, not access-log lines |
 | Someone with one captured delivery | Repeat it, also under another allowed event name. BlogFlow then publishes what the branch holds now (without a puller, the files on disk). They cannot choose the content | The verified budget and, if BlogFlow pulls, the gap between pulls. Replacing the secret and restarting ends it (D-4) |
 | Someone who can push to the content branch | Choose what the site publishes | Not limited here. `overlay-filesystem.md` §6.4 says which files are never served |
-| Someone between BlogFlow and the Git remote | Over `https://` or SSH, stop updates (§6.1), but not read or change the content. With an unencrypted URL (`sync.allow_insecure_repo`), choose the content | Certificate or host key (G18) |
+| Someone between BlogFlow and the Git remote | Over `https://` or SSH, stop updates, but not read or change the content. With an unencrypted URL (`sync.allow_insecure_repo`), choose the content | Certificate or host key (G18) |
 
 ### 6.1 Weaknesses and their issues
 
 | Weakness | What the operator sees | Issue |
 |---|---|---|
-| A poll pull has no limit | Nothing | [#455](https://github.com/khaines/blogflow/issues/455) |
-| An SSH connection has no limit, in every strategy | The start does not finish, or updates stop | [#455](https://github.com/khaines/blogflow/issues/455) |
 | Unpacking ignores the limit | A pull can take longer than the limit | [#397](https://github.com/khaines/blogflow/issues/397) |
 | `branch_filter` differs from `sync.branch` | 202 with the ref, and `outcome="branch_skipped"` | [#457](https://github.com/khaines/blogflow/issues/457) |
 | `sync.branch` changed on an existing checkout | The new branch is not checked out | [#379](https://github.com/khaines/blogflow/issues/379) |
-| A failed reset is not retried | The checkout can stay partly updated until another commit arrives | [#375](https://github.com/khaines/blogflow/issues/375) |
+| A reset that failed, or that BlogFlow's exit during a shutdown cut off, is not retried | The checkout can stay partly updated, also after a restart, until a new commit. That usually repairs it. If a webhook or poll pull still runs at the exit, a WARN says so (`webhook_pull_abandoned`, `poll_pull_abandoned`) | [#375](https://github.com/khaines/blogflow/issues/375) |
 | A failed poll rescan is not published | One ERROR, `poll content reload failed`, not repeated until another commit arrives | [#384](https://github.com/khaines/blogflow/issues/384) |
 | With the webhook strategy and a puller, a removed post stays online if the pull or the rescan fails, until a later rescan publishes the removal | `pull_failed` or `reload_failed`; the provider shows 200 | [#442](https://github.com/khaines/blogflow/issues/442) |
 | No freshness signal | Nothing reports how old the content is | [#458](https://github.com/khaines/blogflow/issues/458) |

@@ -56,7 +56,7 @@ func TestPollStrategy_TriggersAtInterval(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	cancel()
 
-	if err := s.Stop(ctx); err != nil {
+	if err := s.Stop(context.Background()); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 }
@@ -210,10 +210,10 @@ func TestPollStrategy_StopIsIdempotent(t *testing.T) {
 	cancel()
 
 	// Stop twice — should not panic or return error
-	if err := s.Stop(ctx); err != nil {
+	if err := s.Stop(context.Background()); err != nil {
 		t.Errorf("first Stop: %v", err)
 	}
-	if err := s.Stop(ctx); err != nil {
+	if err := s.Stop(context.Background()); err != nil {
 		t.Errorf("second Stop: %v", err)
 	}
 }
