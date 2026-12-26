@@ -2383,10 +2383,11 @@ Write the value with a unit, such as `5s`.
 - **Docker Compose:** the site is down, and the container restarts until the value
   is fixed. After a change to `site.yaml`, run `docker compose restart blogflow`.
   After a change to an environment variable, run `docker compose up -d`.
-- **Azure Container Apps:** the new revision does not become healthy, and traffic
-  stays on the previous one. The `Deploy` workflow in this repository fails. Correct
-  the variable where you set it. If that is `container-app.bicep`, run a full Bicep
-  deployment: with the `Deploy` workflow, push the change to `main`, or select
+- **Azure Container Apps:** the new revision does not become healthy. Check which revision
+  receives the traffic with the command in
+  [`SETUP.md`](../deploy/azure/SETUP.md#7-first-deploy). The `Deploy` workflow in this
+  repository fails. Correct the variable where you set it. If that is `container-app.bicep`, run
+  a full Bicep deployment: with the `Deploy` workflow, push the change to `main`, or select
   `full_deploy` in a manual run. An image-only update keeps the old value.
 
 **Changing a timeout**
@@ -3008,7 +3009,7 @@ the settings that it starts with.
    [Repository URL rules](#repository-url-rules), but do not remove the old checkout or
    start the old version yet. v0.5.0 publishes hidden files, link targets and directory
    listings again, and it can send the current git credential to an old repository URL.
-   Those steps also say when you must not restore old settings.
+   Those steps also say not to go back to old settings.
 2. Remove `metrics_public` from `site.yaml`, whatever its value. Otherwise v0.5.0 exits
    with `field metrics_public not found`. `kubectl rollout undo` does not do this for you,
    because it does not restore ConfigMaps. The environment variable can stay: v0.5.0
@@ -3196,6 +3197,11 @@ If BlogFlow refuses a value after the upgrade:
 - **Kubernetes, with the default rolling update:** the new pod crash-loops, the
   previous pod keeps serving, and the rollout stalls.
 - **Docker or Compose:** the site is down until the value is fixed.
+- **Azure Container Apps, set up as in `deploy/azure`:** the new revision does not become
+  healthy, and the older one stays active. Do not assume that the site is still up: open it,
+  and check which revision receives the traffic with the command in
+  [`SETUP.md`](../deploy/azure/SETUP.md#7-first-deploy). The `Deploy` workflow waits up to
+  about 5 minutes for the new revision, then fails and deactivates nothing.
 
 If you need the development opt-in, set `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO` rather
 than the `site.yaml` key. You can set it before the upgrade, because v0.5.0
@@ -3206,7 +3212,11 @@ rollout will not start.
 
 **Rolling back to v0.5.0 or older**
 
-Before every rollback, do all ten, in this order:
+These versions do not have the security fixes made since then. Go back only for as long
+as you must.
+
+Before every rollback, do all ten, in this order. If Argo CD or Flux manages the
+deployment, change settings in Git, because it can undo a change made by hand:
 
 - **Remove hidden files.** Do step 1 under "Rolling back to v0.5.0 or older" in
   [Static asset rules](#static-asset-rules), if you have not done it yet, and then
@@ -3274,7 +3284,8 @@ Before every rollback, do all ten, in this order:
 - **Check the repository.** Check that it can be reached and that the credential works.
   Set the credential with `BLOGFLOW_GIT_TOKEN` or `BLOGFLOW_GIT_SSH_KEY`, not in the URL.
   v0.5.0 may delete the checkout when a fetch fails, and the site then has only the
-  embedded defaults until a clone succeeds.
+  embedded defaults until a clone succeeds. Only the `poll` strategy tries again by itself.
+  Otherwise, restart BlogFlow when the repository can be reached.
 
 - **Check your proxy.** Those versions accept `X-Request-Id`, `traceparent`, `tracestate` and
   `baggage` from everyone, so keep the proxy settings that remove or replace them, also when you
@@ -3299,10 +3310,16 @@ Before every rollback, do all ten, in this order:
   delivery gets a `403`, and with neither, everyone who comes through the proxy still passes
   `allowed_ips`.
 
-- **Plan a restart after every push.** Do this only if `--content` goes through git-sync's
-  link, such as `/data/content/current`. Those versions read the link only when they start.
-  After a push, the site is empty, or it still shows the old content with the posts that you
-  removed, until you restart BlogFlow.
+- **Plan a restart after every push.** Do this in these two cases:
+
+  **With `sync.strategy: webhook`:** v0.5.0 answers a delivery with `200` but does not pull, so
+  a push appears only after a restart. Until then, a post that you removed stays public. Do only
+  the third of the steps below, and do "Check the repository" above again before each restart.
+
+  **If `--content` goes through git-sync's link,** such as `/data/content/current`: those
+  versions read the link only when they start. After a push, the site is empty, or it still
+  shows the old content with the posts that you removed, until you restart BlogFlow. Do all
+  three steps:
 
   1. Remove `--stale-worktree-timeout` from git-sync's arguments, together with the version
      change. git-sync then deletes the old checkout at once, so a forgotten restart normally
@@ -3313,8 +3330,8 @@ Before every rollback, do all ten, in this order:
      `kubectl rollout restart deployment/blogflow -n blogflow`. Then open a page that the push
      changed. If the push removed a post, check that its address returns 404.
 
-  When you return to the new version, add `--stale-worktree-timeout=10s` again, together with
-  the version change.
+  If you did step 1, add `--stale-worktree-timeout=10s` again when you return to the new
+  version, together with the version change.
 
 - **Fix empty variables.** The new version ignores a number, `true`/`false` or duration
   variable that is set but empty, and names it in its log line `empty env vars ignored`.
@@ -3353,10 +3370,7 @@ argument of a git-sync sidecar. Ignore a username, password or token in the URL
 when you compare.
 
 - **There was never one, or it was always the same `https://`, `ssh://` or
-  `user@host:path` URL:** go back to the old version as usual. `helm rollback` and
-  `kubectl rollout undo` also bring back a credential written directly in the old
-  settings, so check that it still works. A credential in a Kubernetes Secret that
-  you manage separately is not changed.
+  `user@host:path` URL:** follow the steps below, but skip step 2.
 - **Anything else, however long ago it changed:** follow all the steps below.
 
 In the second case, v0.5.0 can send the current credential to the old URL, even
@@ -3364,14 +3378,22 @@ over `http://`. The old URL can come back from the old settings or from the old
 checkout. Emptying the volume does not protect you from the old settings, and
 correct settings do not protect you from the old checkout.
 
-1. **Keep the current settings, and change only the version.** Do not use
-   `helm rollback`, `kubectl rollout undo`, an old Azure Container Apps revision,
-   a reverted Git commit, or an old manifest, values, Compose, `.env` or unit
-   file, even if the content volume is empty. They can bring back the old URL.
-   Make sure that every place that sets the URL has the current one, and that it
-   is `https://`, `ssh://` or `user@host:path`. If Argo CD or Flux manages the
-   deployment, pause its sync first, and commit the version change before you
-   resume it.
+1. **Keep the current settings, and change only the version.** Do not use `helm rollback`,
+   `kubectl rollout undo`, an old Azure Container Apps revision, a reverted Git commit, or an
+   old manifest, values, Compose, `.env` or unit file, even if the content volume is empty. They
+   can bring back the old URL or a secret that you replaced, and undo what you changed above.
+   Without a revision number, the first two undo only the last change. If that was a setting, or
+   for `kubectl` a restart, they report success while the new version keeps running. If you want
+   an old setting back, change it in the current settings, and check it against the list above.
+
+   Make sure that every place that sets the URL has the current one, and that it is `https://`,
+   `ssh://` or `user@host:path`. Then stop what would put the new version back:
+   - **Argo CD or Flux:** pause its sync until step 3.
+   - **The `Deploy` workflow of this repository,** if your fork or copy uses it: disable
+     it until you upgrade again, under **Actions** in the browser or with
+     `gh workflow disable deploy.yml --repo <owner>/<repo>`. Its next run would deploy a
+     build of `main`. Disabling does not stop a run that already exists: let a running one
+     finish, and cancel those that are queued or wait for approval.
 2. **Remove the old checkout,** even if the log says that the saved URL was
    replaced. When v0.5.0 already has a checkout, it ignores the configured URL and
    fetches from the URL saved in the checkout.
@@ -3402,24 +3424,37 @@ correct settings do not protect you from the old checkout.
    - **If the files are read-only:** do the same as their owner or as root. If the
      volume cannot be written at all, attach a new, empty one that BlogFlow can
      write to.
-3. Change the version in the current settings, and start BlogFlow:
-   - **kubectl** (add `-n <namespace>` to both commands; the second one is only
-     needed if you scaled to 0, with your own replica count):
+3. Change the version in the current settings, and start BlogFlow. If the list above told
+   you to change a setting together with the version, make both changes at once.
+   - **Argo CD or Flux:** commit the old image tag and every setting that you changed for the
+     rollback, then resume the sync. Change only the image: keep the chart or manifests of
+     the new version, because those from v0.5.0 can make `/metrics` public. Do not use the
+     commands below.
+   - **kubectl,** not for a Helm release: set the old image in your manifest too, or the next
+     `kubectl apply` puts the new version back. If you also change a setting, change both in the
+     manifest and apply it, instead of the commands below. Add `-n <namespace>` to both
+     commands; the second one is only needed if you scaled to 0, with your own replica count:
 
      ```bash
      kubectl set image deployment/blogflow blogflow=ghcr.io/khaines/blogflow:0.5.0
      kubectl scale deployment/blogflow --replicas=1
      ```
 
-   - **Helm** (this also restores the replica count; add `-n <namespace>` if you use
-     one, and add `--force-conflicts` if Helm reports a conflict on
-     `.spec.replicas`):
+   - **Helm** (this also restores the replica count; add `-n <namespace>` if you use one, and
+     with Helm 4 add `--force-conflicts` if it reports a conflict on `.spec.replicas`). Use the
+     chart of the new version, not the one from v0.5.0, and keep `--reuse-values`. Otherwise you
+     can lose the ops port, and `/metrics` is then public. If you keep a values file, change the
+     tag there too. If you also change a setting, change it in that file and add
+     `-f <values-file>`. If you change `env` in that file, list every variable that you want to
+     keep, also the ops port, because the list replaces the old one. To remove all variables,
+     write `env: []`: without `env` in the file, the old list stays.
 
      ```bash
      helm upgrade blogflow deploy/helm/blogflow/ --reuse-values --set image.tag=0.5.0
      ```
 
-   - **Azure Container Apps** (this changes only the image, in a new revision):
+   - **Azure Container Apps** (this changes only the image, in a new revision; if you also
+     change a setting, add `--set-env-vars` or `--remove-env-vars`):
 
      ```bash
      az containerapp update --name <app-name> --resource-group <rg-name> \
@@ -3427,9 +3462,19 @@ correct settings do not protect you from the old checkout.
      ```
 
    - **Docker Compose:** set the old image, then run `docker compose up -d`.
-   - **Bare metal:** put the old binary back and start it.
-4. Check the log for `clone complete` with the current repository URL. If a
-   git-sync sidecar fetches the content, check the git-sync log instead.
+   - **Bare metal:** stop BlogFlow if it is running, put the old binary back and start it.
+4. Check that the old version runs and has your content:
+   - **Kubernetes:** wait for `kubectl rollout status deployment/blogflow` to finish. If it does
+     not, the new version may still be serving. The log of the pod that is not ready says why.
+   - **Azure Container Apps:** list the revisions with the command in
+     [`SETUP.md`](../deploy/azure/SETUP.md#7-first-deploy). When the revision from step 3 is
+     healthy and receives all traffic, deactivate every other active one, with the command
+     in step 2 of the upgrade steps above. Until then, they keep running, and you keep
+     paying for them.
+   - **Everywhere:** in the BlogFlow log, the line `blogflow starting` must show the old
+     version. Unless you skipped step 2, there must also be a `clone complete` with the
+     current repository URL. If a git-sync sidecar fetches the content, check the git-sync
+     log instead of `clone complete`. Then open your site.
 
 ### Webhook secret
 
