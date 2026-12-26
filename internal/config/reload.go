@@ -35,8 +35,9 @@ func (l *Loader) reloadCtx(ctx context.Context) (*Config, error) {
 	cfg, err := l.Load()
 	if err != nil {
 		span.SetAttributes(attribute.Bool("config.success", false))
-		span.SetStatus(codes.Error, err.Error())
-		span.RecordError(err)
+		// No error text on the span: it can quote a config value such as an
+		// address, and the export filter covers neither status text nor events.
+		span.SetStatus(codes.Error, "config reload failed")
 		return nil, err
 	}
 	span.SetAttributes(attribute.Bool("config.success", true))

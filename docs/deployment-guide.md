@@ -1497,9 +1497,9 @@ server:
 | An address in the list | Taken from `X-Forwarded-For` | Used, so the proxy must control them |
 | Any other address | The address of the connection | Ignored. BlogFlow makes its own request ID and starts a new trace |
 
-The path, the query string and the method in the access log always come from the visitor.
-On trace spans, the path, the method, the `Host` name and port, and the user agent come from
-the visitor too, unless your proxy replaces them.
+The path and the method in the access log come from the visitor, whether or not your proxy is
+in the list. On trace spans, the path, the method, the `Host` name and port, and the user agent
+come from the visitor too, unless your proxy replaces them.
 
 **Setting it up**
 
@@ -1704,14 +1704,18 @@ image, and that version does not have this change.
 
 For each request that it logs, BlogFlow writes a `request` line with the time, method, path,
 status, duration and `request_id`, the address that the connection came from (`remote`), and
-the client IP as resolved above (`client_ip`). The path includes the query string, except for
-`/search`, so it can hold personal data that was part of a link. Some other lines also hold an
-address, for example as `ip`, `peer_ip` or inside `error`. If [tracing](#tracing) is on,
-BlogFlow also sends spans to your OTLP endpoint, which another company may run. A request span
-holds the path, the method, the `Host` name and port, and the browser's user agent. BlogFlow
-removes the query string and the visitor's IP address before it sends the span. The `trace_id`
-on the `request` line links the line to its trace. If `OTEL_METRICS_EXPORTER` is set too,
-the `http.server.*` metrics carry the `trace_id` and `span_id` of some requests.
+the client IP as resolved above (`client_ip`). The path is logged without the query string. It
+can still hold personal data, such as a name or an e-mail address that is part of a link. An
+encoded question mark (`%3F`) belongs to the path, so the text after it is logged too. Some
+other lines also hold an address, for example as `ip`, `peer_ip` or inside `error`.
+
+If [tracing](#tracing) is on, BlogFlow also sends spans to your OTLP endpoint, which another
+company may run. A request span holds, among other things, the path, the method, the `Host`
+name and port, and the browser's user agent. BlogFlow removes the query string and the
+visitor's IP address before it sends the span. If a config reload fails, the log holds the full
+error, and the span says only that the reload failed. The `trace_id` on the `request` line
+links the line to its trace. If `OTEL_METRICS_EXPORTER` is set too, the `http.server.*` metrics
+carry the `trace_id` and `span_id` of some requests.
 
 **Who keeps it, and for how long.** BlogFlow does not store its log, its spans or these metrics.
 The services that collect them do, for as long as you set there. The repository's
@@ -1739,10 +1743,16 @@ proxy's own log for the address instead, and match BlogFlow's lines by time and 
 visitors opened the same page at about the same time, you cannot tell whose line it is. Do not
 hand such a line over, and tell the visitor what you could not identify.
 
+**Log lines from v0.5.0 and older.** These versions also write the query string into `path`,
+and do so again after a rollback. v0.5.0 leaves it out only if the path is exactly `/search`:
+for `/search/` or `//search`, the search words are in the log. An upgrade does not change lines
+that are already stored. Delete those that you no longer need, also in backups.
+
 **Traces from v0.5.0.** v0.5.0 also sends the visitor's address (`client.address`,
 `network.peer.address`) to the trace backend, and does so again after a rollback. Search those
-traces for the address itself, because v0.5.0 writes no `trace_id` on the `request` line. Do not
-rely on `client.address` alone: a visitor can choose its value.
+traces for the address itself, because v0.5.0 writes no `trace_id` on the `request` line. Do
+not rely on `client.address` alone: a visitor can choose its value. If a config reload fails,
+v0.5.0 also sends the error text, which can quote an address from your `site.yaml`.
 
 ---
 
@@ -2102,7 +2112,7 @@ OTEL_SERVICE_NAME=blogflow        # default: "blogflow"
 - Content scans (directory walk, front-matter parsing)
 - Git operations (clone, pull, diff)
 - Template rendering (template name, render duration)
-- Config reloads (reload trigger, changed keys)
+- Config reloads (whether the reload succeeded)
 - Overlay FS resolution (layer lookups, cache hits/misses)
 
 BlogFlow removes query strings and visitors' IP addresses from spans before it sends them.
