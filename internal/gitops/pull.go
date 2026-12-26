@@ -137,9 +137,16 @@ func NewPuller(authCfg *AuthConfig, logger *slog.Logger, opts ...PullerOption) (
 // (config.ValidateRepoURL and the --content-repo check); a new caller must call
 // config.CheckRepoURLCredentials with what it knows about the token before handing
 // a URL here.
+// A ctx without a deadline gets pollPullTimeout, so no caller can forget the limit.
 func (p *Puller) CloneOrPull(ctx context.Context, repoURL, branch, destPath string) (changed bool, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, pollPullTimeout)
+		defer cancel()
+	}
 
 	tracer := otel.Tracer("github.com/khaines/blogflow/gitops")
 	ctx, span := tracer.Start(ctx, "gitops.CloneOrPull")
@@ -181,6 +188,8 @@ func (p *Puller) CloneOrPull(ctx context.Context, repoURL, branch, destPath stri
 		// name deleted, and the pull below brings the tracked tree back.
 		span.SetAttributes(attribute.Bool("gitops.tolerated_orphan_record", true))
 	}
+	// Before the decision below: a re-clone needs the space too.
+	p.removePartialPacks(destPath)
 
 	if _, err := os.Stat(filepath.Join(destPath, ".git")); err == nil {
 		span.SetAttributes(attribute.String("gitops.operation", "pull"))
@@ -654,7 +663,12 @@ func (p *Puller) clone(ctx context.Context, repoURL, branch, destPath string) (r
 		NoCheckout:    sparse,
 	}
 
+	proxyOpts, release := bindSSH(ctx, cloneURL)
+	defer release()
+	opts.ProxyOptions = proxyOpts
+
 	repo, err := git.PlainCloneContext(ctx, destPath, false, opts)
+	err = pullEnded(ctx, err)
 	if err != nil {
 		return fmt.Errorf("gitops: clone %s: %w", SanitizeURL(repoURL), err)
 	}
@@ -754,12 +768,15 @@ func (p *Puller) pull(ctx context.Context, repoURL, branch, destPath string) (_ 
 	if plan.warnMoved {
 		span.SetAttributes(attribute.Bool("gitops.remote_override", true))
 	}
+	proxyOpts, release := bindSSH(ctx, plan.fetchURL)
+	defer release()
 	fetchErr := pullFetch(repo, ctx, &git.FetchOptions{
-		RemoteURL: plan.fetchURL,
-		Auth:      auth,
-		Depth:     p.depth,
-		Tags:      git.NoTags,
-		Force:     true,
+		RemoteURL:    plan.fetchURL,
+		Auth:         auth,
+		Depth:        p.depth,
+		Tags:         git.NoTags,
+		Force:        true,
+		ProxyOptions: proxyOpts,
 	})
 
 	switch {
@@ -777,7 +794,7 @@ func (p *Puller) pull(ctx context.Context, repoURL, branch, destPath string) (_ 
 		// media are read from it on every request, so removing it would take the
 		// site's content offline until a later clone succeeded, and with the poll
 		// strategy that would repeat on every tick.
-		return false, fetchErr
+		return false, pullEnded(ctx, fetchErr)
 	}
 
 	// Resolve the remote tracking ref and hard-reset the worktree.
@@ -1124,6 +1141,8 @@ func (e *keepCheckoutError) Is(target error) bool { return target == errCheckout
 // as go-git errors, and post-fetch failures are excluded by errAfterFetch.
 func pullFailureNeedsReclone(err error) bool {
 	switch {
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return false // stopped, whatever the transport then reported
 	case err == nil:
 		return false
 	case errors.Is(err, errAfterFetch):
@@ -1800,6 +1819,32 @@ func (p *Puller) removeScaffolding(destPath string, names []string) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// partialPackName matches go-git's temp packs only: git's own have 6 characters
+// after the prefix, and an operator's git may be using them.
+var partialPackName = regexp.MustCompile(`^tmp_pack_[0-9]{7,}$`)
+
+// removePartialPacks deletes the temp packs that go-git leaves in .git when a
+// download is cut. Symlinked directories are left alone: they may be shared.
+// A failure is only logged, because it must not stop the sync.
+func (p *Puller) removePartialPacks(destPath string) {
+	dir := destPath
+	for _, name := range []string{".git", "objects", "pack"} {
+		if dir = filepath.Join(dir, name); !hasRealDir(dir) {
+			return
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	for _, e := range entries {
+		if e.Type().IsRegular() && partialPackName.MatchString(e.Name()) {
+			err = errors.Join(err, vfs.remove(filepath.Join(dir, e.Name())))
+		}
+	}
+	if err != nil {
+		p.logger.Warn("could not remove the leftovers of a cut download; the next sync tries again",
+			"dest", destPath, "error", err)
+	}
 }
 
 // isScaffoldingName reports whether a top-level entry inside destPath carries one
