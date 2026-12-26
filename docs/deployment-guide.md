@@ -849,7 +849,8 @@ checkout beside the old one before swapping, so the volume needs at least twice
 the clone size:
 
 * **PVC** — size the claim that backs the content volume to at least 2× the
-  clone. If you supply your own claim (`persistence.content.existingClaim`),
+  clone. You create this claim yourself, also with the
+  [Helm chart](#helm-chart-installation). If the claim already exists,
   resize it before upgrading; expanding a bound claim requires
   `allowVolumeExpansion` on the StorageClass. Without the headroom a re-clone
   fails with `ENOSPC` while staging: the checkout is kept and still served, but
@@ -858,7 +859,7 @@ the clone size:
 * **`emptyDir` (the chart default when `persistence.content.enabled` is false)** —
   the doubling is charged to node ephemeral storage, which has no separate
   knob in that shape. Set `resources.requests.ephemeral-storage` to at least 2×
-  the clone so the scheduler accounts for it, and enable the content PVC for
+  the clone so the scheduler accounts for it, and use a claim instead for
   repos above a few hundred MiB. Do not use an `emptyDir` `sizeLimit`: going
   over it evicts the pod, possibly in the middle of a swap.
 
@@ -2247,8 +2248,19 @@ Key configuration areas:
 | `sync.sidecar.*` | git-sync image, repo URL, branch, poll period, resources |
 | `sync.webhook.*` | Webhook path, secret, branch filter, rate limit |
 | `siteConfig` | Full `site.yaml` content (title, base URL, cache, feed, etc.) |
+| `persistence.*` | Volumes for content and theme, from claims that you create (off by default) |
 | `ingress` | Ingress class, TLS, hosts (disabled by default) |
 | `resources` | CPU/memory requests and limits |
+
+**Persistent volumes.** The chart does not create a PersistentVolumeClaim. To use a claim,
+create it yourself. Then, under `persistence.content` or `persistence.theme`, set `enabled` to
+`true` and `existingClaim` to the name of the claim. With `sync.strategy: sidecar`, the chart
+ignores `persistence.content`. BlogFlow in this chart does not read either volume yet
+([#383](https://github.com/khaines/blogflow/issues/383)), so a claim does not change your site
+today. The comments under `persistence` in
+[`values.yaml`](../deploy/helm/blogflow/values.yaml) say how to set it up, and what happens in
+an upgrade, with several replicas and after `helm uninstall`. For the size of a content claim,
+see [Size the content volume for two checkouts](#volume-strategy-2).
 
 ### Upgrading
 

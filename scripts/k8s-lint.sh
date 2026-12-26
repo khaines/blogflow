@@ -19,3 +19,5 @@ chart --set sync.strategy=webhook --set sync.webhook.secret=ci-placeholder
 chart --set sync.strategy=sidecar --set sync.sidecar.repo=https://github.com/example/content.git
 chart --set service.opsPort=9090
 chart --set ingress.enabled=true --set pdb.enabled=true
+chart --set persistence.content.enabled=true --set persistence.content.existingClaim=content \
+	--set persistence.theme.enabled=true --set persistence.theme.existingClaim=theme

@@ -132,3 +132,18 @@ an unauthenticated port to the internet.
 {{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+Refuse a persistent volume without a claim: the chart creates none. With the
+sidecar strategy the content volume is always an emptyDir, so it is not checked.
+*/}}
+{{- define "blogflow.validatePersistence" -}}
+{{- range $name := list "content" "theme" -}}
+{{- if not (and (eq $name "content") (eq $.Values.sync.strategy "sidecar")) -}}
+{{- $volume := index $.Values.persistence $name -}}
+{{- if and $volume.enabled (not ($volume.existingClaim | default "" | toString | trim)) -}}
+{{- fail (printf "persistence.%[1]s.enabled is true, but persistence.%[1]s.existingClaim is empty. The chart does not create a claim. Create a PersistentVolumeClaim in the namespace of this release and set persistence.%[1]s.existingClaim to its name, or set persistence.%[1]s.enabled to false. If you already created the claim %[2]s-%[1]s for this chart, set existingClaim to that name." $name (include "blogflow.fullname" $)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
