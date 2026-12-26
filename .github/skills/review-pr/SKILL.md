@@ -152,27 +152,27 @@ If a model **fails or times out**, proceed with the remaining models and note th
 
 ## Phase 4: Checklist-Based Quality Review
 
-### 4.1 Load Checklist Mapping
+### 4.1 Load the Topic Map
 
-Read the checklist mapping file at `.github/skills/review-pr/checklist-map.md`. This file maps file patterns, change types, and domains to specific engineering checklists.
+Read `.github/skills/review-pr/checklist-map.md`. It maps file patterns to review topics, and names a home for each topic.
 
-### 4.2 Match Files to Checklists
+### 4.2 Match Files to Topics
 
-For each changed file, determine which checklists apply based on the checklist map. A single file may trigger multiple checklists (e.g., a Go handler file might trigger both the "Go code quality" checklist and the "API design" checklist if it defines endpoints).
+For each changed file, collect the topics the map names. One file can carry several: a server handler carries component design, security, privacy and observability.
 
-### 4.3 Load Checklists
+### 4.3 Read Each Topic's Home
 
-Load each applicable checklist from `docs/engineering/checklists/`. Read the full checklist content so every item can be evaluated.
+Open the home the map names for each topic and read the part that governs this change. Quote the home and its heading if a written rule covers the finding. A defect is a finding even if no home names it.
 
-### 4.4 Evaluate Changes Against Checklists
+### 4.4 Evaluate Changes Against These Topics
 
-Walk through each checklist item and evaluate whether the PR's changes comply:
+For each topic, record one verdict:
 
-- **Pass**: The change satisfies the checklist item or the item is not applicable to this change.
-- **Fail**: The change violates the checklist item. Create a finding with the appropriate severity.
-- **Indeterminate**: Cannot tell from the diff alone. Flag as an `info`-level finding suggesting manual verification.
+- **Pass**: the change meets the rule, or the topic does not apply to this diff (say which).
+- **Fail**: the change breaks the rule, has a defect or a vulnerability (even if no document has a rule for it), or a document claims behaviour the code does not have. Create a finding with the appropriate severity.
+- **Indeterminate**: the repository does not settle it. Report it as an `info`-level finding with what was checked.
 
-Record every checklist violation as a finding in the standard format: `{severity, file, line, finding, recommendation}`.
+Record every Fail as a finding in the standard format: `{severity, file, line, finding, recommendation}`.
 
 ---
 

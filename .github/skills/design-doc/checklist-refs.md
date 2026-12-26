@@ -1,70 +1,40 @@
-# Design Document — Checklist Cross-References
+# Design Document — Section Cross-References
 
-This file maps each section of the design document template (`docs/engineering/design/000-template.md`) to the engineering checklists that should be consulted during generation. The `design-doc` skill reads the relevant checklists to ensure design decisions align with BlogFlow's engineering standards.
+This file maps each section of the design document template
+(`docs/engineering/design/000-template.md`) to the review topics it draws on. The rules of
+a topic live in one place, named by [Where Each Topic's Rules Live](../review-pr/checklist-map.md#where-each-topics-rules-live):
+this file names the topic, the map names the home. Reference the home; a restated value goes
+stale.
 
----
+## Section-to-Topic Mapping
 
-## Section-to-Checklist Mapping
+| Section | Title | Topics | What the section must settle |
+|---|---|---|---|
+| §1 | Overview | — | The component, its role, and why it exists; populated from the issue |
+| §2 | Logical Architecture | 01, 02 | Boundaries, order of operations, and what each part does not own |
+| §2.4 | Data Model / Schema | 02 | The state the component holds, and where each setting's home is |
+| §2.5 | API Surface | 02, 03 | The contract a caller sees: answers, meanings, and what they do not promise |
+| §3 | Functional Test Scenarios | 04 | Scenarios, and honest coverage: "covered" only with a test that fails when the behaviour is removed |
+| §4 | Performance | 08 | Load, bounds, and which numbers are measured rather than assumed |
+| §5 | Security | 05, 07 | Authentication on both sides of a boundary, data classification, input bounds |
+| §6 | Threat Model | 05 | Trust boundaries, and residual risks with the issue that carries each |
+| §7.1 | Logging Strategy | 09 | What is logged, what is deliberately not, and how volume is bounded |
+| §7.2 | Metrics & Dashboards | 09 | The signal that tells an operator the component works, and what "ok" does not mean |
+| §7.3 | Distributed Tracing | 09 | What a span covers; never a correlation the code does not create |
+| §7.4 | Alerting Rules | 09 | Whether a rule ships, and what a correct query would need if none does |
+| §8.1 | Rollout Strategy | 10 | Settings applied at startup, and the mechanism that makes the outcome observable |
+| §8.5 | Launch Checklist | 01, 05, 10 | Checks an operator can perform, each with what it proves |
+| §9 | Open Questions & Decisions | — | Each decision with its reason, and each open question with its issue |
+| §10 | References | — | The homes this document relies on |
 
-| Section | Title | Checklists | Purpose |
-|---------|-------|------------|---------|
-| §1 | Overview | — | No checklist — populated from issue and requirements |
-| §2 | Logical Architecture | 01, 02 | Architecture patterns, microservice design |
-| §2.4 | Data Model / Schema | 02 | Schema design conventions |
-| §2.5 | API Surface | 02, 03a | API contract conventions, Go-specific standards |
-| §3 | Functional Test Scenarios | 04, 04a, 04b | General testing, unit testing, integration testing |
-| §4 | Performance | 08 | Performance checklist |
-| §5 | Security | 05, 07 | Security checklist, privacy checklist |
-| §6 | Threat Model | 05 | Security checklist (threat modelling section) |
-| §7.1 | Logging Strategy | 09a | Logging checklist |
-| §7.2 | Metrics & Dashboards | 09b | Metrics checklist |
-| §7.3 | Distributed Tracing | 09c | Distributed tracing checklist |
-| §7.4 | Alerting Rules | 09b | Metrics checklist (alerting section) |
-| §8.1 | Rollout Strategy | 10 | Runtime environment checklist |
-| §8.5 | Launch Checklist | 01, 02, 05, 10, 13 | Architecture, microservice, security, runtime, IaC |
-| §9 | Open Questions | — | No checklist — populated during generation |
-| §10 | References | — | No checklist — assembled from consulted docs |
+## When a Section Has No Home
 
----
-
-## Checklist Reference Key
-
-| Number | Filename | Topic |
-|--------|----------|-------|
-| 01 | `01-architecture-checklist.md` | Architecture patterns |
-| 02 | `02-microservice-implementation-checklist.md` | Microservice design |
-| 03a | `03a-go-coding-standards.md` | Go coding standards |
-| 04 | `04-testing-checklist.md` | General testing |
-| 04a | `04a-unit-testing-checklist.md` | Unit testing |
-| 04b | `04b-integration-testing-checklist.md` | Integration testing |
-| 05 | `05-security-checklist.md` | Security |
-| 07 | `07-privacy-checklist.md` | Privacy / GDPR |
-| 08 | `08-performance-checklist.md` | Performance |
-| 09a | `09a-logging-checklist.md` | Logging |
-| 09b | `09b-metrics-checklist.md` | Metrics |
-| 09c | `09c-distributed-tracing-checklist.md` | Distributed tracing |
-| 10 | `10-runtime-environment-checklist.md` | Runtime / containers / K8s |
-| 13 | `13-infrastructure-as-code-checklist.md` | Infrastructure as Code |
-
-> **Note**: Not all checklists listed above may exist yet. They will be created in a future phase. If a checklist file is not found, skip it and note the gap.
-
----
-
-## Best-Practices Cross-References
-
-In addition to checklists, the following best-practices docs should be loaded for context during section generation:
-
-| Section | Best-Practices Doc | Purpose |
-|---------|-------------------|---------|
-| §2 | `01-architecture.md`, `02-microservices.md` | Architectural guardrails |
-| §3 | `04-testing.md` | Testing philosophy and standards |
-| §4 | `08-performance.md` | Performance standards and budgets |
-| §5, §6 | `05-security.md`, `07-privacy.md` | Security and privacy standards |
-| §7 | `09-telemetry-observability.md` | Observability standards |
-| §8 | `02-microservices.md` | Deployment and runtime standards |
-
----
+Some sections have no rule document because the rule does not exist yet. Write the
+section, state the guarantee, and mark the gap with the issue that carries the work. Do
+not invent a rule that no code enforces: a reviewer will certify it.
 
 ## Loading Instructions
 
-When loading checklists, read the full file from `docs/engineering/checklists/{filename}`. Focus on checklist items relevant to the component being designed, not every item in the checklist. Similarly, load best-practices docs for reference context — the design doc should **reference** these documents, not duplicate their content.
+1. Take the topics from the table above for the section being written.
+2. Open each topic's home in the [topic map](../review-pr/checklist-map.md#where-each-topics-rules-live) and read only the part that governs this component.
+3. Cite the home and the heading where a reader needs the detail; link, do not copy.

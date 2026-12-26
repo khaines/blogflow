@@ -44,8 +44,7 @@ This file maps file patterns and content signals to the specialist agent persona
 
 | Pattern | Priority | Notes |
 |---|---|---|
-| `docs/engineering/adr/*` | Critical | Architecture Decision Records |
-| `docs/engineering/design/*` | Critical | Design documents |
+| `docs/engineering/design/*` | Critical | Design documents, including the decisions they record in §9 |
 | `docs/engineering/research/*` | Critical | Architecture research documents |
 | `*.md` with "architecture" in path | Critical | Architecture-related Markdown |
 | _(new component)_ | Critical | Any file that introduces a new component — detected at review time |
@@ -126,10 +125,10 @@ This file maps file patterns and content signals to the specialist agent persona
 
 | Pattern | Priority | Notes |
 |---|---|---|
-| `**/compliance/**` | High | Compliance code and config |
-| `**/gdpr/**` | High | GDPR-specific code |
-| `**/privacy/**` | High | Privacy controls (also triggers security SME) |
-| `**/consent/**` | High | Consent management |
+| `internal/server/**` | High | What the access log records, client IP, request IDs, cookies |
+| `internal/otel/**` | High | What a span may export |
+| `internal/gitops/**` | High | Contributor data in the checkout, credentials in the log |
+| `defaults/templates/**` | High | Requests from the visitor's browser to other hosts |
 
 ---
 
@@ -150,7 +149,6 @@ This file maps file patterns and content signals to the specialist agent persona
 3. **Tie-breaking.** When two agents match the same number of files, prefer the agent with the higher priority level (Critical > High > Standard).
 4. **Cross-triggers.** Some patterns explicitly trigger a second agent (noted in the tables above). For example:
    - `**/terraform/**` → `cloud-native-site-reliability-engineer` **+** `cloud-native-distributed-systems-architect`
-   - `**/privacy/**` → `privacy-compliance-grc-lead` **+** `cloud-native-security-sme`
 
 ---
 

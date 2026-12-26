@@ -1,105 +1,83 @@
 # Checklist Map — PR Review Skill
 
-This file maps file patterns to engineering checklists so the `review-pr` skill knows which checklists to apply when reviewing a pull request. The skill reads this map, matches changed files against the patterns below, and loads the corresponding checklists from `docs/engineering/checklists/`.
-
----
+The first table maps changed files to review **topics**. The second names a home for each
+topic. Where another skill file says "checklist", it means the rules in the topic's home.
 
 ## Primary Mapping
 
-| File Pattern | Checklists | Notes |
+| Changed file pattern | Topics |
+|---|---|
+| `*.go` | 03 |
+| `cmd/blogflow/**` | 02, 03, 04, 05 |
+| `internal/content/**` | 02, 03, 04, 05 |
+| `internal/overlayfs/**` | 02, 03, 04, 05 |
+| `internal/config/**`, `internal/envfile/**`, `internal/csp/**`, `internal/urlpath/**` | 02, 03, 04, 05, 07 |
+| `internal/gitops/**` | 02, 03, 04, 05, 07 |
+| `internal/server/**` | 02, 03, 04, 05, 07, 09 |
+| `internal/search/**` | 02, 03, 04, 07, 08 |
+| `internal/otel/**` | 02, 03, 04, 05, 07, 09 |
+| `internal/theme/**` | 02, 03, 04, 05, 11 |
+| `*_test.go` | 03, 04 |
+| Hot-path or algorithmic Go code | 08 |
+| Go code that adds, changes or removes a log line, a metric or a span | 09 |
+| `defaults/templates/**`, `defaults/static/**`, `*.html`, `*.css` | 03, 05, 07 |
+| `Dockerfile*`, `docker-compose*.yml` | 05, 10 |
+| `deploy/**` | 05, 10, 13 |
+| `examples/**` | 05, 10, 11 |
+| `scripts/**` | 02, 04, 05 |
+| `.github/workflows/**` | 05, 10 |
+| `go.mod`, `go.sum`, `upstream/**`, `.github/dependabot.yml`, `.trivyignore.yaml` | 05 |
+| `.github/skills/**`, `.github/agents/**`, `.claude/**`, `CLAUDE.md` | 05, 11 |
+| `docs/**`, `*.md` | 11 |
+| `docs/engineering/design/**` | 01, 11 |
+| `docs/deployment-guide.md`, `docs/engineering/container-security.md` | 05, 10, 11 |
+| `CHANGELOG.md` | 11 |
+| Any file that adds or changes a log field, a span attribute, a metric label, a cookie, a request from the visitor's browser to another host, or how long logs are kept | 07, 09 |
+| A new top-level component directory | 01, 02 |
+
+## Where Each Topic's Rules Live
+
+| Topic | Home |
+|---|---|
+| 01 Architecture | [`docs/engineering/design/README.md`](../../../docs/engineering/design/README.md) and the design documents beside it; `CONTRIBUTING.md` [Architecture](../../../CONTRIBUTING.md#architecture); [`cloud-native-distributed-systems-architect-agent.md`](../../../docs/persona/agents/cloud-native-distributed-systems-architect-agent.md) |
+| 02 Component design | `CLAUDE.md` [Key Architecture Patterns](../../../CLAUDE.md#key-architecture-patterns); [`cloud-native-systems-engineer-agent.md`](../../../docs/persona/agents/cloud-native-systems-engineer-agent.md) |
+| 03 Code standards | `CONTRIBUTING.md` [Code Standards](../../../CONTRIBUTING.md#code-standards); [`.golangci.yml`](../../../.golangci.yml) |
+| 04 Testing | `CONTRIBUTING.md` [Testing](../../../CONTRIBUTING.md#testing); `Makefile` targets; [`scripts/e2e-test.sh`](../../../scripts/e2e-test.sh) |
+| 05 Security | `CLAUDE.md` [Security Principles](../../../CLAUDE.md#security-principles); [`container-security.md`](../../../docs/engineering/container-security.md); the deployment guide's [Webhook secret](../../../docs/deployment-guide.md#webhook-secret), [Client IP resolution](../../../docs/deployment-guide.md#client-ip-resolution), [Repository URL rules](../../../docs/deployment-guide.md#repository-url-rules), [Authentication Reference](../../../docs/deployment-guide.md#authentication-reference), [Content-Security-Policy rules](../../../docs/deployment-guide.md#content-security-policy-rules), [Static asset rules](../../../docs/deployment-guide.md#static-asset-rules), [Metrics exposure rules](../../../docs/deployment-guide.md#metrics-exposure-rules); [`webhook-handler.md`](../../../docs/engineering/design/webhook-handler.md) §2.1, §5 and §6; [`overlay-filesystem.md`](../../../docs/engineering/design/overlay-filesystem.md) §2.4 and §6.4; [`cloud-native-security-sme-agent.md`](../../../docs/persona/agents/cloud-native-security-sme-agent.md) |
+| 07 Privacy | The deployment guide's [Visitor data in logs and traces](../../../docs/deployment-guide.md#visitor-data-in-logs-and-traces) (what is recorded, who keeps it, how to find and delete it), [Client IP resolution](../../../docs/deployment-guide.md#client-ip-resolution), [Removing a post](../../../docs/deployment-guide.md#removing-a-post) and [Content-Security-Policy rules](../../../docs/deployment-guide.md#content-security-policy-rules); [`001-full-text-search.md`](../../../docs/engineering/design/001-full-text-search.md) §5.3, §7.1 and §7.3 (search terms); [`privacy-compliance-grc-lead-agent.md`](../../../docs/persona/agents/privacy-compliance-grc-lead-agent.md) for judgement, not for facts: where it differs from the guide, the guide is right |
+| 08 Performance | No written rules yet; judge from [`cloud-native-site-reliability-engineer-agent.md`](../../../docs/persona/agents/cloud-native-site-reliability-engineer-agent.md) |
+| 09 Observability | The deployment guide's [Metrics exposure rules](../../../docs/deployment-guide.md#metrics-exposure-rules), [Sync pull health](../../../docs/deployment-guide.md#sync-pull-health) and [Sidecar reload health](../../../docs/deployment-guide.md#sidecar-reload-health); [`cloud-native-site-reliability-engineer-agent.md`](../../../docs/persona/agents/cloud-native-site-reliability-engineer-agent.md) |
+| 10 Runtime environment | [`container-security.md`](../../../docs/engineering/container-security.md); the deployment guide's [Server timeout rules](../../../docs/deployment-guide.md#server-timeout-rules); [`deploy/helm/blogflow/values.yaml`](../../../deploy/helm/blogflow/values.yaml); [`cloud-native-site-reliability-engineer-agent.md`](../../../docs/persona/agents/cloud-native-site-reliability-engineer-agent.md) |
+| 11 Documentation | `CONTRIBUTING.md` [Changelog](../../../CONTRIBUTING.md#changelog) and [Mermaid Diagram Standards](../../../CONTRIBUTING.md#mermaid-diagram-standards); `CLAUDE.md` [Document Format](../../../CLAUDE.md#document-format); [`000-template.md`](../../../docs/engineering/design/000-template.md); [`.github/skills/update-changelog/SKILL.md`](../update-changelog/SKILL.md) |
+| 13 Infrastructure as Code | `deploy/**` and [`scripts/k8s-lint.sh`](../../../scripts/k8s-lint.sh); [`container-security.md`](../../../docs/engineering/container-security.md) [Image Pinning](../../../docs/engineering/container-security.md#image-pinning) |
+
+## Universal Topics
+
+- **03 Code standards** applies to every code change.
+- **05 Security** gets a light scan on every change. Apply it in full when a row
+  above names it, or when the change touches authentication, secrets, input
+  handling, file paths, network access or dependencies.
+
+## Topic Priority
+
+| Priority | Topics | Rule |
 |---|---|---|
-| **Go source code** | | |
-| `*.go` | 03, 03a | All Go files get coding conventions + Go standards |
-| `*.go` (in `cmd/`, `internal/`) | 03, 03a, 02, 04 | Component code also gets microservice + testing checklists |
-| `*_test.go` | 03, 03a, 04, 04a | Unit test files get unit-testing checklist |
-| `*_integration_test.go`, `test/integration/**` | 03, 03a, 04, 04b | Integration tests get integration-testing checklist |
-| `*.go` with logging calls | 03, 03a, 09a | Add logging checklist when log statements are present |
-| `*.go` with metrics instrumentation | 03, 03a, 09b | Add metrics checklist when metrics code is present |
-| `*.go` with tracing spans | 03, 03a, 09c | Add tracing checklist when tracing code is present |
-| `*.go` hot-path / algorithmic code | 03, 03a, 08 | Add performance checklist for perf-sensitive code |
-| **Templates & Themes** | | |
-| `*.html` | 03 | HTML templates reviewed with coding conventions |
-| `*.css` | 03 | Stylesheets reviewed with coding conventions |
-| `defaults/templates/**` | 03 | Default theme templates |
-| `defaults/static/**` | 03 | Default theme static assets |
-| **Infrastructure** | | |
-| `Dockerfile*`, `docker-compose*` | 10, 05 | Container definitions: runtime env + container security |
-| `deploy/**` | 10 | Deployment manifests |
-| `**/helm/**` | 10 | Helm charts |
-| `**/*.tf`, `**/*.tfvars` | 10, 13 | Terraform files: runtime env + IaC |
-| `**/pulumi/**` | 10, 13 | Pulumi files: runtime env + IaC |
-| **Auth / Security** | | |
-| `**/auth/**` | 05, 07 | **CRITICAL** — always apply security + privacy |
-| `**/security/**` | 05 | **CRITICAL** — always apply security |
-| `**/webhook/**` | 05 | **CRITICAL** — always apply security (signature verification) |
-| `**/gitops/**` | 05 | **CRITICAL** — always apply security (git credential handling) |
-| **User data handling** | | |
-| `**/user/**`, `**/profile/**`, `**/account/**` | 07, 05 | Privacy + security for user-facing data |
-| **Observability** | | |
-| `**/monitoring/**`, `**/telemetry/**`, `**/observability/**` | 09 | Telemetry overview for observability code |
-| Above paths with logging changes | 09, 09a | Add logging checklist |
-| Above paths with metrics changes | 09, 09b | Add metrics checklist |
-| Above paths with tracing changes | 09, 09c | Add tracing checklist |
-| **Documentation** | | |
-| `**/*.md` | 11, markdown-style-guide | Any Markdown file in any directory gets documentation + style checklists |
-| **Architecture** | | |
-| `docs/engineering/adr/*` | 01 | Architecture decision records |
-| New component directories | 01, 02 | Architecture + microservice for new components |
-| **IaC** | | |
-| `**/terraform/**` | 13, 10 | IaC + runtime environment |
-| `**/pulumi/**` | 13, 10 | IaC + runtime environment |
-| **CI/CD** | | |
-| `.github/workflows/*` | 10, 05 | Runtime environment + security (secrets, permissions) |
-
-### Checklist Number Key
-
-| Number | Filename | Topic |
-|---|---|---|
-| 01 | `01-architecture-checklist.md` | Architecture patterns |
-| 02 | `02-microservice-implementation-checklist.md` | Microservice design |
-| 03 | `03-coding-conventions-checklist.md` | General coding conventions |
-| 03a | `03a-go-coding-standards.md` | Go coding standards |
-| 04 | `04-testing-checklist.md` | General testing |
-| 04a | `04a-unit-testing-checklist.md` | Unit testing |
-| 04b | `04b-integration-testing-checklist.md` | Integration testing |
-| 05 | `05-security-checklist.md` | Security |
-| 07 | `07-privacy-checklist.md` | Privacy / GDPR |
-| 08 | `08-performance-checklist.md` | Performance |
-| 09 | `09-telemetry-observability-checklist.md` | Observability overview |
-| 09a | `09a-logging-checklist.md` | Logging |
-| 09b | `09b-metrics-checklist.md` | Metrics |
-| 09c | `09c-distributed-tracing-checklist.md` | Distributed tracing |
-| 10 | `10-runtime-environment-checklist.md` | Runtime / containers / K8s |
-| 11 | `11-documentation-support-checklist.md` | Documentation |
-| 13 | `13-infrastructure-as-code-checklist.md` | Infrastructure as Code |
-| — | `markdown-style-guide-checklist.md` | Markdown formatting |
-
-> **Note**: Not all checklists listed above may exist yet. They will be created in a future phase. If a checklist file is not found, skip it and note the gap in the review output.
-
----
-
-## Universal Checklists
-
-These checklists apply to **every PR** regardless of which files changed:
-
-- **03 — Coding Conventions** applies to all code files. Even if the Go-specific checklist (03a) also applies, the general conventions checklist is always included.
-- **05 — Security** receives a lightweight scan on all changes. The full security checklist is applied only when security-sensitive patterns match (auth, webhook, secrets, CI/CD), but a baseline security review is part of every PR.
-
----
-
-## Checklist Priority
-
-Priority determines whether a checklist can be deprioritized when a PR touches many areas. Higher priority checklists are never skipped.
-
-| Priority | Checklists | Rule |
-|---|---|---|
-| **CRITICAL** | 05 (Security) | Never skipped when file patterns match. Blocking issues from these checklists must be resolved before merge. |
-| **HIGH** | 03a (Go), 04 (Testing), 04a (Unit Testing), 04b (Integration Testing) | Applied to all matching code changes. Findings are expected to be addressed. |
-| **STANDARD** | 01 (Architecture), 02 (Microservice), 07 (Privacy), 08 (Performance), 09/09a/09b/09c (Observability) | Applied when file patterns match. Findings are recommendations; author discretion on edge cases. |
-| **SUPPLEMENTARY** | 11 (Documentation), markdown-style-guide | Applied to documentation files. Non-blocking unless docs are factually incorrect. |
-
----
+| **CRITICAL** | 05, 07 | Never skipped when a file pattern matches. A blocking finding must be resolved before merge. |
+| **HIGH** | 03, 04 | Findings are expected to be addressed. |
+| **STANDARD** | 01, 02, 08, 09, 10, 13 | Findings are recommendations; author discretion on edge cases. |
+| **SUPPLEMENTARY** | 11 | Non-blocking unless a document is factually wrong. |
 
 ## Loading Instructions
 
-When loading checklists, read the full file from `docs/engineering/checklists/{filename}`. Each checklist is a Markdown file with structured sections. Focus on checklist items relevant to the specific changes in the PR, not every item in the checklist.
+1. Match the changed files against the first table and collect the topics.
+2. For each topic, open the home named in the second table and read the part that
+   governs the change.
+3. Quote the home and the heading if a written rule covers the finding. A defect or a
+   vulnerability is a finding with its full severity even if no document has a rule
+   for it. If a finding asks for a rule that no home has, say that it proposes a new
+   rule.
+4. A change that moves a rule must move the home in the same change: a rule that
+   exists only in a review is not a rule.
+
+The verdicts are [Phase 4.4 of the review skill](./SKILL.md#44-evaluate-changes-against-these-topics):
+**Pass** (which includes "does not apply"), **Fail**, and **Indeterminate**.

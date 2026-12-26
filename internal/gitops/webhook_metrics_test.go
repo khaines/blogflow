@@ -2,6 +2,7 @@ package gitops
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -52,11 +54,17 @@ type failingBody struct{}
 
 func (failingBody) Read([]byte) (int, error) { return 0, errors.New("connection reset") }
 
+// noPull never runs: the handler can only leave a trigger behind.
+type noPull struct{}
+
+func (noPull) CloneOrPull(context.Context, string, string, string) (bool, error) { return false, nil }
+
 // These tests read the global counter, so they must not use t.Parallel.
 func TestWebhookRequestsTotal_CountsEveryExit(t *testing.T) {
 	const secret = "test-secret-min-32-bytes-long!!!!"
 	push := []byte(`{"ref":"refs/heads/main"}`)
 	other := []byte(`{"ref":"refs/heads/dev"}`)
+	wrongSig := "sha256=" + strings.Repeat("0", 64)
 
 	cases := []struct {
 		name     string
@@ -79,7 +87,14 @@ func TestWebhookRequestsTotal_CountsEveryExit(t *testing.T) {
 		{name: "reload failed", reload: errors.New("boom"), body: push, outcome: outcomeReloadFailed, wantCode: http.StatusInternalServerError},
 		{name: "missing signature", body: push, sig: "-", outcome: outcomeMissingSignature, wantCode: http.StatusUnauthorized},
 		{name: "malformed signature", body: push, sig: "sha256=bogus", outcome: outcomeInvalidSignature, wantCode: http.StatusUnauthorized},
-		{name: "wrong signature", body: push, sig: "sha256=" + strings.Repeat("0", 64), outcome: outcomeInvalidSignature, wantCode: http.StatusUnauthorized},
+		{name: "wrong signature", body: push, sig: wrongSig, outcome: outcomeInvalidSignature, wantCode: http.StatusUnauthorized},
+		// The signature decides before the filters: four rows from above, wrongly signed.
+		{name: "wrong signature, missing event", cfg: config.WebhookConfig{AllowedEvents: []string{"push"}}, body: push, sig: wrongSig, outcome: outcomeInvalidSignature, wantCode: http.StatusUnauthorized},
+		{name: "wrong signature, wrong event", cfg: config.WebhookConfig{AllowedEvents: []string{"push"}}, event: "issues", body: push, sig: wrongSig, outcome: outcomeInvalidSignature, wantCode: http.StatusUnauthorized},
+		{name: "wrong signature, invalid payload", cfg: config.WebhookConfig{BranchFilter: "main"}, body: []byte("not json"), sig: wrongSig, outcome: outcomeInvalidSignature, wantCode: http.StatusUnauthorized},
+		{name: "wrong signature, other branch", cfg: config.WebhookConfig{BranchFilter: "main"}, body: other, sig: wrongSig, outcome: outcomeInvalidSignature, wantCode: http.StatusUnauthorized},
+		// The event filter decides before the branch filter.
+		{name: "wrong event, other branch", cfg: config.WebhookConfig{AllowedEvents: []string{"push"}, BranchFilter: "main"}, event: "issues", body: other, outcome: outcomeEventRejected, wantCode: http.StatusForbidden},
 		{name: "body too large", cfg: config.WebhookConfig{MaxBodySize: 8}, body: push, outcome: outcomeBodyTooLarge, wantCode: http.StatusRequestEntityTooLarge},
 		{name: "body read error", body: push, reader: failingBody{}, outcome: outcomeBodyReadError, wantCode: http.StatusBadRequest},
 		{name: "failure budget", cfg: config.WebhookConfig{RateLimit: 1}, body: push, sig: "-", prior: 1, outcome: outcomeFailureBudget, wantCode: http.StatusTooManyRequests},
@@ -89,7 +104,8 @@ func TestWebhookRequestsTotal_CountsEveryExit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := tc.cfg
 			cfg.Path, cfg.Secret = "/hook", secret
-			ws, err := NewWebhookStrategy(cfg, func() error { return tc.reload },
+			var reloads int
+			ws, err := NewWebhookStrategy(cfg, func() error { reloads++; return tc.reload },
 				slog.New(slog.DiscardHandler), fixedIP("192.0.2.88"))
 			if err != nil {
 				t.Fatal(err)
@@ -118,6 +134,7 @@ func TestWebhookRequestsTotal_CountsEveryExit(t *testing.T) {
 			for i := 0; i < tc.prior; i++ {
 				ws.Handler().ServeHTTP(httptest.NewRecorder(), newReq())
 			}
+			reloads = 0
 
 			before := map[string]float64{}
 			for _, o := range webhookOutcomes {
@@ -130,6 +147,12 @@ func TestWebhookRequestsTotal_CountsEveryExit(t *testing.T) {
 			if rec.Code != tc.wantCode {
 				t.Fatalf("status = %d, want %d", rec.Code, tc.wantCode)
 			}
+			if got, want := rec.Header().Get("X-Blogflow-Branch-Skipped") != "", tc.outcome == outcomeBranchSkipped; got != want {
+				t.Errorf("X-Blogflow-Branch-Skipped present = %v, want %v", got, want)
+			}
+			if got, want := reloads > 0, tc.outcome == outcomeOK || tc.outcome == outcomeReloadFailed; got != want {
+				t.Errorf("reloader ran = %v, want %v", got, want)
+			}
 			// Exactly one outcome moves, by exactly one.
 			for _, o := range webhookOutcomes {
 				want := 0.0
@@ -139,6 +162,29 @@ func TestWebhookRequestsTotal_CountsEveryExit(t *testing.T) {
 				if d := testutil.ToFloat64(webhookRequestsTotal.WithLabelValues(o)) - before[o]; d != want {
 					t.Errorf("%s delta = %v, want %v", o, d, want)
 				}
+			}
+
+			// With a puller wired and no worker started, a refusal leaves no
+			// trigger behind, and an accepted delivery leaves exactly one.
+			wsp, err := NewWebhookStrategy(cfg, func() error { return nil },
+				slog.New(slog.DiscardHandler), fixedIP("192.0.2.89"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			wsp.SetPuller(noPull{}, filepath.Join(t.TempDir(), "repo"), "main", t.TempDir())
+			for i := 0; i < tc.prior; i++ {
+				wsp.Handler().ServeHTTP(httptest.NewRecorder(), newReq())
+			}
+			for len(wsp.trigger) > 0 {
+				<-wsp.trigger // drain what a prior delivery queued
+			}
+			wsp.Handler().ServeHTTP(httptest.NewRecorder(), newReq())
+			wantPulls := 0
+			if tc.outcome == outcomeOK || tc.outcome == outcomeReloadFailed {
+				wantPulls = 1
+			}
+			if len(wsp.trigger) != wantPulls {
+				t.Errorf("queued pulls = %d, want %d", len(wsp.trigger), wantPulls)
 			}
 		})
 	}

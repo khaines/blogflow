@@ -62,5 +62,5 @@ body:
     id: related-adrs
     attributes:
       label: Related ADRs
-      description: "List any related ADRs by number (e.g., ADR-001, ADR-005). See docs/engineering/adr/ for the full list."
-      placeholder: "e.g., ADR-001, ADR-009"
+      description: "List any related decisions and the design document that records them, for example docs/engineering/design/overlay-filesystem.md §9. This repository keeps no separate ADR directory."
+      placeholder: "e.g., overlay-filesystem.md §9"

@@ -118,7 +118,7 @@ When a test fails, classify the failure to determine what to fix:
 
 ## Coverage Targets
 
-Reference the unit testing checklist (04a) for coverage expectations:
+Coverage expectations:
 
 | Layer | Target | Notes |
 |-------|--------|-------|

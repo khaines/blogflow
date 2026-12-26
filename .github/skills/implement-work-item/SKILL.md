@@ -44,11 +44,11 @@ Determine the GitHub issue that defines the work to be implemented:
 
 ### 1.2 Validate Issue Readiness
 
-Check that the issue meets the readiness criteria defined in `docs/engineering/issue-hierarchy-and-lifecycle.md`:
+Check that the issue meets these readiness criteria:
 
 1. **Required labels**: The issue must have at least one `type:*` label, one `priority:*` label, and one `component:*` label. If any are missing, list what's missing and ask the user whether to proceed or abort.
 2. **Acceptance criteria**: The issue body must contain testable acceptance criteria (checkboxes, numbered criteria, or a clearly marked section). If absent, ask the user to provide them before proceeding.
-3. **Size**: Check the issue's size field or `size:*` label. Reject `XL` (> 5 days) — issues must be decomposed into smaller units per the issue-hierarchy rules. S, M, and L are acceptable.
+3. **Size**: Check the issue's size field or `size:*` label. Reject `XL` (> 5 days) — split it into smaller units first. S, M, and L are acceptable.
 4. **Not blocked**: Check for `status:blocked` label and `blocked-by #NNN` references in the issue body. If dependencies are unresolved, abort with a list of blocking issues.
 5. **Not a duplicate**: Check if any open PRs already reference this issue. If a PR exists, warn and ask whether to proceed.
 
@@ -143,15 +143,13 @@ Load the following reference documents for the implementation agent:
 
 - **Always load**:
   - The design document (from Phase 2)
-  - Go coding standards: `docs/engineering/checklists/03a-go-coding-standards.md`
-  - Testing checklists: `docs/engineering/checklists/04a-unit-testing-checklist.md`, `docs/engineering/checklists/04b-integration-testing-checklist.md`
-  - Security checklist: `docs/engineering/checklists/05-security-checklist.md`
+  - The homes of topics 03 (code standards), 04 (testing) and 05 (security) from the
+    [topic map](../review-pr/checklist-map.md#where-each-topics-rules-live)
 
-- **Load if applicable** (based on service-agent-map checklists and design doc):
-  - Logging checklist: `docs/engineering/checklists/09a-logging-checklist.md` (if listed in the service-agent-map or §7 defines logging)
-  - Metrics checklist: `docs/engineering/checklists/09b-metrics-checklist.md` (if listed in the service-agent-map or §7 defines metrics)
-  - Tracing checklist: `docs/engineering/checklists/09c-distributed-tracing-checklist.md` (if listed in the service-agent-map or §7 defines tracing)
-  - ADRs referenced in the design doc's §10
+- **Load if applicable** (based on the service-agent-map topics and the design doc):
+  - The home of topic 09 when §7 defines logging, metrics or tracing
+  - The homes of topics 07 (privacy) and 10 (runtime) when the design document names them
+  - The decisions recorded in the linked design documents' §9
 
 - **Load existing code context**: If the component directory already exists (e.g., `cmd/<component>/`, `internal/<component>/`), read existing files to understand patterns, imports, and conventions already established.
 
@@ -165,7 +163,7 @@ Language:        Go
 Build Command:   [command]
 Unit Test:       [command]
 Functional Test: [command]
-Checklists:      [list of loaded checklists]
+Topics:          [list of topics applied and the home read for each]
 ADRs:            [list of loaded ADRs]
 Existing Code:   [N files in component directory | New component]
 ```
@@ -199,9 +197,9 @@ The agent must:
 - **Follow the design doc's architecture** (§2): create files in the correct directories, respect component boundaries, use the specified communication patterns.
 - **Implement the API surface** from §2 (API Surface subsection): define HTTP endpoints with the specified request/response shapes, error codes, and rate limits.
 - **Implement the data model** from §2 (Data Model subsection): create database schemas, models, or structs as specified.
-- **Add structured logging** per §7 (Logging subsection) and checklist 09a: use slog (Go), include request_id and trace_id in context.
-- **Add metrics** per §7 (Metrics subsection) and checklist 09b: instrument with RED metrics (Rate, Errors, Duration) using the metric names defined in the design doc.
-- **Add tracing** per §7 (Tracing subsection) and checklist 09c: create spans for significant operations, propagate trace context across component boundaries.
+- **Add structured logging** per §7 (Logging subsection): use slog (Go), include request_id and trace_id in context when the request has them.
+- **Add metrics** per §7 (Metrics subsection): instrument with RED metrics (Rate, Errors, Duration) using the metric names defined in the design doc.
+- **Add tracing** per §7 (Tracing subsection): create spans for significant operations, propagate trace context across component boundaries.
 - **Follow security requirements** from §5: implement auth/authz, input validation, content integrity checks as specified.
 
 ### 4.3 Multi-Domain Implementation
@@ -224,13 +222,12 @@ Using the same implementation agent, write tests:
 
 - One or more test per happy-path scenario defined in §3
 - One or more test per edge case / error scenario defined in §3
-- Table-driven tests preferred for Go (per 03a coding standards)
-- Follow the unit testing checklist (04a): scope boundaries, isolation, assertions, coverage targets
+- Table-driven tests preferred for Go
+- Test scope boundaries, isolation and assertions, and write a test that fails when the behaviour is removed
 
 **Functional / integration tests** (from design doc §3 — integration boundaries and acceptance criteria):
 
 - Tests for integration boundaries defined in §3
-- Use Testcontainers for database, cache, and message broker dependencies (per 04b checklist)
 - Mock external services; use real instances for internal dependencies where feasible
 
 **Acceptance criteria mapping**:
@@ -242,7 +239,7 @@ Using the same implementation agent, write tests:
 
 Follow project conventions:
 
-- Go: `*_test.go` in the same package (unit), `test/integration/` or `*_integration_test.go` (functional)
+- Go: `*_test.go` in the same package (unit); the end-to-end check is `scripts/e2e-test.sh`, which CI runs against the built container (functional)
 
 ---
 
@@ -495,7 +492,7 @@ git worktree remove /tmp/blogflow-impl-<slug>
 ## Important Notes
 
 - **Design doc is required.** Every implementation must have a design document. If none exists, the skill invokes the `design-doc` skill to generate one. This ensures architecture, security, and observability are considered before code is written.
-- **XL issues are rejected.** Issues sized XL (> 5 days) must be decomposed into smaller units per the issue-hierarchy rules. The skill will not attempt to implement an XL issue.
+- **XL issues are rejected.** Issues sized XL (> 5 days) must be decomposed into smaller units. The skill will not attempt to implement an XL issue.
 - **Tests must pass before PR.** The build-test-fix loop (Phase 6) is a hard gate. No PR is opened until the build is green and all unit + functional tests pass locally.
 - **Review fixes must not break tests.** Phase 8 implements a custom review-fix-test loop (not a direct delegation to `review-fix-loop`) that re-runs build + tests after every fix round. If a fix introduces a regression, the fix is reverted rather than the test being weakened.
 - **Prefer fixing implementation over tests.** When a test fails, assume the test expectation (derived from the design doc and acceptance criteria) is correct. Fix the implementation first. Only fix the test if it demonstrably contradicts the design doc or issue requirements.

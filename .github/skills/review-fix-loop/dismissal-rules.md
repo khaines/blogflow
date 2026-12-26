@@ -85,7 +85,7 @@ Findings in the following domains are **never auto-dismissed** based on low cons
 
 **How to detect**:
 
-- Check whether the finding conflicts with an Architecture Decision Record (ADR) in `docs/engineering/adr/`.
+- Check whether the finding conflicts with a decision recorded in §9 of the governing design document (`docs/engineering/design/`).
 - Check whether the PR description explicitly addresses the pattern the finding questions.
 - Check for code comments explaining the design choice near the flagged code.
 
@@ -102,7 +102,7 @@ Findings in the following domains are **never auto-dismissed** based on low cons
 
 **Rule**: Dismiss findings that are purely about code style, formatting, or naming conventions when the code follows the project's established patterns.
 
-**Rationale**: Style preferences vary between models. If the code follows the project's coding conventions (checklist 03, 03a), a model's alternative style suggestion is not actionable.
+**Rationale**: Style preferences vary between models. If the code follows the project's coding conventions (topic 03), a model's alternative style suggestion is not actionable.
 
 **How to detect**:
 
