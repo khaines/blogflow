@@ -2,6 +2,7 @@ package gitops
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -73,7 +74,7 @@ func (w *WatchStrategy) Start(ctx context.Context) error {
 	}
 
 	for _, dir := range w.dirs {
-		if err := addRecursive(watcher, dir); err != nil {
+		if _, err := addRecursive(watcher, dir, nil); err != nil {
 			_ = watcher.Close()
 			return fmt.Errorf("gitops: watch %q: %w", dir, err)
 		}
@@ -118,6 +119,8 @@ func (w *WatchStrategy) loop(ctx context.Context) {
 		timer  *time.Timer
 		timerC <-chan time.Time
 	)
+	var newDirs []string
+	var reloadDue bool
 
 	for {
 		select {
@@ -133,16 +136,19 @@ func (w *WatchStrategy) loop(ctx context.Context) {
 				return
 			}
 
-			// Watch newly created directories.
-			if event.Op&fsnotify.Create != 0 {
-				w.tryWatchDir(event.Name)
+			// A new directory is watched only when the timer fires: fsnotify can
+			// still be setting up its own watch on it, and can overwrite ours.
+			newDir := event.Op&fsnotify.Create != 0 && isNewDir(event.Name)
+			if newDir {
+				newDirs = append(newDirs, event.Name)
 			}
 
-			if !isWatchedFile(event.Name) {
+			if isWatchedFile(event.Name) {
+				w.logger.Debug("file event", "op", event.Op, "path", event.Name)
+				reloadDue = true
+			} else if !newDir {
 				continue
 			}
-
-			w.logger.Debug("file event", "op", event.Op, "path", event.Name)
 
 			if timer == nil {
 				timer = time.NewTimer(w.debounce)
@@ -164,44 +170,60 @@ func (w *WatchStrategy) loop(ctx context.Context) {
 			w.logger.Error("watcher error", "err", err)
 
 		case <-timerC:
+			timer, timerC = nil, nil
+			due := w.settle(newDirs) || reloadDue
+			newDirs, reloadDue = nil, false
+			if !due {
+				continue
+			}
 			w.logger.Info("content change detected, reloading")
 			if err := w.reloader(); err != nil {
 				w.logger.Error("reload failed", "err", err)
 			}
-			timer = nil
-			timerC = nil
 		}
 	}
 }
 
-// tryWatchDir adds a newly created directory to the watcher.
-func (w *WatchStrategy) tryWatchDir(path string) {
+// isNewDir reports whether path is, or links to, a directory whose name is not ignored.
+func isNewDir(path string) bool {
 	info, err := os.Stat(path)
-	if err != nil || !info.IsDir() {
-		return
-	}
-	if isIgnoredDir(filepath.Base(path)) {
-		return
-	}
-	if err := addRecursive(w.watcher, path); err != nil {
-		w.logger.Debug("could not watch new directory", "path", path, "err", err)
-	}
+	return err == nil && info.IsDir() && !isIgnoredDir(filepath.Base(path))
 }
 
-// addRecursive walks a directory tree and adds all subdirectories to the watcher.
-func addRecursive(watcher *fsnotify.Watcher, root string) error {
-	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
+// settle watches the new directories; files already in one send no event.
+func (w *WatchStrategy) settle(dirs []string) (reload bool) {
+	for _, dir := range dirs {
+		found, _ := addRecursive(w.watcher, dir, w.logger) // no error when tolerant
+		reload = reload || found
+	}
+	return reload
+}
+
+// addRecursive watches each directory under root (but no ignored one) before it lists it. It
+// reports a watched file or, with tolerant set, that something could not be read.
+func addRecursive(watcher *fsnotify.Watcher, root string, tolerant *slog.Logger) (found bool, err error) {
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		switch {
+		case err != nil && tolerant == nil:
 			return err
-		}
-		if d.IsDir() {
-			if isIgnoredDir(filepath.Base(path)) {
-				return filepath.SkipDir
+		case err != nil:
+			// What vanished needs no reload; anything else may hold content.
+			found = found || !errors.Is(err, fs.ErrNotExist)
+		case !d.IsDir():
+			found = found || isWatchedFile(path)
+		case isIgnoredDir(filepath.Base(path)):
+			return filepath.SkipDir
+		default:
+			if err := watcher.Add(path); err != nil {
+				if tolerant == nil {
+					return err
+				}
+				tolerant.Debug("could not watch new directory", "path", path, "err", err)
 			}
-			return watcher.Add(path)
 		}
 		return nil
 	})
+	return found, err
 }
 
 // isWatchedFile returns true if the file should trigger a reload.

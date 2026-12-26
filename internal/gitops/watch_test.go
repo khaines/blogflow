@@ -2,14 +2,17 @@ package gitops
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/fsnotify/fsnotify"
 )
 
 func watchTestLogger() *slog.Logger {
@@ -43,50 +46,51 @@ func TestWatchStrategy_DetectsFileChange(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	time.Sleep(300 * time.Millisecond)
+	waitForCalls(t, &called, 1)
+}
 
-	if got := called.Load(); got != 1 {
-		t.Errorf("reloader called %d times, want 1", got)
+// waitForCalls polls until the reloader has been called at least n times.
+func waitForCalls(t *testing.T, called *atomic.Int32, n int32) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); called.Load() < n; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("reloader called %d times, want >= %d", called.Load(), n)
+		}
 	}
+}
+
+// checkDebounce expects one reload for a burst with gaps just inside the debounce. It ends the loop.
+func checkDebounce(t *testing.T, events chan fsnotify.Event, ev fsnotify.Event, debounce time.Duration, calls *atomic.Int32, done <-chan struct{}) {
+	t.Helper()
+	for range 5 {
+		events <- ev
+		time.Sleep(debounce - time.Millisecond)
+	}
+	synctest.Wait()
+	if got := calls.Load(); got != 0 {
+		t.Errorf("reloader called %d times during the burst, want 0", got)
+	}
+	for _, wait := range []time.Duration{2 * time.Millisecond, 10 * debounce} {
+		time.Sleep(wait)
+		synctest.Wait()
+		if got := calls.Load(); got != 1 {
+			t.Errorf("reloader called %d times after the burst, want 1", got)
+		}
+	}
+	close(events)
+	<-done
 }
 
 func TestWatchStrategy_Debounce(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-
-	var called atomic.Int32
-	reloader := ContentReloader(func() error {
-		called.Add(1)
-		return nil
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32 // the loop writes it while the test reads
+		w := NewWatchStrategy(func() error { calls.Add(1); return nil }, watchTestLogger())
+		events := make(chan fsnotify.Event)
+		w.watcher = &fsnotify.Watcher{Events: events}
+		go w.loop(context.Background())
+		checkDebounce(t, events, fsnotify.Event{Name: "post.md", Op: fsnotify.Write}, w.debounce, &calls, w.done)
 	})
-
-	w := NewWatchStrategy(reloader, watchTestLogger(), dir)
-	w.debounce = 200 * time.Millisecond
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	if err := w.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = w.Stop(context.Background()) }()
-
-	time.Sleep(100 * time.Millisecond)
-
-	for i := 0; i < 5; i++ {
-		name := filepath.Join(dir, fmt.Sprintf("post%d.md", i))
-		if err := os.WriteFile(name, []byte("content"), 0o644); err != nil { //nolint:gosec // G306: test files
-			t.Fatal(err)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-
-	// Wait for debounce + buffer.
-	time.Sleep(500 * time.Millisecond)
-
-	if got := called.Load(); got != 1 {
-		t.Errorf("reloader called %d times, want 1", got)
-	}
 }
 
 func TestWatchStrategy_IgnoresTempFiles(t *testing.T) {
@@ -156,6 +160,11 @@ func TestWatchStrategy_StartErrorNoDirs(t *testing.T) {
 		t.Fatalf("unexpected error: %s", got)
 	}
 
+	w.SetDirs(filepath.Join(t.TempDir(), "gone"))
+	if err := w.Start(context.Background()); err == nil {
+		t.Fatal("Start succeeded on a missing directory")
+	}
+
 	// After SetDirs, Start should succeed (retryable).
 	dir := t.TempDir()
 	w.SetDirs(dir)
@@ -206,7 +215,6 @@ func TestWatchStrategy_RecursiveSubdir(t *testing.T) {
 	})
 
 	w := NewWatchStrategy(reloader, watchTestLogger(), dir)
-	w.debounce = 50 * time.Millisecond
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -216,18 +224,14 @@ func TestWatchStrategy_RecursiveSubdir(t *testing.T) {
 	}
 	defer func() { _ = w.Stop(context.Background()) }()
 
-	// Let the watcher settle before creating the subdirectory.
-	time.Sleep(100 * time.Millisecond)
-
 	sub := filepath.Join(dir, "posts")
 	if err := os.Mkdir(sub, 0o750); err != nil { //nolint:gosec // G301: test directory
 		t.Fatal(err)
 	}
 
-	// Give the watcher time to pick up the new directory.
-	time.Sleep(200 * time.Millisecond)
-
-	// Directory creation must not trigger the reloader by itself.
+	// Directory creation must not trigger the reloader by itself, also not after
+	// the debounce.
+	time.Sleep(2 * w.debounce)
 	if got := called.Load(); got != 0 {
 		t.Fatalf("reloader called %d times after mkdir, want 0", got)
 	}
@@ -235,16 +239,172 @@ func TestWatchStrategy_RecursiveSubdir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(sub, "new-post.md"), []byte("# New Post"), 0o644); err != nil { //nolint:gosec // G306: test files
 		t.Fatal(err)
 	}
+	waitForCalls(t, &called, 1)
+}
 
-	// Wait for the debounce to fire.
-	deadline := time.After(3 * time.Second)
-	for called.Load() < 1 {
-		select {
-		case <-deadline:
-			t.Fatalf("reloader not called within timeout; called %d times, want ≥1", called.Load())
-		default:
-			time.Sleep(50 * time.Millisecond)
+// startWatch starts a watch strategy on dir and counts its reloads.
+func startWatch(t *testing.T, dir string, debounce time.Duration) *atomic.Int32 {
+	t.Helper()
+	called := new(atomic.Int32)
+	w := NewWatchStrategy(func() error { called.Add(1); return nil }, watchTestLogger(), dir)
+	w.debounce = debounce
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Stop(context.Background()) })
+	return called
+}
+
+// writePost writes a post below root, with the directories it needs.
+func writePost(t *testing.T, root, name string) {
+	t.Helper()
+	path := filepath.Join(root, name)
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("# Post"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A directory that is moved in sends one event, and none for what is in it.
+func TestWatchStrategy_DirectoryMovedIn(t *testing.T) {
+	t.Parallel()
+	dir, src := t.TempDir(), t.TempDir()
+	writePost(t, src, "new/sub/post.md")
+	called := startWatch(t, dir, 50*time.Millisecond)
+
+	if err := os.Rename(filepath.Join(src, "new"), filepath.Join(dir, "new")); err != nil {
+		t.Fatal(err)
+	}
+	waitForCalls(t, called, 1)
+}
+
+func TestWatchStrategy_RenamedDirectoryStaysWatched(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	writePost(t, dir, "posts/a.md")
+	// The new watch must last, so use the product's debounce.
+	called := startWatch(t, dir, 500*time.Millisecond)
+
+	if err := os.Rename(filepath.Join(dir, "posts"), filepath.Join(dir, "articles")); err != nil {
+		t.Fatal(err)
+	}
+	waitForCalls(t, called, 1)
+	time.Sleep(time.Second) // longer than the debounce: the rename is done reloading
+	before := called.Load()
+	writePost(t, dir, "articles/b.md")
+	waitForCalls(t, called, before+1)
+}
+
+// A new directory waits a full debounce, also with a running timer; each window stands alone.
+func TestWatchStrategy_NewDirectories(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	watcher, err := fsnotify.NewWatcher() // outside the bubble, or the clock can stop
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = watcher.Close() }()
+	synctest.Test(t, func(t *testing.T) {
+		events := make(chan fsnotify.Event)
+		watcher.Events, watcher.Errors = events, make(chan error)
+		var reloads atomic.Int32
+		w := NewWatchStrategy(func() error { reloads.Add(1); return nil }, watchTestLogger())
+		w.watcher = watcher
+		go w.loop(context.Background())
+
+		a, b, c := filepath.Join(root, "a"), filepath.Join(root, "b"), filepath.Join(root, "c")
+		create := func(dir string) {
+			if err := os.MkdirAll(dir, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			events <- fsnotify.Event{Name: dir, Op: fsnotify.Create}
 		}
+		check := func(after time.Duration, wantReloads int32, watched ...string) {
+			time.Sleep(after)
+			synctest.Wait()
+			got := watcher.WatchList()
+			slices.Sort(got)
+			if n := reloads.Load(); n != wantReloads || !slices.Equal(got, watched) {
+				t.Errorf("reloads = %d, watched %v; want %d, %v", n, got, wantReloads, watched)
+			}
+		}
+
+		events <- fsnotify.Event{Name: "post.md", Op: fsnotify.Write}
+		time.Sleep(w.debounce - time.Millisecond)
+		writePost(t, a, "post.md")
+		create(a)
+		create(b)
+		check(w.debounce-time.Millisecond, 0)
+		check(2*time.Millisecond, 1, a, b)
+		create(c)
+		check(2*w.debounce, 1, a, b, c)
+		close(events)
+		<-w.done
+	})
+}
+
+func TestWatchStrategy_Settle(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		files   []string
+		dirs    []string
+		locked  string // a directory that cannot be read
+		want    bool
+		watched []string
+	}{
+		{name: "empty", dirs: []string{"."}, watched: []string{"."}},
+		{name: "other files", files: []string{"notes.txt"}, dirs: []string{"."}, watched: []string{"."}},
+		{name: "ignored", files: []string{"node_modules/x.md"}, dirs: []string{"."}, watched: []string{"."}},
+		{name: "directory named like a post", files: []string{"x.md/notes.txt"}, dirs: []string{"."}, watched: []string{".", "x.md"}},
+		{name: "missing", dirs: []string{"gone"}},
+		{name: "nested post", files: []string{"a/post.md", "z/notes.txt"}, dirs: []string{"."}, want: true, watched: []string{".", "a", "z"}},
+		{name: "post, then none", files: []string{"a/post.md", "z/notes.txt"}, dirs: []string{"a", "z"}, want: true, watched: []string{"a", "z"}},
+		{name: "unreadable, then readable", files: []string{"a/notes.txt", "z/notes.txt"}, locked: "a", dirs: []string{"."}, want: true, watched: []string{".", "z"}},
+		{name: "missing, then a post", files: []string{"a/post.md"}, dirs: []string{"gone", "a"}, want: true, watched: []string{"a"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			for _, f := range tc.files {
+				writePost(t, root, f)
+			}
+			if tc.locked != "" {
+				if os.Geteuid() == 0 {
+					t.Skip("root reads every directory")
+				}
+				locked := filepath.Join(root, tc.locked)
+				if err := os.Chmod(locked, 0); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(locked, 0o700) }) //nolint:gosec // G302: so that it can be removed
+			}
+			watcher, err := fsnotify.NewWatcher()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = watcher.Close() }()
+			w := NewWatchStrategy(func() error { return nil }, watchTestLogger())
+			w.watcher = watcher
+
+			dirs, want := []string{}, []string{}
+			for _, d := range tc.dirs {
+				dirs = append(dirs, filepath.Join(root, d))
+			}
+			for _, d := range tc.watched {
+				want = append(want, filepath.Join(root, d))
+			}
+			if got := w.settle(dirs); got != tc.want {
+				t.Errorf("settle = %v, want %v", got, tc.want)
+			}
+			got := watcher.WatchList()
+			slices.Sort(got)
+			if !slices.Equal(got, want) {
+				t.Errorf("watched %v, want %v", got, want)
+			}
+		})
 	}
 }
 
