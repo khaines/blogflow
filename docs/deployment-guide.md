@@ -405,7 +405,7 @@ log:
 | `sidecar sync: cannot follow the link` with `reason="no such file or directory"` | The link leads nowhere, or the directory in `--content` is not in the new commit | Check the git-sync log. If `--content` names a subdirectory, such as `docs/`, check that the new commit has it. If it is missing, add a file to it, such as `docs/.gitkeep`, and push. BlogFlow continues by itself when the directory exists |
 | `sidecar sync: cannot follow the link` with `reason="link does not lead to a git-sync checkout in the same place as at startup"` | Something other than git-sync changed the link, or the git-sync settings changed | Check where the link leads. If that is correct, restart BlogFlow: when it starts, it accepts the directory that the link leads to. If it is not correct, do not restart BlogFlow, because a restart accepts that directory too. Find out what changed the link first |
 | `sidecar sync: cannot follow the link` with `reason="permission denied"` | BlogFlow may not read the new directory | Give UID 65532 permission to read and to enter it |
-| `sidecar sync: content reload failed` | A file in the new commit stops the update, for example because two posts have the same slug | Correct the file that `err` names, and push again |
+| `sidecar sync: content reload failed` | A file in the new commit stops the update, for example because two posts have the same slug | Correct the file that `err` names, and push again. If `err` contains `disappeared during the scan`, wait: BlogFlow tries again about every 30 seconds, and logs `sidecar sync: working again, content updated` when it succeeds |
 | `theme reload failed` | `templates/base.html` or a file in `templates/partials/` has an error, or a template cannot be read. The new posts are online with all the old templates | Correct the file that `error` names, and push again. Do not restart BlogFlow before that, because it does not start with this error |
 | `page template failed to parse` | Another template in the new commit, such as `post.html` or `list.html`, has an error. The new posts are online, but every page that uses this template answers 500 | Correct the file that `template` names, and push again |
 
@@ -2055,13 +2055,20 @@ and `/readyz/content` stays green throughout, which is why the alert exists.
 | `reason` | Means |
 |----------|-------|
 | `size` | the file is over the file cap, or its body is over the 10 MiB render cap, or the file grew past the cap while it was being read |
-| `read` | an I/O error |
+| `read` | an I/O error, or a link that BlogFlow cannot follow |
 | `parse` | front matter that is not valid YAML, is over 64 KiB, is missing its closing `---`, or names a `slug`, `template` or `image` that is refused; or a post with no `date` |
 | `render` | the Markdown could not be rendered |
 | `slug` | the front matter `slug` is a single dot, or there is no `slug` and the filename cannot be used as a URL |
 
 A duplicate slug is **not** a skip: it aborts the scan, so a starting process
 exits and a running one keeps its previous content.
+
+If a file or directory that the scan has already found disappears before BlogFlow reads it, the
+effect is the same, and the error contains `disappeared during the scan`. A linked file is skipped
+instead (`read`). There is usually no file to correct. With the `sidecar` strategy, BlogFlow tries
+again within about 30 seconds. With `webhook`, `poll` or `watch`, it tries again after the next
+delivery, commit or file change; a restart also reads the content again. Until a scan succeeds, a
+running site keeps its previous content, including posts that you have just removed.
 
 Valid drafts and files with no front matter block are not counted. A draft is
 counted if its front matter is refused, and any `.md` file in the posts or pages

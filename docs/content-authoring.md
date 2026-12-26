@@ -179,8 +179,8 @@ a URL. Every one of those is logged as `skipping file` with a `reason`:
 | `reason` | Cause | Fix |
 |----------|-------|-----|
 | `size` | file over the file cap or body over the 10 MiB render cap, or the file grew past the cap while it was being read | shorten the post; split long ones |
-| `read` | an I/O error | check the content volume, then re-push |
-| `parse` | front matter that is not valid YAML, is over 64 KiB, is missing its closing `---`, or names a `slug`, `template` or `image` that is refused; or a post with no `date` | fix the front matter; add `date: YYYY-MM-DD` |
+| `read` | an I/O error, or a link that BlogFlow cannot follow | check the link and the content volume, then re-push |
+| `parse` | front matter that is not valid YAML, is over 64 KiB, is missing its closing `---`, or names a `slug`, `template` or `image` that is refused; or a post with no `date` | fix the front matter; add `date: YYYY-MM-DD`. The error in the log line says what is wrong and, in most cases, names the field or the line. It does not show the value. |
 | `render` | the Markdown could not be rendered | simplify that post; the log line carries the error |
 | `slug` | the front matter `slug` is a single dot, or there is no `slug` and the filename cannot be used as a URL (for example `my post.md` or `.md`) | set `slug` to a value such as `my-post`; if there is no `slug`, you can also rename the file |
 

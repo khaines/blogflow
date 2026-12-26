@@ -45,7 +45,7 @@ func TestScan_RefusesSlugsNoLinkOpens(t *testing.T) {
 			file:       "posts/dots.md",
 			body:       mkPost("Dots", "...", "2026-01-02", nil, false, "Body.\n"),
 			published:  false,
-			wantErr:    `front matter: slug must be a plain path segment, got "..."`,
+			wantErr:    "front matter: slug must be a plain name such as my-post, without slashes, backslashes or two dots in a row",
 			wantReason: "parse",
 		},
 		{
