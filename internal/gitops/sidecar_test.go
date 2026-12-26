@@ -2,14 +2,16 @@ package gitops
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/fsnotify/fsnotify"
 )
 
 func sidecarTestLogger() *slog.Logger {
@@ -63,53 +65,19 @@ func TestSidecarStrategy_SymlinkSwapTriggersReload(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	time.Sleep(300 * time.Millisecond)
-
-	if got := called.Load(); got < 1 {
-		t.Errorf("reloader called %d times, want >= 1", got)
-	}
+	waitForCalls(t, &called, 1)
 }
 
 func TestSidecarStrategy_Debounce(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-
-	var called atomic.Int32
-	reloader := ContentReloader(func() error {
-		called.Add(1)
-		return nil
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32 // the loop writes it while the test reads
+		s := NewSidecarStrategy(func() error { calls.Add(1); return nil }, sidecarTestLogger())
+		events := make(chan fsnotify.Event)
+		s.watcher = &fsnotify.Watcher{Events: events}
+		go s.loop(context.Background())
+		checkDebounce(t, events, fsnotify.Event{Name: "current", Op: fsnotify.Create}, s.debounce, &calls, s.done)
 	})
-
-	s := NewSidecarStrategy(reloader, sidecarTestLogger())
-	s.SetDir(dir)
-	s.debounce = 200 * time.Millisecond
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	if err := s.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = s.Stop(context.Background()) }()
-
-	time.Sleep(100 * time.Millisecond)
-
-	// Rapid symlink-like events: create and remove files quickly.
-	for i := 0; i < 5; i++ {
-		name := filepath.Join(dir, fmt.Sprintf("current-%d", i))
-		if err := os.WriteFile(name, []byte("v"), 0o644); err != nil { //nolint:gosec // G306: test files
-			t.Fatal(err)
-		}
-		_ = os.Remove(name)
-		time.Sleep(20 * time.Millisecond)
-	}
-
-	// Wait for debounce + buffer.
-	time.Sleep(500 * time.Millisecond)
-
-	if got := called.Load(); got != 1 {
-		t.Errorf("reloader called %d times, want 1", got)
-	}
 }
 
 func TestSidecarStrategy_ContextCancel(t *testing.T) {

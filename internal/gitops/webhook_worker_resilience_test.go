@@ -3,6 +3,8 @@ package gitops
 import (
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"slices"
 	"sort"
 	"strings"
@@ -313,6 +315,45 @@ func TestSyncPullMetricsAreRegistered(t *testing.T) {
 	}
 	if got, want := histogramSampleCount(t, after, triggerWebhook, syncOutcomeChanged), before+1; got != want {
 		t.Fatalf("histogram sample count = %d, want %d", got, want)
+	}
+}
+
+// Each end of runOnce that records a metric does so before it logs. Not parallel: the counters are global.
+func TestWebhookWorker_RecordsMetricBeforeOutcomeLine(t *testing.T) {
+	boom := errors.New("boom")
+	ok := func() error { return nil }
+	for _, tc := range []struct {
+		outcome string
+		changed bool
+		pullErr error
+		panics  any
+		reload  ContentReloader
+	}{
+		{outcome: syncOutcomeChanged, changed: true, reload: ok},
+		{outcome: syncOutcomeUnchanged, reload: ok},
+		{outcome: syncOutcomePullFailed, pullErr: boom, reload: ok},
+		{outcome: syncOutcomePullFailed, panics: boom, reload: ok},
+		{outcome: syncOutcomeReloadFailed, changed: true, reload: func() error { return boom }},
+		{outcome: syncOutcomeReloadFailed, changed: true, reload: func() error { panic(boom) }},
+	} {
+		counter := syncPullTotal.WithLabelValues(triggerWebhook, tc.outcome)
+		want, lines := testutil.ToFloat64(counter)+1, 0
+		puller := newFakeWorkerPuller()
+		puller.changed, puller.err, puller.panicWith = tc.changed, tc.pullErr, tc.panics
+		logger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if a.Key == "outcome" {
+				lines++
+				if got := testutil.ToFloat64(counter); got != want {
+					t.Errorf("%s: counter = %v at the log line, want %v", tc.outcome, got, want)
+				}
+			}
+			return a
+		}}))
+		w := &WebhookStrategy{puller: puller, reloader: tc.reload, logger: logger}
+		w.runOnce(context.Background())
+		if lines != 1 {
+			t.Errorf("%s: %d lines with an outcome, want 1", tc.outcome, lines)
+		}
 	}
 }
 

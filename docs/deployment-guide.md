@@ -84,6 +84,17 @@ The `watch` strategy uses [fsnotify](https://github.com/fsnotify/fsnotify) to
 recursively monitor content directories. Changes to `.md`, `.html`, `.css`, and
 `.yaml` files trigger a debounced content reload (500 ms window). Temporary
 files, swap files, and `.git` paths are ignored.
+A directory with such a file that you create in or move into the content directory
+also triggers a reload. A link to a directory, or a directory with an ignored name such
+as `node_modules`, `vendor` or `dist`, starts no reload.
+If you move a whole directory of posts out of the content directory, no reload
+starts, and its posts stay online. This includes moving it to the Trash in a file
+manager. To take them offline, restart BlogFlow, then check that each
+`/posts/<slug>` answers `404`.
+
+On Linux, restart BlogFlow after you rename a directory that has subdirectories. Until
+then, a directory that you create in, or move into, one of those subdirectories starts no
+reload.
 
 ### Option A: docker compose
 
@@ -2466,8 +2477,8 @@ once, without the files in it. The check does not report a file only because it 
 `.gitkeep` files, `.git`, names that start with `.blogflow-` or, in a directory that has
 a `..data` link, `..data` itself and names like `..2026_01_31_10_00_00.123`, which
 Kubernetes creates for a mount. With the `watch` strategy, only a change to a `.md`,
-`.html`, `.css` or `.yaml` file starts a reload, so a new `static/.env` alone is not
-reported until the next reload or restart.
+`.html`, `.css` or `.yaml` file, or a new directory that holds one, starts a reload, so a
+new `static/.env` alone is not reported until the next reload or restart.
 
 **Publishing a security.txt file**
 

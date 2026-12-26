@@ -91,7 +91,8 @@ func (w *WebhookStrategy) awaitPullGap(ctx context.Context, lastStart time.Time)
 
 // runOnce performs one pull-and-rescan. It reports its outcome through the log
 // line and the sync metrics rather than a return value: the delivery that
-// triggered it was already acknowledged.
+// triggered it was already acknowledged. The line with outcome= means that the
+// run is fully recorded, so the metric comes before the log line.
 func (w *WebhookStrategy) runOnce(ctx context.Context) {
 	start := time.Now()
 	repo := SanitizeURL(w.repoURL)
@@ -112,6 +113,7 @@ func (w *WebhookStrategy) runOnce(ctx context.Context) {
 
 		if stage == stageReload {
 			w.reloadPending = true
+			recordSyncPull(triggerWebhook, syncOutcomeReloadFailed, dur)
 			w.logger.ErrorContext(ctx, "webhook sync: the rescan panicked — still serving the previous content; fix the content error and push again",
 				"outcome", syncOutcomeReloadFailed,
 				"action", "run_panicked",
@@ -122,7 +124,6 @@ func (w *WebhookStrategy) runOnce(ctx context.Context) {
 				"panic", fmt.Sprint(rec),
 				"stack", stack,
 			)
-			recordSyncPull(triggerWebhook, syncOutcomeReloadFailed, dur)
 
 			return
 		}
@@ -132,6 +133,7 @@ func (w *WebhookStrategy) runOnce(ctx context.Context) {
 		// idempotent: republish on the next run even if that run sees no change.
 		w.reloadPending = true
 
+		recordSyncPull(triggerWebhook, syncOutcomePullFailed, dur)
 		w.logger.ErrorContext(ctx, "webhook sync: the pull panicked — still serving the current content; push again or redeliver to retry",
 			"outcome", syncOutcomePullFailed,
 			"action", "run_panicked",
@@ -143,7 +145,6 @@ func (w *WebhookStrategy) runOnce(ctx context.Context) {
 			"panic", fmt.Sprint(rec),
 			"stack", stack,
 		)
-		recordSyncPull(triggerWebhook, syncOutcomePullFailed, dur)
 	}()
 
 	pullCtx, cancel := context.WithTimeout(ctx, webhookPullTimeout)
@@ -191,12 +192,12 @@ func (w *WebhookStrategy) runOnce(ctx context.Context) {
 			"branch", w.branch,
 			"error", err,
 		}
+		recordSyncPull(triggerWebhook, syncOutcomePullFailed, pullDur)
 		if checkoutPresent {
 			w.logger.WarnContext(ctx, "webhook sync: pull failed — still serving the current content; push again or redeliver to retry", args...)
 		} else {
 			w.logger.ErrorContext(ctx, "webhook sync: pull failed and there is no checkout to serve — the site has no content; check the remote and the credentials, then push again", args...)
 		}
-		recordSyncPull(triggerWebhook, syncOutcomePullFailed, pullDur)
 
 		return
 	}
@@ -205,6 +206,7 @@ func (w *WebhookStrategy) runOnce(ctx context.Context) {
 	// what is published: a rescan that failed or panicked, or a pull that failed
 	// after its hard reset had already moved the tree.
 	if !changed && !w.reloadPending {
+		recordSyncPull(triggerWebhook, syncOutcomeUnchanged, pullDur)
 		w.logger.InfoContext(ctx, "webhook sync: already up to date — nothing to reload",
 			"outcome", syncOutcomeUnchanged,
 			"action", "no_change",
@@ -212,7 +214,6 @@ func (w *WebhookStrategy) runOnce(ctx context.Context) {
 			"repo", repo,
 			"branch", w.branch,
 		)
-		recordSyncPull(triggerWebhook, syncOutcomeUnchanged, pullDur)
 
 		return
 	}
@@ -220,6 +221,7 @@ func (w *WebhookStrategy) runOnce(ctx context.Context) {
 	stage = stageReload
 	if reloadErr := w.reloader(); reloadErr != nil {
 		w.reloadPending = true
+		recordSyncPull(triggerWebhook, syncOutcomeReloadFailed, pullDur)
 		w.logger.ErrorContext(ctx, "webhook sync: pulled new content but the rescan failed — still serving the previous content; fix the content error and push again",
 			"outcome", syncOutcomeReloadFailed,
 			"action", "rescan_failed",
@@ -228,12 +230,12 @@ func (w *WebhookStrategy) runOnce(ctx context.Context) {
 			"branch", w.branch,
 			"error", reloadErr,
 		)
-		recordSyncPull(triggerWebhook, syncOutcomeReloadFailed, pullDur)
 
 		return
 	}
 	w.reloadPending = false
 
+	recordSyncPull(triggerWebhook, syncOutcomeChanged, pullDur)
 	w.logger.InfoContext(ctx, "webhook sync: content updated",
 		"outcome", syncOutcomeChanged,
 		"action", "published",
@@ -241,7 +243,6 @@ func (w *WebhookStrategy) runOnce(ctx context.Context) {
 		"repo", repo,
 		"branch", w.branch,
 	)
-	recordSyncPull(triggerWebhook, syncOutcomeChanged, pullDur)
 }
 
 // checkoutPresent reports whether destPath still holds a usable checkout. It is
