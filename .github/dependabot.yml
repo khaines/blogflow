@@ -50,3 +50,15 @@ updates:
       - "docker"
     commit-message:
       prefix: "build(deps)"
+
+  - package-ecosystem: "npm"
+    directory: "/upstream/mermaid"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    assignees:
+      - "khaines"
+    labels:
+      - "dependencies"
+    commit-message:
+      prefix: "chore(deps)"

@@ -260,6 +260,47 @@ graph LR
 
 ---
 
+## Updating Mermaid
+
+`defaults/static/js/mermaid.min.js` is an unchanged copy from a release of the npm package
+[`mermaid`](https://www.npmjs.com/package/mermaid). `upstream/mermaid/package.json` records that
+release and the SHA-256 checksum of every embedded file in `defaults/static/js/`.
+`TestVendoredMermaidIsPinned` fails if they do not match.
+
+**A Dependabot pull request for Mermaid is red at first, and that is intended.** It changes only the
+version number, not the bundle. To take the update:
+
+1. Read Mermaid's release notes and its
+   [security advisories](https://github.com/mermaid-js/mermaid/security/advisories).
+2. Check out the branch of the pull request and run the script. It needs `curl`, `jq`, `openssl` and
+   `tar`, and checks the download against the checksum that npm publishes.
+
+   ```bash
+   ./scripts/update-mermaid.sh
+   git status --short   # only mermaid.min.js and files in upstream/mermaid/
+   make test
+   ```
+
+3. Put a post with a flowchart, a sequence, a state and a gantt diagram in `data/content/posts/` (Git
+   ignores `data/`), and run `make dev`. Compare the page with `main`, once with light and once with
+   dark system colors, and reload it after each switch. The browser console must show no errors.
+4. Add a changelog entry, and push everything to the same branch.
+5. Before the merge, the reviewer runs the script again on that branch. `git diff` must stay empty:
+   nobody can review the bundle by reading it.
+
+If you do not want that major version yet, comment `@dependabot ignore this major version` on the
+pull request. Do not leave it open: Dependabot proposes only the newest release that is not ignored,
+so until then it proposes no fixes for the major version that we ship. If it next proposes another
+major version that you do not want, comment there too. To take a release that Dependabot did not
+propose, set the exact version under `dependencies` by hand on a branch of your own, follow the same
+steps, and open the pull request yourself. Never edit `vendored.release` by hand.
+
+**`mermaid-init.js` is our own file.** It loads the bundle from the site itself and sets
+`securityLevel: "strict"`. If you change it, the test fails, and the script does not fix that. Get a
+security review first, then copy the new checksum from the test output into `package.json`.
+
+---
+
 ## AI-Assisted Development
 
 BlogFlow uses a structured AI-agent workflow to maintain quality and

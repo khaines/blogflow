@@ -99,6 +99,7 @@ graph TB
 | Default CSS stylesheet (main.css) | ✅ | — |
 | Default site configuration (defaults.yaml) | ✅ | — |
 | Default static assets (favicon) | ✅ | — |
+| Default JavaScript (vendored Mermaid bundle and the script that loads it) | ✅ | — |
 | Default content (about page) | ✅ | — |
 | `embed.FS` declaration and `fs.Sub` prefix stripping | ✅ | — |
 | Layered file resolution (overlay logic) | ❌ | `internal/overlayfs` |
@@ -200,8 +201,11 @@ defaults/
 ├── static/
 │   ├── css/
 │   │   └── main.css           # Complete responsive stylesheet
-│   └── images/
-│       └── favicon.svg        # Default favicon
+│   ├── images/
+│   │   └── favicon.svg        # Default favicon
+│   └── js/
+│       ├── mermaid.min.js     # Vendored Mermaid bundle
+│       └── mermaid-init.js    # Loads the bundle on pages with a diagram
 └── content/
     └── pages/
         └── about.md           # Default "About" page
@@ -336,7 +340,7 @@ var Defaults fs.FS
 
 **Embedded assets are fully trusted.** The `defaults/` directory is part of the BlogFlow source code repository. Every file is reviewed through the standard PR process, compiled into the binary at build time, and immutable at runtime. There is no mechanism — intentional or accidental — for an external actor to modify embedded assets without rebuilding the binary.
 
-**Supply chain trust boundary:** Embedded default assets occupy a unique trust position: they are compiled into the binary and reviewed as source code, making them as trusted as the Go code itself. This is fundamentally different from user-provided theme/content layers (semi-trusted). Changes to files in `defaults/` require the same code review process as changes to Go source files. The CI pipeline verifies that embedded assets have not been tampered with via checksum validation.
+**Supply chain trust boundary:** Embedded default assets occupy a unique trust position: they are compiled into the binary and reviewed as source code, making them as trusted as the Go code itself. This is fundamentally different from user-provided theme/content layers (semi-trusted). Changes to files in `defaults/` require the same code review process as changes to Go source files. CI checks one part of `defaults/` by checksum: `defaults/static/js/`, which holds the vendored Mermaid bundle and the script that loads it. The embedded files there must be exactly the files recorded in `upstream/mermaid/package.json`, each with its recorded SHA-256. This catches a change that does not update the record. A change that updates both passes, so it still depends on review. No other file under `defaults/` has a recorded checksum. The check covers only the embedded files: a theme, content or config layer can replace them with its own copy. To update Mermaid, see [Updating Mermaid](../../../CONTRIBUTING.md#updating-mermaid).
 
 **Template safety:**
 - All templates use `html/template` (not `text/template`), which provides automatic contextual escaping for XSS prevention.
