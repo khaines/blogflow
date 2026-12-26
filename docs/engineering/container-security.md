@@ -112,10 +112,9 @@ mount. BlogFlow uses the following volume layout:
 
 | Mount path | Type | Purpose | Contents |
 |---|---|---|---|
-| `/data/content` | PersistentVolume or hostPath | Blog content | Markdown files, static assets synced from git |
+| `/data/content` | PersistentVolume or hostPath | Blog content | Markdown files, static assets |
 | `/data/theme` | PersistentVolume or hostPath | Theme override | Custom templates, CSS, JS overriding embedded defaults |
 | `/data/config` | ConfigMap or PersistentVolume | Runtime config | `site.yaml` and environment-specific overrides |
-| `/data/cache` | `emptyDir` | Rendered page cache | Evicted on pod restart; rebuilt from content on startup |
 | `/tmp` | `emptyDir` (tmpfs) | Temp files | Go's `os.TempDir()`; backed by RAM, never hits disk |
 
 ### Volume configuration in Kubernetes
@@ -131,8 +130,6 @@ volumes:
   - name: config
     configMap:
       name: blogflow-config
-  - name: cache
-    emptyDir: {}
   - name: tmp
     emptyDir:
       medium: Memory
@@ -143,22 +140,22 @@ volumes:
 volumeMounts:
   - name: content
     mountPath: /data/content
+    readOnly: true
   - name: theme
     mountPath: /data/theme
+    readOnly: true
   - name: config
     mountPath: /data/config
     readOnly: true
-  - name: cache
-    mountPath: /data/cache
   - name: tmp
     mountPath: /tmp
 ```
 
 **Key points:**
 
-- `/data/config` is mounted read-only; the application reads it but never writes to it.
-- `/data/cache` uses `emptyDir` so it is ephemeral and scoped to the pod's
-  lifetime. Cache is rebuilt on startup from content files.
+- `/data/content`, `/data/theme` and `/data/config` are mounted read-only. BlogFlow writes to
+  `/data/content` only if you give it a repository to fetch, with `sync.repo`,
+  `BLOGFLOW_SYNC_REPO` or `--content-repo`. Only then remove `readOnly` from the content mount.
 - `/tmp` uses `emptyDir` with `medium: Memory` to back it with tmpfs (RAM),
   ensuring temp files never touch persistent storage.
 
@@ -439,7 +436,7 @@ spec:
 | Ingress TCP 8080 | HTTP from ingress controller only | BlogFlow serves the site on 8080, the main port |
 | Ingress TCP 9090 | Metrics from the scraper only | Needed only with an ops port, which has no authentication |
 | Egress UDP/TCP 53 | DNS to kube-dns | Required for any outbound name resolution |
-| Egress TCP 443 | HTTPS to git remotes | git-sync sidecar pulls content repository over HTTPS |
+| Egress TCP 443 | HTTPS to git remotes | Needed only if the pod fetches content from git over HTTPS: with git-sync, or because you gave BlogFlow a repository, for example with `sync.repo`. Otherwise remove this rule, unless something else in the pod needs HTTPS |
 
 All other traffic — inbound and outbound — is **denied by default** when both
 `Ingress` and `Egress` are listed in `policyTypes`.
@@ -513,7 +510,18 @@ as user 65532. The key is then not in `/proc/<pid>/environ`
 ## Complete Kubernetes Deployment Spec
 
 A production-ready Deployment spec incorporating every security control
-documented above:
+documented above.
+
+This Deployment serves the files that are already on the `blogflow-content` volume, with your
+posts in `posts/`. User 65532 must be able to read them. The pod becomes ready even without
+posts, so check the line `content scanned` in its log: `posts=0` means that BlogFlow found
+none. This Deployment does not fetch a Git repository. To fetch one, start from
+[Pattern 2](../deployment-guide.md#pattern-2-kubernetes--git-sync-sidecar), where git-sync
+fetches it, or from
+[Pattern 3](../deployment-guide.md#pattern-3-kubernetes--webhook--go-git-pull), where
+BlogFlow pulls it after a push and needs a writable content volume. Keep the other security
+settings of this page in both. In Pattern 2, pin the git-sync image by digest too, and set
+resource limits for its containers.
 
 ```yaml
 apiVersion: apps/v1
@@ -547,6 +555,7 @@ spec:
       containers:
         - name: blogflow
           image: ghcr.io/your-org/blogflow@sha256:abc123def456...
+          args: ["--content=/data/content", "--theme=/data/theme", "--config=/data/config"]
           ports:
             - containerPort: 8080
               protocol: TCP
@@ -557,10 +566,6 @@ spec:
             capabilities:
               drop:
                 - ALL
-
-          envFrom:
-            - secretRef:
-                name: blogflow-secrets
 
           resources:
             requests:
@@ -587,47 +592,13 @@ spec:
           volumeMounts:
             - name: content
               mountPath: /data/content
+              readOnly: true
             - name: theme
               mountPath: /data/theme
+              readOnly: true
             - name: config
               mountPath: /data/config
               readOnly: true
-            - name: cache
-              mountPath: /data/cache
-            - name: tmp
-              mountPath: /tmp
-
-        - name: git-sync
-          image: registry.k8s.io/git-sync/git-sync@sha256:<PIN_BY_DIGEST>  # Run: crane digest registry.k8s.io/git-sync/git-sync:v4.4.0
-          args:
-            - --repo=https://github.com/your-org/blog-content.git
-            - --root=/data/content
-            - --period=60s
-          env:
-            - name: GITSYNC_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: blogflow-secrets
-                  key: BLOGFLOW_GIT_TOKEN
-          securityContext:
-            runAsUser: 65532
-            runAsGroup: 65532
-            runAsNonRoot: true
-            readOnlyRootFilesystem: true
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop:
-                - ALL
-          resources:
-            requests:
-              cpu: 25m
-              memory: 32Mi
-            limits:
-              cpu: 100m
-              memory: 64Mi
-          volumeMounts:
-            - name: content
-              mountPath: /data/content
             - name: tmp
               mountPath: /tmp
 
@@ -641,8 +612,6 @@ spec:
         - name: config
           configMap:
             name: blogflow-config
-        - name: cache
-          emptyDir: {}
         - name: tmp
           emptyDir:
             medium: Memory
@@ -665,13 +634,8 @@ spec:
   your traffic profile.
 - **Health probes**: Kubernetes restarts the pod if it becomes unhealthy;
   traffic is only routed to ready pods.
-- **git-sync sidecar**: Runs with the same security constraints as the main
-  container (including `runAsUser: 65532`, `runAsNonRoot: true`, and full
-  capability drop). The git-sync settings in the
-  manifest above are not enough to show your repository. Take the
-  arguments, the environment and the init container from
-  [Pattern 2](../deployment-guide.md#pattern-2-kubernetes--git-sync-sidecar) in the
-  deployment guide.
+- **No secrets**: BlogFlow needs no secret here, so the pod gets none. If BlogFlow pulls
+  from git itself, add only the keys that it needs (see [Secret Management](#secret-management)).
 
 ---
 
@@ -688,14 +652,18 @@ docker run \
   --cap-drop ALL \
   --security-opt no-new-privileges:true \
   --tmpfs /tmp:rw,noexec,nosuid,size=64m \
-  -v blogflow-content:/data/content \
-  -v blogflow-theme:/data/theme \
-  -v blogflow-config:/data/config:ro \
-  -v blogflow-cache:/data/cache \
-  -e BLOGFLOW_WEBHOOK_SECRET="${BLOGFLOW_WEBHOOK_SECRET}" \
+  -v ./content:/data/content:ro \
+  -v ./theme:/data/theme:ro \
+  -v ./config:/data/config:ro \
   -p 8080:8080 \
-  ghcr.io/your-org/blogflow@sha256:abc123def456...
+  ghcr.io/your-org/blogflow@sha256:abc123def456... \
+  --content /data/content --theme /data/theme --config /data/config
 ```
+
+Your posts are in `./content/posts`, your theme in `./theme`, and `site.yaml` in `./config`.
+User 65532 must be able to read them. Leave out the `-v` line and the flag of a directory that
+you do not have. Then check the line `content scanned` in the log: `posts=0` means that
+BlogFlow found no posts.
 
 ### Flag breakdown
 
@@ -706,6 +674,6 @@ docker run \
 | `--cap-drop ALL` | Drop all Linux capabilities |
 | `--security-opt no-new-privileges:true` | Prevent privilege escalation via setuid/setgid |
 | `--tmpfs /tmp:rw,noexec,nosuid,size=64m` | RAM-backed /tmp, no executable or setuid files, 64 MB limit |
-| `-v ...:ro` | Config volume is read-only |
-| `-e BLOGFLOW_WEBHOOK_SECRET=...` | Inject secrets via environment variable, never in the image |
+| `-v ...:ro` | Content, theme and config are read-only |
+| `--content`, `--theme`, `--config` | Tell BlogFlow to read the mounted directories. Without them it serves only its built-in pages |
 | `ghcr.io/...@sha256:...` | Pin image by digest, not tag |

@@ -447,7 +447,6 @@ kubectl create configmap blogflow-config \
 |---|---|---|---|---|
 | `content` | `emptyDir` | git-sync | BlogFlow (read-only mount) | Shared content via symlink swap |
 | `config` | `ConfigMap` | — | BlogFlow | `site.yaml` configuration |
-| `cache` | `emptyDir` | BlogFlow | BlogFlow | Rendered page cache (ephemeral) |
 | `tmp` | `emptyDir` (Memory) | BlogFlow | BlogFlow | Go temp files in RAM |
 | `tmp-gitsync` | `emptyDir` (Memory) | git-sync | git-sync | git-sync temp files in RAM |
 
@@ -809,7 +808,6 @@ pull runs afterwards, on BlogFlow's worker. Confirm it landed with the
 |---|---|---|---|
 | `content` | PVC (`ReadWriteOnce`) | Read-write | go-git clone/pull target |
 | `config` | `ConfigMap` | Read-only | `site.yaml` |
-| `cache` | `emptyDir` | Read-write | Rendered page cache |
 | `tmp` | `emptyDir` (Memory) | Read-write | Temp files in RAM |
 
 The content volume uses a PVC (not `emptyDir`) so that cloned content survives
@@ -1271,17 +1269,36 @@ graph LR
 This is the same webhook + go-git pull pattern as Pattern 3, but deployed with
 docker compose instead of Kubernetes.
 
-> **This example does not pull yet** ([#407](https://github.com/khaines/blogflow/issues/407)).
-> BlogFlow has no `serve` command and ignores every argument after it, so it reads neither
-> `site.yaml` nor the content volume.
+This example needs a version after v0.5.0: v0.5.0 does not pull when a webhook arrives.
 
 ### docker-compose.yml
 
 ```yaml
 services:
+  # BlogFlow runs as user 65532 and must be able to write to this volume. Docker
+  # creates a new volume that belongs to root. This container changes the owner and
+  # exits. It runs as root, so it has no network, no secrets and one capability.
+  content-owner:
+    image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+    command: ["chown", "65532:65532", "/data/content"]
+    user: "0:0"
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - blogflow-content:/data/content
+
   blogflow:
     image: ghcr.io/your-org/blogflow:latest   # pin by digest in production
-    command: ["serve", "--content", "/data/content", "--config", "/data/config"]
+    command: ["--content", "/data/content", "--config", "/data/config"]
+    depends_on:
+      content-owner:
+        condition: service_completed_successfully
     ports:
       - "8080:8080"
     volumes:
@@ -1300,7 +1317,6 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
-      - /data/cache:rw,noexec,nosuid,size=128m
     deploy:
       resources:
         limits:
@@ -1337,6 +1353,9 @@ server:
 
 sync:
   strategy: "webhook"
+  # Your content repository. Never put a token in this URL: use BLOGFLOW_GIT_TOKEN.
+  repo: "https://github.com/your-org/blog-content.git"
+  branch: "main"
   webhook:
     path: "/api/webhook"
     branch_filter: "main"          # the same branch as sync.branch
@@ -1357,6 +1376,11 @@ Create a `.env` file alongside `docker-compose.yml` (never commit this):
 BLOGFLOW_WEBHOOK_SECRET=your-webhook-secret-min-32-chars
 BLOGFLOW_GIT_TOKEN=ghp_YourTokenHere
 ```
+
+Replace both placeholders. BlogFlow accepts the one for the webhook secret, because it is
+long enough, but everyone can read it here. Create your own with `openssl rand -hex 32`.
+If your content repository is public, leave the value of `BLOGFLOW_GIT_TOKEN` empty:
+GitHub can refuse a wrong token even for a public repository.
 
 To keep the webhook secret out of the environment, mount a file under `volumes:`. Under
 `environment:`, replace the `BLOGFLOW_WEBHOOK_SECRET` line with
@@ -1434,6 +1458,28 @@ Follow the same steps as [Pattern 3](#github-webhook-setup):
    `BLOGFLOW_WEBHOOK_SECRET_FILE` names
 5. Events: push only.
 
+### Check the first start
+
+Run `docker compose up -d`. If it reports that `content-owner` failed, BlogFlow does not
+start: run `docker compose logs content-owner`, correct the cause, and run
+`docker compose up -d` again.
+
+Then run `docker compose logs blogflow`. The container counts as healthy even if the site
+shows only the built-in pages, so check these lines:
+
+- **`content bootstrap: repository cloned successfully`**, or `repository already up to date`
+  after a restart: BlogFlow has your repository. The line `content scanned` must then show
+  more than `posts=0`. If it does not, check that your posts are in `posts/` in the
+  repository, and look for `skipping file`.
+- **A `content bootstrap` line with `level=ERROR`:** the `error` in that line names the cause.
+  After `clone failed`, the site shows only the built-in pages. After `pull failed`, it shows
+  the content of the last successful pull.
+- **No `content bootstrap` line:** BlogFlow did not start, and the last line says why, or it
+  found no `sync.repo`. Check that `./config/site.yaml` exists and sets it.
+
+After you correct `site.yaml`, run `docker compose restart blogflow`. After you correct
+`.env` or `docker-compose.yml`, run `docker compose up -d`. Then check the log again.
+
 ### Volume strategy
 
 | Volume | Type | Access | Purpose |
@@ -1441,7 +1487,6 @@ Follow the same steps as [Pattern 3](#github-webhook-setup):
 | `blogflow-content` | Named Docker volume | Read-write | go-git clone/pull target; persists across restarts |
 | `./config` | Bind mount | Read-only | `site.yaml` |
 | `/tmp` (tmpfs) | tmpfs | Read-write | Temp files in RAM, 64 MB |
-| `/data/cache` (tmpfs) | tmpfs | Read-write | Render cache in RAM, 128 MB |
 
 The named volume `blogflow-content` persists the cloned content repo across
 container restarts. go-git detects the existing clone and pulls incrementally.
@@ -1475,8 +1520,9 @@ BlogFlow runs as user 65532 and must be able to read both files. On a Linux host
 
 ### Security notes
 
-- Container runs with `read_only: true`, `cap_drop: ALL`, and
-  `no-new-privileges`.
+- The BlogFlow container runs with `read_only: true`, `cap_drop: ALL`, and
+  `no-new-privileges`. The `content-owner` container runs as root, but only to change the
+  owner of the volume. It has no network and no secrets, and `CHOWN` is its only capability.
 - Secrets are injected via environment variables, never baked into the image.
 - Use a reverse proxy for TLS termination — BlogFlow listens on plain HTTP
   (port 8080).
@@ -2310,11 +2356,8 @@ Reference](#environment-variable-reference).
 
 BlogFlow reads `site.yaml` only when it is started with `--config`. The Helm chart
 ([#383](https://github.com/khaines/blogflow/issues/383)) and `examples/k8s/sidecar`
-([#387](https://github.com/khaines/blogflow/issues/387)) do not pass it yet. The
-Compose example in Pattern 4 does, but BlogFlow ignores it there, because `serve`
-comes first in `command`
-([#407](https://github.com/khaines/blogflow/issues/407)). In all three, only the
-environment variables count. For the chart, set them under `env` in your values.
+([#387](https://github.com/khaines/blogflow/issues/387)) do not pass it yet. In both, only
+the environment variables count. For the chart, set them under `env` in your values.
 Correct low values in the unread files too, because they will apply once `--config`
 takes effect.
 

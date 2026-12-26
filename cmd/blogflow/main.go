@@ -63,6 +63,18 @@ func main() {
 		os.Exit(0)
 	}
 
+	// flag.Parse stops at the first argument that is not a flag, and every flag
+	// after it keeps its default. Refuse to start, with the exit code of an
+	// unknown flag. An argument can be a URL with a credential, so only the
+	// position is printed. healthcheck and version are commands only as the
+	// first argument.
+	if flag.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "unexpected argument %d after the program name: it is not a flag, "+
+			"and BlogFlow would ignore every flag after it. There is no serve command. "+
+			"Write --dev or --dev=true, not --dev true.\n", len(os.Args)-flag.NArg())
+		os.Exit(2)
+	}
+
 	// OpenTelemetry (opt-in via OTEL_TRACES_EXPORTER / OTEL_METRICS_EXPORTER env vars)
 	otelShutdown, otelErr := blogotel.Init(context.Background(), "blogflow", version, nil)
 	if otelErr != nil {
