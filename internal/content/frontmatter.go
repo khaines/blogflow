@@ -75,7 +75,8 @@ func ParseFrontMatter(data []byte) (*FrontMatter, []byte, error) {
 
 	var fm FrontMatter
 	if err := yaml.Unmarshal(fmData, &fm); err != nil {
-		return nil, nil, fmt.Errorf("front matter: %w", err)
+		// The yaml error holds text of the file, so it is not passed on.
+		return nil, nil, describeYAMLError(fmData)
 	}
 
 	// The image is emitted literally by the template (no Markdown rendering),
@@ -87,13 +88,13 @@ func ParseFrontMatter(data []byte) (*FrontMatter, []byte, error) {
 
 	if fm.Template != "" {
 		if strings.Contains(fm.Template, "/") || strings.Contains(fm.Template, "\\") || strings.Contains(fm.Template, "..") || strings.Contains(fm.Template, "\x00") {
-			return nil, nil, fmt.Errorf("front matter: template must be a plain filename, got %q", fm.Template)
+			return nil, nil, errors.New("front matter: template must be a plain filename such as tutorial.html, without slashes, backslashes or two dots in a row")
 		}
 	}
 
 	if fm.Slug != "" {
 		if strings.Contains(fm.Slug, "/") || strings.Contains(fm.Slug, "\\") || strings.Contains(fm.Slug, "..") || strings.Contains(fm.Slug, "\x00") {
-			return nil, nil, fmt.Errorf("front matter: slug must be a plain path segment, got %q", fm.Slug)
+			return nil, nil, errors.New("front matter: slug must be a plain name such as my-post, without slashes, backslashes or two dots in a row")
 		}
 	}
 

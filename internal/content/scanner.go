@@ -77,8 +77,8 @@ type scanConfig struct {
 	bestEffort bool
 }
 
-// WithBestEffort enables best-effort scanning mode. Parse errors, duplicate
-// slugs, and slug conflicts are collected instead of aborting the scan.
+// WithBestEffort enables best-effort scanning mode. Walk errors, vanished files,
+// duplicate slugs, and slug conflicts are collected instead of aborting the scan.
 // The partial Index is returned along with a nil error; call Index.Errors()
 // to retrieve all collected errors.
 func WithBestEffort() ScanOption {
@@ -158,6 +158,8 @@ func (s *Scanner) ScanContext(ctx context.Context, contentFS fs.FS, opts ...Scan
 // Scan walks the given fs.FS and builds a content Index.
 // Only processes .md files. Skips drafts. Skips files without front matter.
 // Individual file parse errors are logged at WARN level and skipped.
+// An absent posts or pages directory holds no content, but a file or directory
+// that disappears after the scan found it fails the scan.
 //
 // Pass WithBestEffort() to collect errors instead of failing fast.
 // In best-effort mode, the partial Index is returned with a nil error;
@@ -189,30 +191,22 @@ func (s *Scanner) Scan(contentFS fs.FS, opts ...ScanOption) (*Index, error) {
 
 	var blockedTotal int
 
+	// Posts first: a root seen here and missing at its walk has disappeared.
+	_, postsErr := fs.Stat(contentFS, s.postsDir)
+	_, pagesErr := fs.Stat(contentFS, s.pagesDir)
+
 	// Scan posts
-	blocked, err := s.scanDir(contentFS, s.postsDir, idx, false, cfg.bestEffort, skips)
+	blocked, err := s.scanDir(contentFS, s.postsDir, idx, false, cfg.bestEffort, postsErr == nil, skips)
 	blockedTotal += blocked
 	if err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
-			if cfg.bestEffort {
-				idx.scanErrors = append(idx.scanErrors, fmt.Errorf("scanning posts: %w", err))
-			} else {
-				return nil, fmt.Errorf("scanning posts: %w", err)
-			}
-		}
+		return nil, scanError(false, err)
 	}
 
 	// Scan pages
-	blocked, err = s.scanDir(contentFS, s.pagesDir, idx, true, cfg.bestEffort, skips)
+	blocked, err = s.scanDir(contentFS, s.pagesDir, idx, true, cfg.bestEffort, pagesErr == nil, skips)
 	blockedTotal += blocked
 	if err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
-			if cfg.bestEffort {
-				idx.scanErrors = append(idx.scanErrors, fmt.Errorf("scanning pages: %w", err))
-			} else {
-				return nil, fmt.Errorf("scanning pages: %w", err)
-			}
-		}
+		return nil, scanError(true, err)
 	}
 
 	errCount := sumSkips(skips)
@@ -289,17 +283,37 @@ func (s *Scanner) skip(skips map[string]int, reason, filePath string, err error,
 	s.logger.Warn("skipping file", attrs...)
 }
 
+// scanError says which walk failed, and whether something disappeared.
+func scanError(isPage bool, err error) error {
+	what := "scanning posts"
+	if isPage {
+		what = "scanning pages"
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%s: a file or directory disappeared during the scan; if this error comes back, check the content volume: %w", what, err)
+	}
+	return fmt.Errorf("%s: %w", what, err)
+}
+
 // scanDir walks a directory, logging and skipping individual file parse errors.
 // Skips are tallied into skips by reason. A walk error is not a skipped file:
 // in best-effort mode it is collected in idx.scanErrors and the walk continues.
+// existed says that dir was there when the scan started.
 // When bestEffort is true, duplicate slug errors are collected in idx.scanErrors
 // instead of stopping the scan.
-func (s *Scanner) scanDir(contentFS fs.FS, dir string, idx *Index, isPage, bestEffort bool, skips map[string]int) (int, error) {
+func (s *Scanner) scanDir(contentFS fs.FS, dir string, idx *Index, isPage, bestEffort, existed bool, skips map[string]int) (int, error) {
 	blockedTotal := 0
 	err := fs.WalkDir(contentFS, dir, func(filePath string, d fs.DirEntry, err error) error {
 		if err != nil {
-			if bestEffort && !errors.Is(err, fs.ErrNotExist) {
-				idx.scanErrors = append(idx.scanErrors, fmt.Errorf("walk error at %s: %w", filePath, err))
+			if d == nil && !existed && errors.Is(err, fs.ErrNotExist) {
+				return nil // the stat of dir itself: no content
+			}
+			if bestEffort {
+				walkErr := fmt.Errorf("walk error at %s: %w", filePath, err)
+				if errors.Is(err, fs.ErrNotExist) {
+					walkErr = scanError(isPage, err)
+				}
+				idx.scanErrors = append(idx.scanErrors, walkErr)
 				return nil
 			}
 			return err
@@ -316,9 +330,18 @@ func (s *Scanner) scanDir(contentFS fs.FS, dir string, idx *Index, isPage, bestE
 			var tooLarge *contentFileTooLargeError
 			if errors.As(err, &tooLarge) {
 				s.skip(skips, skipReasonSize, filePath, err, tooLarge.Size, tooLarge.Max)
-			} else {
-				s.skip(skips, skipReasonRead, filePath, err, -1, 0)
+				return nil
 			}
+			// A listed file is gone: the content changed under the scan. A link
+			// can lead nowhere for good, so linked files still skip, as do all
+			// files of a ConfigMap mount, which lists them as links.
+			if errors.Is(err, fs.ErrNotExist) && d.Type()&fs.ModeSymlink == 0 {
+				if !bestEffort {
+					return err
+				}
+				idx.scanErrors = append(idx.scanErrors, scanError(isPage, err))
+			}
+			s.skip(skips, skipReasonRead, filePath, err, -1, 0)
 			return nil
 		}
 
