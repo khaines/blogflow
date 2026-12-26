@@ -1,0 +1,198 @@
+# Build once, scan every published platform, then set the tags. Called by
+# publish.yml (push to main) and release.yml (v* tag).
+name: Publish image
+on:
+  workflow_call:
+    inputs:
+      tag-spec:
+        description: 'The docker/metadata-action `tags:` block for this caller.'
+        type: string
+        required: true
+      version:
+        description: 'sha-<commit>, or the name of a v* tag; the leading v is removed.'
+        type: string
+        required: true
+
+# A job that is added later must not inherit the caller's write token.
+permissions: {}
+env:
+  # A space does not separate platforms: the action splits on commas and newlines only.
+  PLATFORMS: linux/amd64,linux/arm64
+
+jobs:
+  build:
+    name: Build (by digest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      matrix: ${{ steps.platforms.outputs.matrix }}
+      tags: ${{ steps.meta.outputs.tags }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Test
+        run: go test -count=1 -race ./...
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: ${{ inputs.tag-spec }}
+      # metadata-action skips a tag that is not a semantic version, so a release must find
+      # its own version in the tag list. It drops a +build part, which would replace the
+      # plain version's image, and is refused. The digit test refuses vlatest.
+      - name: Compute build arguments
+        id: args
+        env:
+          VERSION: ${{ inputs.version }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          version="${VERSION#v}"
+          [[ "$VERSION" =~ ^sha-[0-9a-f]{40}$ ||
+             ( "$version" == [0-9]* && $'\n'"$TAGS"$'\n' == *":$version"$'\n'* ) ]] ||
+            { echo "::error::the tag is not a semantic version, or it has a +build part"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "date=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_OUTPUT"
+      # push-by-digest sets no tag, so a red scan leaves nothing pullable by name.
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
+          labels: ${{ steps.meta.outputs.labels }}
+          platforms: ${{ env.PLATFORMS }}
+          build-args: |
+            VERSION=${{ steps.args.outputs.version }}
+            COMMIT=${{ github.sha }}
+            DATE=${{ steps.args.outputs.date }}
+
+      # The scan targets come from the pushed index, so no platform can be
+      # published without being scanned. No tag is set or moved until every
+      # platform has passed.
+      - name: List the platforms in the pushed index
+        id: platforms
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}@${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          echo "Index, no tag set yet: \`$IMAGE\`" >> "$GITHUB_STEP_SUMMARY"
+          # Drop only the provenance attestations buildx adds to the index.
+          images="$(docker buildx imagetools inspect --raw "$IMAGE" | jq -c '
+            [.manifests[] | select(.annotations["vnd.docker.reference.type"] != "attestation-manifest")
+             | {platform: "\(.platform.os)/\(.platform.architecture)", arch: .platform.architecture, digest}]')"
+          actual="$(jq -r 'map(.platform) | sort | join(",")' <<< "$images")"
+          [ "$actual" = "$PLATFORMS" ] || { echo "::error::index has '$actual', expected '$PLATFORMS'"; exit 1; }
+          echo "matrix={\"include\":$images}" >> "$GITHUB_OUTPUT"
+
+  scan:
+    name: Scan ${{ matrix.arch }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [build]
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+    strategy:
+      fail-fast: false # a red amd64 scan must not cancel arm64 and lose its report
+      matrix: ${{ fromJSON(needs.build.outputs.matrix) }}
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}@${{ matrix.digest }}
+    steps:
+      # Trivy reads other files from the workspace by default; only the ignore file may be there.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: /.trivyignore.yaml
+          sparse-checkout-cone-mode: false
+      - name: Check that the workspace holds only the ignore file
+        run: |
+          [ "$(ls -A)" = $'.git\n.trivyignore.yaml' ] || { echo "::error::the workspace must hold .git and .trivyignore.yaml only"; exit 1; }
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Only fixable findings block. Secrets block too: an image is not a secret store.
+      - name: Gate on fixable CRITICAL/HIGH (${{ matrix.arch }})
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}
+          format: 'table'
+          severity: 'CRITICAL,HIGH'
+          ignore-unfixed: 'true'
+          trivyignores: '.trivyignore.yaml'
+          exit-code: '1'
+
+      # No severity, ignore file or filter: an accepted or unfixed finding stays visible.
+      - name: Report all findings to the Security tab (${{ matrix.arch }})
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        with:
+          image-ref: ${{ env.IMAGE }}
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          exit-code: '0'
+      - name: Upload Trivy scan results (${{ matrix.arch }})
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        with:
+          sarif_file: 'trivy-results.sarif'
+          category: trivy-linux-${{ matrix.arch }}
+
+  tag:
+    name: Set tags
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [build, scan]
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # imagetools needs no builder. The check at the end DETECTS a tag that
+      # points elsewhere and stops Deploy; it cannot undo a moved tag.
+      - name: Tag the scanned index
+        env:
+          REPO: ghcr.io/${{ github.repository }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+          TAGS: ${{ needs.build.outputs.tags }}
+        run: |
+          set -euo pipefail
+          args=()
+          for tag in $TAGS; do args+=(--tag "$tag"); done
+          # One source that is an index is copied unchanged, so the digest stays.
+          docker buildx imagetools create "${args[@]}" "$REPO@$DIGEST"
+          for tag in $TAGS; do
+            got="sha256:$(docker buildx imagetools inspect --raw "$tag" | sha256sum | cut -d' ' -f1)"
+            [ "$got" = "$DIGEST" ] || { echo "::error::$tag is $got, scanned was $DIGEST"; exit 1; }
+            echo "- \`$tag\` → \`$got\`" >> "$GITHUB_STEP_SUMMARY"
+          done

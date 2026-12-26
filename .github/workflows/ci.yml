@@ -19,6 +19,11 @@ jobs:
       - name: Validate Azure collector image pinning
         run: python3 deploy/azure/validate-collector-image-pin.py
 
+      # An entry without a valid expired_at would never expire, so the file must
+      # have the one form that the script allows.
+      - name: Check .trivyignore.yaml
+        run: python3 scripts/check-trivyignore.py
+
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -100,40 +105,27 @@ jobs:
     runs-on: ubuntu-latest
     env:
       KUBECONFORM_VERSION: v0.7.0
+      # sha256 of the archive for the version above; bump both together.
+      KUBECONFORM_SHA256: c31518ddd122663b3f3aa874cfe8178cb0988de944f29c74a0b9260920d115d3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install kubeconform
         run: |
-          curl -sSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" | tar xz
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-all-errors -o kubeconform.tar.gz \
+            "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+          echo "${KUBECONFORM_SHA256}  kubeconform.tar.gz" | sha256sum -c -
+          tar xzf kubeconform.tar.gz kubeconform
           sudo mv kubeconform /usr/local/bin/
-          kubeconform -v
 
       - name: Install Helm
         uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
 
-      - name: Validate K8s manifests
-        run: kubeconform -strict -summary -ignore-filename-pattern 'kustomization.yaml' examples/k8s/
-
-      - name: Validate Helm template output
-        run: |
-          helm template blogflow deploy/helm/blogflow/ \
-            | kubeconform -strict -summary
-          helm template blogflow deploy/helm/blogflow/ \
-            --set sync.strategy=webhook \
-            --set sync.webhook.secret=ci-placeholder \
-            | kubeconform -strict -summary
-          helm template blogflow deploy/helm/blogflow/ \
-            --set sync.strategy=sidecar \
-            --set sync.sidecar.repo=https://github.com/example/content.git \
-            | kubeconform -strict -summary
-          helm template blogflow deploy/helm/blogflow/ \
-            --set service.opsPort=9090 \
-            | kubeconform -strict -summary
-          helm template blogflow deploy/helm/blogflow/ \
-            --set ingress.enabled=true \
-            --set pdb.enabled=true \
-            | kubeconform -strict -summary
+      # The examples and every chart variant, against the schemas in
+      # deploy/k8s-schemas. `make k8s-lint` runs the same script locally.
+      - name: Validate the manifests and each chart variant
+        run: make k8s-lint
 
   docker:
     name: Docker Build
@@ -290,6 +282,24 @@ jobs:
             docker logs "$DEFAULT_CONTAINER"
             exit 1
           fi
+
+      # Trivy also reads trivy.yaml, trivy-secret.yaml and .cache/trivy: a pull request could
+      # bring them. The scan is the last step, so nothing else needs the checkout.
+      - name: Leave Trivy only .trivyignore.yaml, as in Publish
+        run: find . -mindepth 1 -maxdepth 1 ! -name .git ! -name .trivyignore.yaml -exec rm -rf {} +
+
+      # The same gate Publish applies, for linux/amd64 only: arm64 is first
+      # scanned in Publish. Last in the job, so the size and smoke checks above
+      # have still run when it is red; E2E Tests is then skipped.
+      - name: Scan the image for fixable CRITICAL/HIGH
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: blogflow:ci-${{ github.sha }}
+          format: 'table'
+          severity: 'CRITICAL,HIGH'
+          ignore-unfixed: 'true'
+          trivyignores: '.trivyignore.yaml'
+          exit-code: '1'
 
   e2e:
     name: E2E Tests

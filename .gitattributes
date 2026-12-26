@@ -1,0 +1,2 @@
+# Bundled Kubernetes JSON schemas: generated upstream files, not reviewable source.
+deploy/k8s-schemas/*.json linguist-generated
