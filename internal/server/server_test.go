@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -713,21 +714,53 @@ func TestWebhookPathWithSpaces_Panics(t *testing.T) {
 	s.RegisterRoutes(testRouteOptions())
 }
 
-func TestLoggingMiddleware_RequestURI(t *testing.T) {
+func TestLoggingMiddleware_PathWithoutQuery(t *testing.T) {
 	var buf bytes.Buffer
-	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo}))
-
 	cfg := defaultTestConfig()
-	s := New(cfg, logger)
-	s.RegisterRoutes(testRouteOptions())
+	cfg.Search.Enabled = true
+	s := New(cfg, slog.New(slog.NewJSONHandler(&buf, nil)))
+	opts := testRouteOptions()
+	opts.SearchHandler = stubHandler("results")
+	opts.StaticFS = fstest.MapFS{"css/site.css": {Data: []byte("body{}")}}
+	s.RegisterRoutes(opts)
 
-	req := httptest.NewRequest(http.MethodGet, "/healthz?foo=bar", nil)
-	rec := httptest.NewRecorder()
-	s.httpServer.Handler.ServeHTTP(rec, req)
+	for _, tc := range []struct{ target, want string }{
+		{"/search?q=CANARY", "/search"}, // control: was already redacted
+		{"//search?q=CANARY", "//search"},
+		{"/search/?q=CANARY", "/search/"},
+		{"/x/../search?q=CANARY", "/x/../search"},
+		{"/./search?q=CANARY", "/./search"},
+		{"/posts/a?fbclid=CANARY", "/posts/a"},
+		{"/?gclid=CANARY", "/"},
+		{"/no/such/page?q=CANARY", "/no/such/page"},
+		{"/static/css/site.css?v=CANARY", "/static/css/site.css"},
+		{"http://blog.test/x?q=CANARY", "/x"},
+		{"/tags/c%23?q=CANARY", "/tags/c%23"},
+		{"/a%3Fb?q=CANARY", "/a%3Fb"},
+		{"/a%0A%1Bb?q=CANARY", "/a%0A%1Bb"},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			buf.Reset()
+			req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			s.httpServer.Handler.ServeHTTP(httptest.NewRecorder(), req)
 
-	logged := buf.String()
-	if !strings.Contains(logged, "/healthz?foo=bar") {
-		t.Errorf("log should contain full RequestURI, got: %s", logged)
+			if strings.Contains(buf.String(), "CANARY") {
+				t.Errorf("query string in the log:\n%s", buf.String())
+			}
+			var paths []string
+			for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+				var rec struct{ Msg, Path string }
+				if err := json.Unmarshal([]byte(line), &rec); err != nil {
+					t.Fatalf("log line %q: %v", line, err)
+				}
+				if rec.Msg == "request" {
+					paths = append(paths, rec.Path)
+				}
+			}
+			if len(paths) != 1 || paths[0] != tc.want || strings.Contains(paths[0], "?") {
+				t.Errorf("request lines have path %q, want exactly [%q]", paths, tc.want)
+			}
+		})
 	}
 }
 

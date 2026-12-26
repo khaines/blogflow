@@ -485,16 +485,13 @@ func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 		start := time.Now()
 		wrapped := &responseWriter{ResponseWriter: w, statusCode: http.StatusOK}
 		next.ServeHTTP(wrapped, r)
-		// Log path with the query string, except for /search: reader-entered
-		// search terms must not be persisted in access logs at INFO level
-		// (full-text-search design §5.3 / §7.1).
-		loggedPath := r.URL.RequestURI()
-		if r.URL.Path == "/search" {
-			loggedPath = r.URL.Path
-		}
+		// The query string is never logged: it holds search terms, click IDs
+		// and other visitor data (full-text-search design 001 §7.1). Use the
+		// escaped path, because the decoded one turns %3F into what looks
+		// like a query and %0A or %1B into control characters.
 		s.logger.InfoContext(r.Context(), "request",
 			"method", logMethod(r.Method),
-			"path", loggedPath,
+			"path", r.URL.EscapedPath(),
 			"status", wrapped.statusCode,
 			"duration", time.Since(start),
 			"remote", r.RemoteAddr,

@@ -86,8 +86,7 @@ func TestSearchRoute_PanicsWhenEnabledWithoutHandler(t *testing.T) {
 }
 
 // TestSearchRoute_QueryNotLoggedAtInfo verifies the access log redacts the raw
-// search query for /search (design §5.3/§7.1) while still logging query strings
-// for other routes.
+// search query for /search (design §5.3/§7.1).
 func TestSearchRoute_QueryNotLoggedAtInfo(t *testing.T) {
 	var buf bytes.Buffer
 	cfg := defaultTestConfig()
@@ -105,13 +104,5 @@ func TestSearchRoute_QueryNotLoggedAtInfo(t *testing.T) {
 	}
 	if logged := buf.String(); !strings.Contains(logged, "/search") {
 		t.Errorf("expected /search path in access log: %s", buf.String())
-	}
-
-	// Non-search routes still log their query string (redaction is scoped).
-	buf.Reset()
-	req2 := httptest.NewRequest(http.MethodGet, "/posts?page=2", nil)
-	s.httpServer.Handler.ServeHTTP(httptest.NewRecorder(), req2)
-	if logged := buf.String(); !strings.Contains(logged, "page=2") {
-		t.Errorf("non-search query should still be logged: %s", logged)
 	}
 }
