@@ -1,0 +1,260 @@
+# Webhook Handler & GitOps Puller — Design Document
+
+> **Status**: In Review
+> **Issue**: [#330](https://github.com/khaines/blogflow/issues/330)
+> **Author**: Cloud-Native Systems Engineer
+> **Reviewers**: Cloud-Native Security SME, Cloud-Native Site Reliability Engineer, Cloud-Native Distributed Systems Architect
+> **Last Updated**: 2026-12-26
+
+## 1 · Overview
+
+The webhook strategy (`internal/gitops/webhook.go`) admits deliveries and decides whether they
+cause work; the puller (`internal/gitops/pull.go`) updates the content checkout. With a puller
+wired the handler answers and one worker pulls and rescans; without one it rescans on disk.
+What the overlay serves from the checkout is [`overlay-filesystem.md`](./overlay-filesystem.md).
+
+## 2 · Logical Architecture
+
+```mermaid
+graph LR
+  GH["🐙 Git provider"]:::external
+  GR["🗄️ Git remote"]:::external
+  subgraph BF["⚙️ BlogFlow process"]
+    H["📨 Handler"]:::primary
+    W["🔁 Worker"]:::primary
+    P["📥 Puller"]:::secondary
+    R["🧩 Reloader"]:::secondary
+  end
+  V[("💾 Content volume")]:::storage
+  GH -->|"POST + HMAC"| H
+  H -->|"one trigger"| W
+  W -->|"pull"| P
+  P <-->|"HTTPS or SSH"| GR
+  P --> V
+  W --> R
+  style BF fill:#eff6ff
+  classDef primary fill:#2563eb,stroke:#1e40af,color:#fff
+  classDef secondary fill:#7c3aed,stroke:#5b21b6,color:#fff
+  classDef external fill:#059669,stroke:#047857,color:#fff
+  classDef storage fill:#d97706,stroke:#b45309,color:#fff
+```
+
+| Component | Owns |
+|---|---|
+| handler (`webhook.go`) | admission, the answer, the trigger |
+| worker (`webhook_worker.go`) | one pull-and-rescan at a time, its log line and metric |
+| puller (`pull.go`) | the checkout: clone, fetch, reset, re-clone, credential handling |
+| reloader (`cmd/blogflow/reload.go`) | config, theme, content and search republish, under one lock |
+| server (`internal/server`) | the access-log line, client IP resolution |
+
+### 2.1 The admission order
+
+| Step | Check | Answer if it fails | Budget |
+|---|---|---|---|
+| 1 | Method is POST | 405 | — |
+| 2 | Client address is in `allowed_ips`, when set | 403 | rejected |
+| 3 | `X-Hub-Signature-256` is present and shaped `sha256=` + 64 hex digits | 401 | rejected |
+| 4 | Body is at most `max_body_size` | 413; 400 if the body cannot be read | rejected |
+| 5 | HMAC-SHA256 over the body matches | 401 | rejected |
+| 6 | `X-GitHub-Event` is in `allowed_events` | 403 | one WARN per minute |
+| 7 | Body `ref` equals `refs/heads/<branch_filter>` | 202; 400 if the body is not JSON | — for the 202 (a DEBUG line only); one WARN per minute for the 400 |
+| 8 | Verified budget has room | 429 | verified; one WARN per minute |
+
+**G1.** The handler checks a request in this order: method, client address,
+signature header, body size, signature, event, branch, verified budget. The first
+check that fails decides the answer.
+
+**G2.** Without a valid signature, the answer does not depend on the event filter,
+the branch filter or the verified budget, and no pull or rescan starts.
+
+**G3.** The handler reads the body only if the signature header is well formed, and
+refuses a body that is larger than `max_body_size`.
+
+**G4.** The signature covers only the body and does not expire, so BlogFlow accepts
+a captured delivery again. `X-GitHub-Event` and `X-GitHub-Delivery` are not signed:
+neither the event filter nor a list of delivery IDs would stop a repeat.
+
+**G5.** The branch filter compares the `ref` in the body with
+`refs/heads/<branch_filter>`. An empty filter skips the check. Nothing compares
+`branch_filter` with `sync.branch`: if both are set and differ, a push to `sync.branch`
+gets `202` and starts no pull.
+
+**G6.** Each process keeps two budgets per client address and minute. Refusals from the
+client address check to the signature check use the rejected budget; past it, the answer
+is `429` and the handler logs no WARN. Deliveries that pass every filter use the verified
+budget; past it, the answer is `429` and no pull starts. Unsigned requests cannot use up
+the verified budget. Refusals after the signature check log at most one
+WARN per address and reason per minute.
+
+**G7.** With a puller, `200` means that the signature is valid and a pull is queued.
+The answer does not wait for the pull and does not contain its result.
+
+**G8.** Without a puller, a delivery rescans the files on disk and the answer waits
+for it: `200` if the rescan succeeds, `500` if it fails.
+
+**G9.** One worker does all pulls that deliveries cause. Deliveries that arrive while
+a pull runs or waits cost one more pull together. A minimum gap separates the starts of
+two pulls.
+
+**G10.** BlogFlow does not repeat a failed webhook pull or rescan by itself. The next
+accepted delivery pulls again and, if that pull succeeds, rescans even if it finds no
+new commit.
+
+**G11.** After a failed pull or rescan, the posts, pages and search index of the last
+successful rescan stay online. Configuration, templates and files under `/static/`
+can already be newer.
+
+**G12.** If the new `site.yaml` cannot be loaded, the rescan publishes the content
+with the old configuration. The outcome is still `changed`; only the log line
+`config reload failed` shows the error.
+
+**G13.** Rescans never overlap. One lock covers configuration, templates, content and
+search.
+
+**G14.** BlogFlow clones again only if the local git data is unusable, and completes
+the new clone before it replaces the old checkout. After any other failed fetch, the
+checkout stays in place.
+
+**G15.** Over HTTP and HTTPS, the startup clone and each webhook pull wait at most two
+minutes for the server.
+
+**G16.** Each process runs exactly one sync strategy. The webhook path exists only
+with `sync.strategy: webhook`, and there, after startup, only the process that receives a delivery pulls.
+
+**G17.** The strategy, the webhook settings, `sync.repo` and `sync.branch` are read at
+startup. A reload does not apply a change to them: the running value stays in force until
+a restart. [`configuration-system.md`](./configuration-system.md) §2.6 says which changes
+log a WARN.
+
+## 3 · Functional Test Scenarios
+
+Each test named goes red when the part of the guarantee in its row is removed. A guarantee, or a
+part of one, that has no row here is not claimed to be tested;
+[#464](https://github.com/khaines/blogflow/issues/464) lists four gaps.
+
+| What the test proves | Test |
+|---|---|
+| G1, G2: the signature before the event and the branch filter, and event before branch; G2, G5: no queued pull after a refusal and, without a puller, no rescan; G8: the rescan and its answer | `TestWebhookRequestsTotal_CountsEveryExit` |
+| G3: the header shape, and `max_body_size` | `TestWebhookHandler_MalformedSignatureSkipsBodyRead`, `TestWebhookHandler_BodyTooLarge` |
+| G1: the client address before the signature header, and the verified budget after the filters; G6: both budgets, the verified one per address, and the WARN bound | `TestWebhookHandler_ForbiddenIPUsesFailureBudget`, `TestWebhookHandler_FilteredDeliveriesSkipVerifiedBudget`, `TestWebhook_VerifiedBudget429EnqueuesNothing`, `TestWebhookHandler_XForwardedFor`, `TestWebhookHandler_WarnLineBound` |
+| G7: the enqueue only | `TestWebhookWorker_HandlerEnqueuesOnly` |
+| G9: coalescing, and the gap | `TestWebhookWorker_CoalescesConcurrentDeliveries`, `TestWebhookWorker_GapBetweenPullStarts` |
+| G10: the next delivery rescans | `TestWebhookWorker_ReloadPending` |
+| G11: a failed pull rescans nothing | `TestWebhookWorker_PullErrorSkipsRescan` |
+| G13: the order of publishes | `TestContentReloaderPublishesInScanOrder` |
+| G14: a failed fetch keeps the checkout, and the old one until a new clone is complete | `TestCloneOrPull_FetchFailureKeepsCheckout`, `TestCloneOrPull_FailedRecloneKeepsCheckout` |
+| G15: the webhook pull only | `TestWebhookWorker_PullBudget` |
+| G16: the webhook wiring only | `TestBuildSyncStrategy_WebhookWiring` |
+| G17: the strategy and webhook WARNs only | `TestReloadHandler_StartupScopedWebhookValues` |
+
+## 4 · Performance
+
+The request path does no git work when a puller is wired; a wrong signature costs at most
+one bounded body read and one HMAC. One process runs one strategy; for several replicas see
+the guide's [High Availability](../../deployment-guide.md#high-availability-multi-replica-deployments).
+No target is stated for push-to-visible time: nothing measures it (§7.4).
+
+## 5 · Security
+
+### 5.1 Authentication
+
+**Inbound.** A delivery counts only with a valid HMAC-SHA256 signature over the raw
+body, compared in constant time. The signature covers the body only, not the event
+header, the delivery ID or the sender's address. `allowed_ips` is a second, optional
+limit. It is only as good as the client address (guide,
+[Client IP resolution](../../deployment-guide.md#client-ip-resolution)).
+
+**Outbound.** BlogFlow uses the SSH key if one is set, otherwise the token (guide,
+[Authentication Reference](../../deployment-guide.md#authentication-reference)). An
+`https://` remote is checked by its certificate, an SSH remote by its host key.
+**G18.** BlogFlow connects to an SSH remote only if a known_hosts file contains the
+remote's host key. No setting turns this check off.
+
+### 5.2 Data classification
+
+| Data | Class | Handling |
+|---|---|---|
+| Delivery body | Can contain contributors' names and e-mail addresses | Held in memory for the request only, except a skipped `ref`, which the `202` answer and a DEBUG line repeat. Only `ref` is read from it, and only when a branch filter is set |
+| Signature and secret | Secret | Never logged |
+| Client IP | Normally personal data | Used for the allowlist and the budgets, and held in memory for the budgets. Written to the log: see the guide, [Visitor data in logs and traces](../../deployment-guide.md#visitor-data-in-logs-and-traces) |
+| Checkout | Can be private. Its `.git` holds contributors' names and e-mail addresses | Stays on the content volume. A removed post can remain there and in the repository's history |
+
+## 6 · Threat Model
+
+**Beyond the diagram:** a proxy in front, whose forwarded client address counts only if the proxy is inside `server.trusted_proxy_cidrs`, and the content volume (untrusted input).
+
+| Who | What they can do | What limits it |
+|---|---|---|
+| Anyone who reaches the webhook path without the secret | Cause a refusal, at most one bounded body read and one HMAC, and one access-log line for each request | `allowed_ips`; the rejected budget limits WARN lines, not access-log lines |
+| Someone with one captured delivery | Repeat it, also under another allowed event name. BlogFlow then publishes what the branch holds now (without a puller, the files on disk). They cannot choose the content | The verified budget and, if BlogFlow pulls, the gap between pulls. Replacing the secret and restarting ends it (D-4) |
+| Someone who can push to the content branch | Choose what the site publishes | Not limited here. `overlay-filesystem.md` §6.4 says which files are never served |
+| Someone between BlogFlow and the Git remote | Over `https://` or SSH, stop updates (§6.1), but not read or change the content. With an unencrypted URL (`sync.allow_insecure_repo`), choose the content | Certificate or host key (G18) |
+
+### 6.1 Weaknesses and their issues
+
+| Weakness | What the operator sees | Issue |
+|---|---|---|
+| A poll pull has no limit | Nothing | [#455](https://github.com/khaines/blogflow/issues/455) |
+| An SSH connection has no limit, in every strategy | The start does not finish, or updates stop | [#455](https://github.com/khaines/blogflow/issues/455) |
+| Unpacking ignores the limit | A pull can take longer than the limit | [#397](https://github.com/khaines/blogflow/issues/397) |
+| `BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS` set but empty removes the allowlist | A WARN at startup and at each config reload | [#456](https://github.com/khaines/blogflow/issues/456) |
+| `branch_filter` differs from `sync.branch` | 202 with the ref, and `outcome="branch_skipped"` | [#457](https://github.com/khaines/blogflow/issues/457) |
+| `sync.branch` changed on an existing checkout | The new branch is not checked out | [#379](https://github.com/khaines/blogflow/issues/379) |
+| A failed reset is not retried | The checkout can stay partly updated until another commit arrives | [#375](https://github.com/khaines/blogflow/issues/375) |
+| A failed poll rescan is not published | One ERROR, `poll content reload failed`, not repeated until another commit arrives | [#384](https://github.com/khaines/blogflow/issues/384) |
+| With the webhook strategy and a puller, a removed post stays online if the pull or the rescan fails, until a later rescan publishes the removal | `pull_failed` or `reload_failed`; the provider shows 200 | [#442](https://github.com/khaines/blogflow/issues/442) |
+| No freshness signal | Nothing reports how old the content is | [#458](https://github.com/khaines/blogflow/issues/458) |
+| Several webhook replicas: only the one that receives a delivery pulls | The other replicas serve stale content | [#381](https://github.com/khaines/blogflow/issues/381) |
+| The chart's webhook setup does not pull | 404 on the webhook path | [#383](https://github.com/khaines/blogflow/issues/383) |
+
+## 7 · Observability
+
+### 7.1 Logging
+
+The server's access log still records every request to the webhook path, with its client
+IP, also past a budget; what the log holds and for how long is the guide's
+[Visitor data in logs and traces](../../deployment-guide.md#visitor-data-in-logs-and-traces).
+No line carries the secret or the signature.
+
+### 7.2 Metrics
+
+**G19.** `blogflow_webhook_requests_total` counts the handler's answers to POST
+requests. `blogflow_sync_pull_total` counts finished webhook pulls. It does not count
+bootstrap pulls, poll pulls or pulls that a shutdown cancelled.
+
+With a puller, `outcome="ok"` means accepted; `blogflow_sync_pull_total` and the `webhook
+sync:` log lines say whether the push reached the site (guide, [Sync pull health](../../deployment-guide.md#sync-pull-health)).
+
+### 7.3 Tracing
+
+**G20.** Nothing links a pull to the delivery that caused it: several deliveries can
+share one pull, and a pull starts its own trace.
+
+### 7.4 Alerting
+
+All outcome series exist from startup, so an alert with `absent()` on one of them does
+not fire while BlogFlow is scraped. No shipped alert covers stale content. The one
+Azure rule is for missing metrics, and it is off when the app may scale to zero.
+
+## 8 · Rollout & Risk
+
+The operator steps are the guide's [Pattern 3](../../deployment-guide.md#pattern-3-kubernetes--webhook--go-git-pull).
+To check a push, wait for `webhook sync: content updated`; the delivery's 200 does not show
+it. To go back, follow the rollback steps in [Repository URL rules](../../deployment-guide.md#repository-url-rules).
+
+## 9 · Open Questions & Decisions
+
+| # | Decision | Reason |
+|---|---|---|
+| D-1 | The answer does not wait for the pull | A git-host outage must not become a provider-side failure, and a slow pull must not hold the request; the outcome moves to a counter (G7) |
+| D-2 | No replay protection | Skipping a delivery whose commit is already in the checkout's history would keep a post online after a force-push that removed it. The verified budget, per client address, and, with a puller, the gap between pulls limit the cost of a repeat instead |
+| D-3 | Two request budgets plus one log budget | An unauthenticated caller sharing an address with the provider must not be able to starve a real delivery (G6) |
+| D-4 | Settings and the secret are applied at startup only | A read at reload cannot deliver a rotation: the delivery that would load the new secret is signed with it and refused before the read (G17) |
+| D-5 | A failed configuration or theme reload does not fail the delivery | Publishing content is worth more than withholding it for a configuration error, and the old configuration is still valid (G12) |
+
+## 10 · References
+
+- [`configuration-system.md`](./configuration-system.md) §2.4, §2.6, §3.2 rows 36–37 and
+  [`overlay-filesystem.md`](./overlay-filesystem.md) §2.4, §6.4
+- The guide: [Webhook status codes](../../deployment-guide.md#webhook-status-codes),
+  [SSH key requirements](../../deployment-guide.md#ssh-key-requirements)

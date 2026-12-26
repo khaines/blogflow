@@ -1,6 +1,6 @@
 # Implement Work Item — Component-to-Agent Mapping
 
-This file maps `component:*` issue labels to the specialist agent personas responsible for implementation. The `implement-work-item` skill consults this map to determine which agent writes the code, what language to use, and which checklists to load.
+This file maps `component:*` issue labels to the specialist agent personas responsible for implementation. The `implement-work-item` skill consults this map to determine which agent writes the code, what language to use, and which topics to load.
 
 ---
 
@@ -8,7 +8,7 @@ This file maps `component:*` issue labels to the specialist agent personas respo
 
 1. Read the issue's `component:*` label.
 2. Match against the **Component → Agent** table below.
-3. Load the agent's coding standards, checklists, and reference docs.
+3. Open the homes of the listed topics (see the [topic map](../review-pr/checklist-map.md#where-each-topics-rules-live)).
 4. If no `component:*` label matches, use the **Fallback Rules** at the bottom.
 
 ---
@@ -17,62 +17,50 @@ This file maps `component:*` issue labels to the specialist agent personas respo
 
 ### Core Server
 
-| Component Label | Primary Agent | Secondary Agent | Language | Checklists |
+| Component Label | Primary Agent | Secondary Agent | Language | Topics |
 |-----------------|---------------|-----------------|----------|------------|
-| `component:server` | `cloud-native-systems-engineer` | — | Go | 03a, 04a, 04b, 05, 09a, 09b, 09c |
-| `component:config` | `cloud-native-systems-engineer` | — | Go | 03a, 04a, 04b, 05 |
-| `component:cli` | `cloud-native-systems-engineer` | — | Go | 03a, 04a, 04b |
-| `component:cache` | `cloud-native-systems-engineer` | — | Go | 03a, 04a, 04b, 05, 08 |
+| `component:server` | `cloud-native-systems-engineer` | — | Go | 03, 04, 05, 07, 09 |
+| `component:config` | `cloud-native-systems-engineer` | — | Go | 03, 04, 05 |
+| `component:cli` | `cloud-native-systems-engineer` | — | Go | 03, 04 |
+| `component:cache` | `cloud-native-systems-engineer` | — | Go | 03, 04, 05, 08 |
 
 ### Content Pipeline & Rendering
 
-| Component Label | Primary Agent | Secondary Agent | Language | Checklists |
+| Component Label | Primary Agent | Secondary Agent | Language | Topics |
 |-----------------|---------------|-----------------|----------|------------|
-| `component:content-pipeline` | `cloud-native-systems-engineer` | — | Go | 03a, 04a, 04b, 05 |
-| `component:theme-engine` | `cloud-native-systems-engineer` | `cloud-native-front-end-engineer` | Go | 03a, 04a, 04b, 05 |
-| `component:default-theme` | `cloud-native-front-end-engineer` | `cloud-native-systems-engineer` | Go + HTML/CSS | 03a, 04a, 04b |
-| `component:feed` | `cloud-native-systems-engineer` | — | Go | 03a, 04a, 04b, 05 |
-| `component:sitemap` | `cloud-native-systems-engineer` | — | Go | 03a, 04a, 04b |
+| `component:content-pipeline` | `cloud-native-systems-engineer` | — | Go | 03, 04, 05 |
+| `component:theme-engine` | `cloud-native-systems-engineer` | `cloud-native-front-end-engineer` | Go | 03, 04, 05 |
+| `component:default-theme` | `cloud-native-front-end-engineer` | `cloud-native-systems-engineer` | Go + HTML/CSS | 03, 04 |
+| `component:feed` | `cloud-native-systems-engineer` | — | Go | 03, 04, 05 |
+| `component:sitemap` | `cloud-native-systems-engineer` | — | Go | 03, 04 |
 
 ### Storage & Sync
 
-| Component Label | Primary Agent | Secondary Agent | Language | Checklists |
+| Component Label | Primary Agent | Secondary Agent | Language | Topics |
 |-----------------|---------------|-----------------|----------|------------|
-| `component:overlay-fs` | `cloud-native-systems-engineer` | `cloud-native-distributed-systems-architect` | Go | 03a, 04a, 04b, 05, 08 |
-| `component:git-sync` | `cloud-native-systems-engineer` | `cloud-native-security-sme` | Go | 03a, 04a, 04b, 05, 09a, 09b |
-| `component:git-auth` | `cloud-native-systems-engineer` | `cloud-native-security-sme` | Go | 03a, 04a, 04b, 05, 09a, 09b |
-| `component:file-watcher` | `cloud-native-systems-engineer` | — | Go | 03a, 04a, 04b, 05 |
+| `component:overlay-fs` | `cloud-native-systems-engineer` | `cloud-native-distributed-systems-architect` | Go | 03, 04, 05, 08 |
+| `component:git-sync` | `cloud-native-systems-engineer` | `cloud-native-security-sme` | Go | 03, 04, 05, 07, 09 |
+| `component:git-auth` | `cloud-native-systems-engineer` | `cloud-native-security-sme` | Go | 03, 04, 05, 07, 09 |
+| `component:file-watcher` | `cloud-native-systems-engineer` | — | Go | 03, 04, 05 |
 
 ### Integrations & Webhooks
 
-| Component Label | Primary Agent | Secondary Agent | Language | Checklists |
+| Component Label | Primary Agent | Secondary Agent | Language | Topics |
 |-----------------|---------------|-----------------|----------|------------|
-| `component:webhook` | `cloud-native-systems-engineer` | `cloud-native-security-sme` | Go | 03a, 04a, 04b, 05, 09a, 09b |
+| `component:webhook` | `cloud-native-systems-engineer` | `cloud-native-security-sme` | Go | 03, 04, 05, 07, 09 |
 
 ### Infrastructure & Cross-Cutting
 
-| Label | Primary Agent | Secondary Agent | Language | Checklists |
+| Label | Primary Agent | Secondary Agent | Language | Topics |
 |-------|---------------|-----------------|----------|------------|
-| `type:infra` | `cloud-native-site-reliability-engineer` | `cloud-native-distributed-systems-architect` | Go + YAML | 03a, 10, 13 |
+| `type:infra` | `cloud-native-site-reliability-engineer` | `cloud-native-distributed-systems-architect` | Go + YAML | 03, 10, 13 |
 | `type:docs` | `technical-writer` | — | Markdown | 11 |
 
 ---
 
-## Checklist Reference Key
+## Topic Reference
 
-| Number | Filename | Topic |
-|--------|----------|-------|
-| 03a | `03a-go-coding-standards.md` | Go coding standards |
-| 04a | `04a-unit-testing-checklist.md` | Unit testing |
-| 04b | `04b-integration-testing-checklist.md` | Integration testing |
-| 05 | `05-security-checklist.md` | Security |
-| 08 | `08-performance-checklist.md` | Performance |
-| 09a | `09a-logging-checklist.md` | Logging |
-| 09b | `09b-metrics-checklist.md` | Metrics |
-| 09c | `09c-distributed-tracing-checklist.md` | Distributed tracing |
-| 10 | `10-runtime-environment-checklist.md` | Runtime / containers / K8s |
-| 11 | `11-documentation-support-checklist.md` | Documentation |
-| 13 | `13-infrastructure-as-code-checklist.md` | Infrastructure as Code |
+Topic numbers refer to the [topic map](../review-pr/checklist-map.md#where-each-topics-rules-live): a number names a topic, and the map names the document that holds its rules.
 
 ---
 

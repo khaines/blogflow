@@ -270,7 +270,7 @@ type CacheConfig struct {
 }
 
 type SyncConfig struct {
-    Strategy string        `yaml:"strategy" validate:"required,oneof=watch webhook sidecar"`
+    Strategy string        `yaml:"strategy" validate:"required,oneof=watch webhook sidecar poll"`
     // Repo is the content repository. Accepted: https://, ssh:// and the
     // scheme-less user@host:path. Everything else is refused at startup unless
     // AllowInsecureRepo is set, and credentials are never sent unencrypted.
@@ -657,7 +657,7 @@ If any pattern is detected, config loading fails with a `SecretInYAMLError` dire
 | 14 | Negative duration | `ttl: "-1h"` | Return `FieldError{Field: "cache.ttl"}` |
 | 15 | Reload with invalid config | `site.yaml` changes to invalid content | `Reload` returns error; previous config remains active |
 | 16 | Reload with missing file | `site.yaml` deleted from disk | Falls back to embedded defaults; reload succeeds |
-| 17 | Invalid sync strategy | `strategy: "poll"` | Return `FieldError{Field: "sync.strategy", Message: "must be one of: watch, webhook, sidecar"}` |
+| 17 | Invalid sync strategy | `strategy: "daemon"` | Return `FieldError{Field: "sync.strategy", Message: "must be one of: watch, webhook, sidecar, poll"}` |
 | 18 | Env var with invalid type | `BLOGFLOW_SERVER_PORT=abc` | Return error: "cannot parse env var BLOGFLOW_SERVER_PORT as int" |
 | 19 | Concurrent Get during Reload | Multiple goroutines call `Get()` while `Reload()` runs | No race; `Get()` returns either old or new config atomically |
 | 20 | Empty config file | `site.yaml` exists but is 0 bytes | Falls through to embedded defaults (empty file yields zero-value struct, defaults fill in) |

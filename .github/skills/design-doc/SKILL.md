@@ -15,7 +15,7 @@ Generate a comprehensive design document for a BlogFlow component or feature. Re
 - `docs/engineering/design/000-template.md` — the design document template (all sections must be populated)
 - `docs/engineering/design/README.md` — design doc conventions and file placement rules
 - `.github/skills/design-doc/section-map.md` — which agent persona owns which template section
-- `.github/skills/design-doc/checklist-refs.md` — which engineering checklists to cross-reference per section
+- `.github/skills/design-doc/checklist-refs.md` — which topic's home to cross-reference per section
 - `.github/skills/review-fix-loop/SKILL.md` — the review-fix loop used in Phase 8
 
 ---
@@ -44,7 +44,7 @@ From the issue, extract:
    - `06-infrastructure` — deployment, monitoring, CI/CD, containerization
    - If the component spans categories or doesn't fit, place the doc flat in `docs/engineering/design/`.
 3. **Referenced requirements**: Scan the issue body for requirement identifiers. If found, read the corresponding requirements doc to gather acceptance criteria, priority, and dependencies.
-4. **Related ADRs**: Scan the issue body and referenced requirements for ADR references. Read any linked ADRs from `docs/engineering/adr/`.
+4. **Related decisions**: Scan the issue body and referenced requirements for decision references. BlogFlow records decisions in the design documents' §9 (`docs/engineering/design/`); read the linked ones.
 5. **Existing design docs**: Check `docs/engineering/design/` for any existing design doc for this component. If one exists, this is an **update** operation — see the Update Mode Reconciliation note in Important Notes.
 
 ### 1.3 Determine File Placement
@@ -77,13 +77,7 @@ ADRs:        [ADR-NNN, ...] or "None referenced"
 
 ### 2.1 Load Architect Context
 
-Read the section map (`.github/skills/design-doc/section-map.md`) to confirm which sections the Architect agent owns. Load the following reference docs:
-
-- `docs/engineering/best-practices/01-architecture.md`
-- `docs/engineering/best-practices/02-microservices.md`
-- `docs/engineering/checklists/01-architecture-checklist.md`
-- `docs/engineering/checklists/02-microservice-implementation-checklist.md`
-- Any ADRs referenced by the issue
+Read the section map (`.github/skills/design-doc/section-map.md`) to confirm which sections the Architect agent owns, then read the homes of topics 01 and 02 in the [topic map](../review-pr/checklist-map.md#where-each-topics-rules-live), and any decision a linked design document records in its §9.
 
 ### 2.2 Generate Architecture Sections
 
@@ -95,7 +89,7 @@ Using the `cloud-native-distributed-systems-architect` agent persona, generate:
 
 ### 2.3 Architecture Quality Gates
 
-Validate the generated architecture sections against the architecture checklist:
+Validate the generated architecture sections against the homes of topics 01 and 02:
 
 - [ ] Component boundaries are explicit and non-overlapping
 - [ ] Data flow diagrams show both happy-path and error paths
@@ -108,14 +102,7 @@ Validate the generated architecture sections against the architecture checklist:
 
 ### 3.1 Load Functional Context
 
-Read the checklist references (`.github/skills/design-doc/checklist-refs.md`) for sections §3 and §4. Load:
-
-- `docs/engineering/best-practices/04-testing.md`
-- `docs/engineering/best-practices/08-performance.md`
-- `docs/engineering/checklists/04-testing-checklist.md`
-- `docs/engineering/checklists/04a-unit-testing-checklist.md`
-- `docs/engineering/checklists/04b-integration-testing-checklist.md`
-- `docs/engineering/checklists/08-performance-checklist.md`
+Read the section references (`.github/skills/design-doc/checklist-refs.md`) for §3 and §4, then read the homes of topics 04 and 08 in the [topic map](../review-pr/checklist-map.md#where-each-topics-rules-live).
 
 ### 3.2 Generate Functional Test Scenarios
 
@@ -131,7 +118,7 @@ Generate:
 
 - **§4 · Performance** — Load profile, latency targets (p50/p95/p99), throughput targets, scaling strategy, resource budgets, and performance test plan.
 
-Reference the performance best-practices and checklist.
+Reference the home of topic 08.
 
 ---
 
@@ -139,12 +126,7 @@ Reference the performance best-practices and checklist.
 
 ### 4.1 Load Security Context
 
-Read the section map to confirm Security SME ownership of §5 and §6. Load:
-
-- `docs/engineering/best-practices/05-security.md`
-- `docs/engineering/best-practices/07-privacy.md`
-- `docs/engineering/checklists/05-security-checklist.md`
-- `docs/engineering/checklists/07-privacy-checklist.md`
+Read the section map to confirm Security SME ownership of §5 and §6, then read the homes of topics 05 and 07 in the [topic map](../review-pr/checklist-map.md#where-each-topics-rules-live).
 
 ### 4.2 Generate Security Sections
 
@@ -155,7 +137,7 @@ Using the `cloud-native-security-sme` agent persona, generate:
 
 ### 4.3 Security Quality Gates
 
-Validate against the security checklist:
+Validate against the homes of topics 05 and 07:
 
 - [ ] Every data element is classified (public, internal, confidential, restricted)
 - [ ] Encryption at rest and in transit is specified for confidential/restricted data
@@ -168,16 +150,7 @@ Validate against the security checklist:
 
 ### 5.1 Load SRE Context
 
-Read the section map to confirm SRE ownership of §7 and §8. Load:
-
-- `docs/engineering/best-practices/09-telemetry-observability.md`
-- `docs/engineering/best-practices/02-microservices.md`
-- `docs/engineering/checklists/09a-logging-checklist.md`
-- `docs/engineering/checklists/09b-metrics-checklist.md`
-- `docs/engineering/checklists/09c-distributed-tracing-checklist.md`
-- `docs/engineering/checklists/10-runtime-environment-checklist.md`
-- `docs/engineering/checklists/01-architecture-checklist.md`
-- `docs/engineering/checklists/02-microservice-implementation-checklist.md`
+Read the section map to confirm SRE ownership of §7 and §8, then read the homes of topics 09 and 10 in the [topic map](../review-pr/checklist-map.md#where-each-topics-rules-live).
 
 ### 5.2 Generate Observability Sections
 
@@ -193,13 +166,13 @@ Generate:
 
 ### 5.4 SRE Quality Gates
 
-Validate against the observability and runtime checklists:
+Validate against the homes of topics 09 and 10, and these gates:
 
 - [ ] Logging includes request_id and trace_id in structured fields
 - [ ] Metrics follow RED pattern for request-driven components
 - [ ] At least one critical alert and one high alert are defined
 - [ ] Rollback plan includes trigger criteria and expected rollback time
-- [ ] Launch checklist references all relevant engineering checklists
+- [ ] Launch checklist names the settings an operator must set, and nothing that another document defines
 
 ---
 
@@ -220,6 +193,7 @@ Verify every template section is populated. For each section:
 - **Populated**: Content is present and substantive.
 - **Partially populated**: Content exists but is incomplete. Add a `<!-- TODO: [what's missing] -->` comment.
 - **Not applicable**: Section is explicitly marked "Not applicable — [reason]."
+- **Linked**: the rule has a home elsewhere; the section is one line with the link.
 - **Missing**: Section has no content. Add `<!-- TBD — needs input: [what information is needed] -->`.
 
 Output a completeness summary:
@@ -250,8 +224,8 @@ Verify all Mermaid diagrams are syntactically valid:
 Verify that:
 
 - All requirement IDs mentioned in the doc correspond to real requirements
-- All ADR references link to existing ADRs
-- All checklist references use correct checklist numbers
+- All links resolve: design documents, guide headings, and topic numbers in the [topic map](../review-pr/checklist-map.md#where-each-topics-rules-live)
+- Every rule the doc states is implemented in the code at `main`, or marked as a gap with an issue
 
 ---
 
@@ -343,7 +317,7 @@ Sections:
 
 - **Issue is the source of truth.** The GitHub issue defines what is being designed. Requirements and feature research docs are supplementary context referenced by the issue.
 - **Update mode reconciliation.** If a design doc already exists for the component, do not regenerate from scratch. Instead: (1) read the existing doc section by section, (2) compare each section against the newly generated content, (3) preserve human-authored content that is more detailed or has been marked as reviewed, (4) merge new material into sections that are incomplete or marked TBD, (5) flag any conflicts between existing and generated content in §9 (Open Questions) for human resolution. Output a section-by-section comparison showing what changed.
-- **Agent persona depth.** Each agent persona should draw on its full knowledge: the Architect references architecture ADRs and best-practices, the Security SME references security checklists and threat modelling patterns, the SRE references observability standards and deployment pipelines.
+- **Agent persona depth.** Each agent persona should draw on its full knowledge: the Architect references architecture decisions and the design documents, the Security SME references threat modelling patterns, the SRE references observability standards and deployment pipelines.
 - **Mermaid diagrams are required.** Sections §2.1 (architecture), §2.3 (data flow), and §6.1 (trust boundaries) must include Mermaid diagrams. Other sections may include diagrams where they aid understanding.
 - **TBD is acceptable.** Not every section can be fully populated from an issue alone. Mark gaps with `<!-- TBD -->` comments so human reviewers know what needs input.
 - **Design docs are living documents.** They should be updated as implementation reveals new information. The initial generation is a starting point, not a final artifact.

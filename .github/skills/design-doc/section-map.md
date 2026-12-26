@@ -32,15 +32,15 @@ This file maps each section of the design document template (`docs/engineering/d
 
 ## Agent Persona References
 
-| Agent | Canonical Spec | Research |
-|-------|---------------|----------|
-| `cloud-native-distributed-systems-architect` | `docs/persona/agents/cloud-native-distributed-systems-architect-agent.md` | `docs/persona/research/cloud-native-distributed-systems-architect.md` |
-| `cloud-native-systems-engineer` | `docs/persona/agents/cloud-native-systems-engineer-agent.md` | `docs/persona/research/cloud-native-systems-engineer.md` |
-| `cloud-native-security-sme` | `docs/persona/agents/cloud-native-security-sme-agent.md` | `docs/persona/research/cloud-native-security-sme.md` |
-| `cloud-native-site-reliability-engineer` | `docs/persona/agents/cloud-native-site-reliability-engineer-agent.md` | `docs/persona/research/cloud-native-site-reliability-engineer.md` |
-| `cloud-native-front-end-engineer` | `docs/persona/agents/cloud-native-front-end-engineer-agent.md` | `docs/persona/research/cloud-native-front-end-engineer.md` |
-| `privacy-compliance-grc-lead` | `docs/persona/agents/privacy-compliance-grc-lead-agent.md` | `docs/persona/research/privacy-compliance-grc-lead.md` |
-| `technical-writer` | `docs/persona/agents/technical-writer-agent.md` | `docs/persona/research/technical-writer.md` |
-| `product-manager` | `docs/persona/agents/product-manager-agent.md` | `docs/persona/research/product-manager.md` |
-| `program-manager` | `docs/persona/agents/program-manager-agent.md` | `docs/persona/research/program-manager.md` |
-| `solutions-engineer-developer-success-architect` | `docs/persona/agents/solutions-engineer-developer-success-architect-agent.md` | `docs/persona/research/solutions-engineer-developer-success-architect.md` |
+| Agent | Canonical spec |
+|-------|----------------|
+| `cloud-native-distributed-systems-architect` | `docs/persona/agents/cloud-native-distributed-systems-architect-agent.md` |
+| `cloud-native-systems-engineer` | `docs/persona/agents/cloud-native-systems-engineer-agent.md` |
+| `cloud-native-security-sme` | `docs/persona/agents/cloud-native-security-sme-agent.md` |
+| `cloud-native-site-reliability-engineer` | `docs/persona/agents/cloud-native-site-reliability-engineer-agent.md` |
+| `cloud-native-front-end-engineer` | `docs/persona/agents/cloud-native-front-end-engineer-agent.md` |
+| `privacy-compliance-grc-lead` | `docs/persona/agents/privacy-compliance-grc-lead-agent.md` |
+| `technical-writer` | `docs/persona/agents/technical-writer-agent.md` |
+| `product-manager` | `docs/persona/agents/product-manager-agent.md` |
+| `program-manager` | `docs/persona/agents/program-manager-agent.md` |
+| `solutions-engineer-developer-success-architect` | `docs/persona/agents/solutions-engineer-developer-success-architect-agent.md` |

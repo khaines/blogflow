@@ -200,7 +200,7 @@ Describe whether the component scales horizontally, vertically, or both. Identif
 ### 4.5 Resource Budgets
 
 <!--
-Define CPU, memory, and storage budgets per replica. Reference the runtime environment checklist for container sizing guidance.
+Define CPU, memory, and storage budgets per replica. Reference the home of topic 10 for container sizing guidance.
 -->
 
 | Resource | Budget per Replica | Notes |
@@ -222,7 +222,7 @@ Outline the performance testing approach: load test tool, target scenarios, pass
 ### 5.1 Authentication & Authorization
 
 <!--
-Describe how requests are authenticated (JWT, API key, webhook signature) and authorized (RBAC, path-based policies). Reference the security best-practices and ADRs. See docs/engineering/adr/ for BlogFlow ADRs.
+Describe how requests are authenticated (JWT, API key, webhook signature) and authorized (RBAC, path-based policies). Reference the security homes named in .github/skills/review-pr/checklist-map.md and the decisions in §9 of the related design documents.
 -->
 
 ### 5.2 Data Classification & Encryption
@@ -367,7 +367,7 @@ Define the alerting rules that detect problems with this component. For each ale
 ### 8.1 Rollout Strategy
 
 <!--
-Describe how this component will be deployed: canary, blue-green, feature flags, or a combination. Reference the relevant ADRs and runtime environment checklist. See docs/engineering/adr/ for BlogFlow ADRs.
+Describe how this component will be deployed: canary, blue-green, feature flags, or a combination. Reference the runtime home named in .github/skills/review-pr/checklist-map.md and the decisions in §9 of the related design documents.
 -->
 
 ### 8.2 Rollback Plan
@@ -395,7 +395,7 @@ List other components or infrastructure that must be in place before this compon
 ### 8.5 Launch Checklist
 
 <!--
-A pre-launch checklist specific to this component. Reference the relevant engineering checklists and add component-specific items.
+A pre-launch checklist specific to this component. Reference the homes of the relevant topics and add component-specific items.
 -->
 
 - [ ] All acceptance criteria from the source issue are met
@@ -411,7 +411,7 @@ A pre-launch checklist specific to this component. Reference the relevant engine
 ## 9 · Open Questions & Decisions
 
 <!--
-Track unresolved questions that need answers before or during implementation. Convert resolved questions into decisions and link to ADRs if the decision is significant enough. See docs/engineering/adr/ for BlogFlow ADRs.
+Track unresolved questions that need answers before or during implementation. Convert resolved questions into decisions, record each with its reason, and link the issue that carries an open one.
 -->
 
 | # | Question | Status | Resolution |
@@ -424,11 +424,11 @@ Track unresolved questions that need answers before or during implementation. Co
 ## 10 · References
 
 <!--
-Links to the source issue, related requirements, ADRs, engineering docs, and other design documents. See docs/engineering/adr/ for BlogFlow ADRs.
+Links to the source issue, related requirements, decisions, engineering docs, and other design documents. BlogFlow records decisions in the design documents' §9.
 -->
 
 - **Source issue**: [#NNN](link)
 - **Requirements**: [REQ-XXX-001](link), [REQ-XXX-002](link)
-- **ADRs**: See `docs/engineering/adr/` for BlogFlow ADRs
+- **Decisions**: see §9 of this document and of the related design documents
 - **Related design docs**: [link]
-- **Engineering best-practices**: [link]
+- **Governing documents**: [link to the section that owns each rule]
