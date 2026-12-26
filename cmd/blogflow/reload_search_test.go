@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"html/template"
+	"io/fs"
 	"log/slog"
 	"testing"
 	"testing/fstest"
@@ -21,35 +22,66 @@ func discardLogger() *slog.Logger {
 
 // TestContentReloader_ScanFailureRetainsSnapshot verifies that when a content
 // rescan fails, the previously published snapshot remains active and the
-// generation counter does not advance (design §3.2 #14 / §3.3).
+// generation counter does not advance (design §3.2 #14 / §3.3), and that the
+// next good reload takes a removed post offline.
 func TestContentReloader_ScanFailureRetainsSnapshot(t *testing.T) {
-	// Duplicate explicit slug makes scanner.Scan return an error in strict mode.
-	badFS := fstest.MapFS{
-		"posts/a.md": &fstest.MapFile{Data: []byte("---\ntitle: A\nslug: dup\ndate: 2026-01-01T00:00:00Z\n---\nA")},
-		"posts/b.md": &fstest.MapFile{Data: []byte("---\ntitle: B\nslug: dup\ndate: 2026-01-02T00:00:00Z\n---\nB")},
+	post := func(slug string) *fstest.MapFile {
+		return &fstest.MapFile{Data: []byte("---\ntitle: T\nslug: " + slug + "\ndate: 2026-01-01\n---\nBody")}
 	}
-	scanner := content.NewScanner(content.NewRenderer(), "posts", "pages", 200, nil)
+	tests := map[string]func(files *unreadableDirFS){
+		"duplicate slug":        func(f *unreadableDirFS) { f.MapFS["posts/sub/copy.md"] = post("kept") },
+		"vanished subdirectory": func(f *unreadableDirFS) { f.gone = "posts/sub" },
+	}
+	for name, breakContent := range tests {
+		t.Run(name, func(t *testing.T) {
+			files := &unreadableDirFS{MapFS: fstest.MapFS{
+				"posts/removed.md":  post("removed"),
+				"posts/sub/kept.md": post("kept"),
+			}}
+			scanner := content.NewScanner(content.NewRenderer(), "posts", "pages", 200, nil)
+			deps := handlers.NewDeps(config.Default(), &content.Index{}, nil)
+			reloader := newContentReloader(scanner, files, deps, nil, nil, nil, discardLogger())
+			if err := reloader(); err != nil {
+				t.Fatalf("first reload: %v", err)
+			}
+			before := deps.LoadSnapshot()
 
-	deps := handlers.NewDeps(config.Default(), searchTestIndex(), nil)
-	origSnap := deps.LoadSnapshot()
-	origGen := origSnap.Generation
-	origPosts := deps.PostCount()
+			delete(files.MapFS, "posts/removed.md")
+			breakContent(files)
+			if err := reloader(); err == nil {
+				t.Fatal("expected reloader to return an error when content scan fails")
+			}
+			if snap := deps.LoadSnapshot(); snap != before || snap.Generation != before.Generation {
+				t.Error("snapshot changed after a failed scan; the previous snapshot should be retained")
+			}
+			if got := deps.PostCount(); got != 2 {
+				t.Errorf("post count after the failed scan = %d, want 2", got)
+			}
 
-	reloader := newContentReloader(scanner, badFS, deps, nil, nil, nil, discardLogger())
-	if err := reloader(); err == nil {
-		t.Fatal("expected reloader to return an error when content scan fails")
+			delete(files.MapFS, "posts/sub/copy.md")
+			files.gone = ""
+			if err := reloader(); err != nil {
+				t.Fatalf("next reload: %v", err)
+			}
+			if _, ok := deps.LoadIndex().BySlug["removed"]; ok || deps.PostCount() != 1 {
+				t.Errorf("the removed post is still published; post count = %d", deps.PostCount())
+			}
+		})
 	}
+}
 
-	snap := deps.LoadSnapshot()
-	if snap != origSnap {
-		t.Error("snapshot pointer changed after a failed scan; the previous snapshot should be retained")
+// unreadableDirFS lists the directory named gone in its parent and then does not
+// find it, as when it disappears during a walk.
+type unreadableDirFS struct {
+	fstest.MapFS
+	gone string
+}
+
+func (f *unreadableDirFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	if name == f.gone {
+		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrNotExist}
 	}
-	if snap.Generation != origGen {
-		t.Errorf("generation advanced after failed scan: %d -> %d", origGen, snap.Generation)
-	}
-	if deps.PostCount() != origPosts {
-		t.Errorf("post count changed after failed scan: %d -> %d", origPosts, deps.PostCount())
-	}
+	return f.MapFS.ReadDir(name)
 }
 
 func searchTestIndex() *content.Index {

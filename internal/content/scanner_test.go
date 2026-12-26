@@ -424,6 +424,9 @@ func TestScan_DuplicateSlug(t *testing.T) {
 	if !strings.Contains(err.Error(), "duplicate post slug") {
 		t.Errorf("error = %q, want it to mention duplicate post slug", err)
 	}
+	if strings.Contains(err.Error(), "disappeared") {
+		t.Errorf("error = %q, want no word of anything that disappeared", err)
+	}
 }
 
 func TestScan_DuplicatePageSlug(t *testing.T) {
