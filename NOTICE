@@ -16,7 +16,7 @@ limitations under the License.
 ---
 
 This product includes software developed by third parties. See go.mod
-for the complete list of dependencies and their respective licenses.
+for the Go modules. Other third-party files are listed below.
 
 ---
 
@@ -31,3 +31,15 @@ Kubernetes JSON schemas (`deploy/k8s-schemas/`)
    Licensed under the Apache License, Version 2.0. The upstream licence notice is
    in `deploy/k8s-schemas/LICENSE`; the full Apache-2.0 text is in `LICENSE`.
    Refresh with `scripts/update-k8s-schemas.sh`.
+
+---
+
+Mermaid (`defaults/static/js/mermaid.min.js`)
+
+   Source: https://www.npmjs.com/package/mermaid
+   Version: see `upstream/mermaid/package.json`
+
+   Licensed under the MIT License. The upstream copyright notice and licence text
+   are in `upstream/mermaid/LICENSE`. The file also contains other open source
+   libraries under their own licences, and keeps the notices of some of them as
+   comments. Update with `scripts/update-mermaid.sh`.
