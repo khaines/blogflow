@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -71,6 +72,43 @@ func TestMainRefusesBadContentRepoFlag(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "invalid --content-repo value") {
 		t.Errorf("output does not name the flag:\n%s", out)
+	}
+}
+
+// TestMainRefusesArgumentsThatAreNotFlags: an argument that flag.Parse stops at
+// exits 2 before telemetry starts (the bad OTLP protocol would exit 1), and the
+// output names its position, never its text. #407
+func TestMainRefusesArgumentsThatAreNotFlags(t *testing.T) {
+	if testing.Short() {
+		t.Skip("subprocess test")
+	}
+	bin := buildBlogflowBinary(t)
+	dir := t.TempDir()
+	url := "https://user:TOKEN@git.example/x.git" //nolint:gosec // G101: a fake credential that the output must not repeat
+	env := []string{"OTEL_TRACES_EXPORTER=otlp", "OTEL_EXPORTER_OTLP_PROTOCOL=bogus"}
+
+	for _, row := range []struct {
+		name     string
+		args     []string
+		position int
+	}{
+		{"serve before the flags", []string{"serve", "--content", dir}, 1},
+		{"one trailing URL", []string{"--content", dir, url}, 3},
+		{"value after a boolean flag", []string{"--dev", "true", "--content-repo", url}, 2},
+		{"empty argument", []string{"--content", dir, ""}, 3},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			code, out, _, _ := sidecarRunColdStart(t, bin, dir, row.args, env)
+			if code != 2 {
+				t.Errorf("exit code = %d, want 2\n%s", code, out)
+			}
+			if want := fmt.Sprintf("unexpected argument %d after", row.position); !strings.Contains(out, want) {
+				t.Errorf("output does not contain %q:\n%s", want, out)
+			}
+			if strings.Contains(out, "TOKEN") || strings.Contains(out, "git.example") {
+				t.Errorf("output repeats part of an argument:\n%s", out)
+			}
+		})
 	}
 }
 

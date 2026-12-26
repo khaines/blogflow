@@ -20,12 +20,13 @@ docker run -p 8080:8080 ghcr.io/khaines/blogflow:latest
 
 Open [http://localhost:8080](http://localhost:8080) — a working blog with embedded sample content.
 
-To serve your own posts:
+To serve your own posts from `./content/posts`:
 
 ```bash
 docker run -p 8080:8080 \
   -v ./content:/data/content:ro \
-  ghcr.io/khaines/blogflow:latest
+  ghcr.io/khaines/blogflow:latest \
+  --content /data/content
 ```
 
 ## Features

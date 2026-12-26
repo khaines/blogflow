@@ -90,7 +90,7 @@ Every post starts with YAML front matter between `---` delimiters:
 Flags explained:
 
 - `--content` — path to your content directory
-- `--dev` — enables verbose logging and disables caching
+- `--dev` — enables verbose logging
 
 Open [http://localhost:8080](http://localhost:8080) to see your blog.
 
@@ -114,6 +114,9 @@ feed:
   enabled: true
   type: "atom"
 ```
+
+Then start BlogFlow with `./bin/blogflow --content ./my-blog/content --config ./my-blog --dev`.
+Without `--config`, it does not read `site.yaml`.
 
 > **Tip:** You don't need to specify every field. BlogFlow merges your config
 > with sensible defaults — only override what you want to change.
@@ -144,7 +147,7 @@ docker run -p 8080:8080 \
   -v ./my-blog/content:/data/content:ro \
   -v ./my-blog/site.yaml:/data/config/site.yaml:ro \
   -e BLOGFLOW_SITE_BASE_URL="https://myblog.example.com" \
-  blogflow --content /data/content --config /data/config
+  ghcr.io/khaines/blogflow:latest --content /data/content --config /data/config
 ```
 
 The resulting image is under 25 MB and runs rootless on a distroless base.
