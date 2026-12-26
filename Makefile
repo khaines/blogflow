@@ -96,9 +96,9 @@ docs-site: build
 k8s-lint:
 	bash scripts/k8s-lint.sh
 
-## helm-test: Render the chart for every ops-port shape (issue #310)
+## helm-test: Render the chart and check ops ports and volumes (#310, #374)
 helm-test:
-	bash scripts/helm-ops-port-test.sh
+	bash scripts/helm-chart-test.sh
 
 ## help: Show this help
 help:

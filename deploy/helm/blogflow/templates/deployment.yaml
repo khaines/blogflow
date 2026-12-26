@@ -1,5 +1,6 @@
 {{- include "blogflow.validateSync" . }}
 {{- include "blogflow.validateOpsPort" . }}
+{{- include "blogflow.validatePersistence" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -132,22 +133,16 @@ spec:
         - name: content
           {{- if eq .Values.sync.strategy "sidecar" }}
           emptyDir: {}
-          {{- else if and .Values.persistence.content.enabled .Values.persistence.content.existingClaim }}
-          persistentVolumeClaim:
-            claimName: {{ .Values.persistence.content.existingClaim }}
           {{- else if .Values.persistence.content.enabled }}
           persistentVolumeClaim:
-            claimName: {{ include "blogflow.fullname" . }}-content
+            claimName: {{ .Values.persistence.content.existingClaim | toString | trim | quote }}
           {{- else }}
           emptyDir: {}
           {{- end }}
         - name: theme
-          {{- if and .Values.persistence.theme.enabled .Values.persistence.theme.existingClaim }}
+          {{- if .Values.persistence.theme.enabled }}
           persistentVolumeClaim:
-            claimName: {{ .Values.persistence.theme.existingClaim }}
-          {{- else if .Values.persistence.theme.enabled }}
-          persistentVolumeClaim:
-            claimName: {{ include "blogflow.fullname" . }}-theme
+            claimName: {{ .Values.persistence.theme.existingClaim | toString | trim | quote }}
           {{- else }}
           emptyDir: {}
           {{- end }}

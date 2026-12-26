@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Chart tests for service.opsPort / service.metricsPort (issue #310).
+# Chart tests for service.opsPort / service.metricsPort (issue #310) and
+# persistence (issue #374).
 #
 # Every row renders the chart and asserts the rendered port, the injected
-# BLOGFLOW_SERVER_OPS_PORT entry, or the refusal message. Error rows check both the
-# exit code and the message text: a chart that stops rendering for the wrong reason
-# would otherwise pass.
+# BLOGFLOW_SERVER_OPS_PORT entry, the content and theme volumes, or the refusal
+# message. Error rows check both the exit code and the message text: a chart that
+# stops rendering for the wrong reason would otherwise pass.
 #
-#   bash scripts/helm-ops-port-test.sh [chart-dir]
+#   bash scripts/helm-chart-test.sh [chart-dir]
 
 CHART="${1:-deploy/helm/blogflow}"
 
@@ -16,7 +17,7 @@ PASS=0
 FAIL=0
 # The exact number of assertions this file makes. The closing guard fails the run if
 # fewer ran, so a row cannot pass by skipping its checks.
-EXPECTED_CHECKS=60
+EXPECTED_CHECKS=123
 OUT=""
 RC=0
 
@@ -211,6 +212,63 @@ if expect_render "row 16: opsPort with the webhook strategy and an unrelated env
 	check_value "$(count 'name: OTEL_SERVICE_NAME')" "1" "row 16: the operator's env entry once"
 	check_value "$(count 'name: BLOGFLOW_SERVER_OPS_PORT')" "1" "row 16: the ops port once"
 fi
+
+# Persistence (issue #374): the chart creates no claim, so a volume needs yours.
+# What the Deployment's volume $1 is made of, on one line. The eight spaces keep
+# the entry of the same name under volumeMounts out.
+volume() { printf '%s\n' "$OUT" | awk -v n="        - name: $1" '$0 == n {f = 1; next} /^        - / {f = 0} f' | sed 's/^ *//' | tr '\n' ' '; }
+empty='emptyDir: {} '
+claim() { echo "persistentVolumeClaim: claimName: \"$1\" "; }
+on_c='--set persistence.content.enabled=true'
+on_t='--set persistence.theme.enabled=true'
+mine_c='--set persistence.content.existingClaim=my-content'
+mine_t='--set persistence.theme.existingClaim=my-theme'
+side='--set sync.strategy=sidecar --set sync.sidecar.repo=https://github.com/example/content.git'
+hook='--set sync.strategy=webhook --set sync.webhook.secret=ci-placeholder'
+refused() { # name, volume, release fullname, then helm args
+	local name="$1" v="$2" full="$3"
+	shift 3
+	expect_error "$name is refused" "persistence.$v.enabled is true, but persistence.$v.existingClaim is empty." "$@"
+	check_value "$(count "claim $full-$v for this chart")" "1" "$name: names $full-$v"
+	check_value "$(count "set persistence.$v.enabled to false")" "1" "$name: offers enabled=false"
+}
+renders() { # name, content volume, theme volume, then helm args
+	local name="$1" c="$2" t="$3"
+	shift 3
+	if expect_render "$name renders" "$@"; then
+		check_value "$(volume content)|$(volume theme)" "$c|$t" "$name: volumes"
+		check_absent "$(count 'kind: PersistentVolumeClaim')" "$name: no claim is created"
+	fi
+}
+
+# The unquoted variables hold several helm arguments each.
+# shellcheck disable=SC2086
+{
+	renders "row a: defaults" "$empty" "$empty"
+	renders "row b: both claims" "$(claim my-content)" "$(claim my-theme)" $on_c $mine_c $on_t $mine_t
+	renders "row c1: content claim only" "$(claim my-content)" "$empty" $on_c $mine_c
+	renders "row c2: theme claim only" "$empty" "$(claim my-theme)" $on_t $mine_t
+	refused "row d1: content without a claim, watch" content blogflow $on_c
+	refused "row d2: content without a claim, webhook" content blogflow $on_c $hook
+	refused "row e: theme without a claim" theme blogflow $on_t
+	refused "row f: content without a claim, fullnameOverride" content site $on_c --set fullnameOverride=site
+	refused "row g: a blank claim name" content blogflow $on_c --set-string 'persistence.content.existingClaim=  '
+	refused "row g2: a null claim name" content blogflow $on_c --set persistence.content.existingClaim=null
+	renders "row g3: claim names of digits" "$(claim 123)" "$(claim 456)" $on_c --set persistence.content.existingClaim=123 \
+		$on_t --set persistence.theme.existingClaim=456
+	renders "row g4: a padded claim name" "$(claim padded)" "$empty" $on_c --set-string 'persistence.content.existingClaim= padded '
+	renders "row h: claim names while disabled" "$empty" "$empty" $mine_c $mine_t
+	renders "row i1: sidecar, content without a claim" "$empty" "$empty" $side $on_c
+	renders "row i2: sidecar, content with a claim" "$empty" "$empty" $side $on_c $mine_c
+	refused "row j: sidecar, theme without a claim" theme blogflow $side $on_t
+	renders "row j2: sidecar, theme claim" "$empty" "$(claim other-theme)" $side $on_t \
+		--set-string 'persistence.theme.existingClaim= other-theme '
+	renders "row j3: webhook, both claims" "$(claim my-content)" "$(claim my-theme)" $hook $on_c $mine_c $on_t $mine_t
+	refused "row j4: webhook, theme without a claim" theme blogflow $hook $on_t
+	renders "row k: sidecar, persistence.content=null" "$empty" "$empty" $side --set persistence.content=null
+	renders "row l: leftover size and storageClass" "$(claim my-content)" "$empty" $on_c $mine_c \
+		--set persistence.content.size=1Gi --set persistence.content.storageClass=fast
+}
 
 echo "--------------------------------------------------------------------------"
 # Every assertion must run. A row that skips a check because an earlier test failed

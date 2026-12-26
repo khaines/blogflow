@@ -240,15 +240,42 @@ pdb:
   # -- Maximum pods that can be unavailable (alternative to minAvailable; leave empty to use minAvailable)
   maxUnavailable: ""
 
-# -- Persistent volume claim for content (used when sync.strategy != sidecar)
+# -- Volumes for content and theme, from claims that you create. While enabled is
+# -- false, the pod gets an empty volume that is deleted with it (emptyDir).
+#
+# BlogFlow in this chart does not read these two volumes yet (#383).
+#
+# To use a claim, create a PersistentVolumeClaim in the namespace of the release, set
+# enabled to true, and set existingClaim to its name. The chart does not create a
+# claim. It does not render if enabled is true and existingClaim is empty, except for
+# content with sync.strategy sidecar, where both settings are ignored. It ignores
+# existingClaim while enabled is false.
+#
+# Uninstall: helm uninstall does not delete your claim. If you no longer need the data,
+# delete the claim yourself.
+#
+# ReadWriteOnce with one replica: only one node at a time can use the volume. In an
+# upgrade, the new pod starts before the old one stops. If the new pod is on another
+# node, it cannot start, and the upgrade does not finish. The old pod keeps running. To
+# finish the upgrade, scale the Deployment to 0, wait until the old pod is gone, and
+# scale it back to 1. The site is down during this time. If Argo CD or Flux manages the
+# release, pause it first.
+#
+# Several replicas: all of them use the same claim. With ReadWriteOnce, replicas on
+# another node cannot start. For a theme, use a ReadWriteMany claim. For content, keep
+# replicaCount at 1 with every access mode, because replicas must never share a content
+# volume that BlogFlow pulls into.
 persistence:
   content:
+    # -- Use your claim for /data/content. Ignored if sync.strategy is sidecar: the
+    # -- chart then always uses an emptyDir.
     enabled: false
+    # -- Name of your claim. Give it at least twice the size of a clone of your content
+    # -- repository. See "Size the content volume for two checkouts" in
+    # -- docs/deployment-guide.md.
     existingClaim: ""
-    storageClass: ""
-    size: 1Gi
   theme:
+    # -- Use your claim for /data/theme. This works with every sync.strategy.
     enabled: false
+    # -- Name of your claim
     existingClaim: ""
-    storageClass: ""
-    size: 256Mi
