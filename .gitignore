@@ -47,3 +47,6 @@ coverage.html
 # Compiled ARM templates (generated from Bicep)
 deploy/azure/**/*.json
 !deploy/azure/parameters/*.json
+
+# Claude Code local (per-developer) settings - never commit a shared allowlist
+.claude/settings.local.json

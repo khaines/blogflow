@@ -28,10 +28,15 @@ jobs:
   deploy:
     name: Deploy to Azure Container Apps
     runs-on: ubuntu-latest
+    # A workflow_run must come from a push to main. `branches: [main]` matches the
+    # head branch's name, which a fork can choose, and a fork can add a
+    # pull_request trigger to the workflow it names.
     if: >-
       github.event_name == 'workflow_dispatch' ||
       github.event_name == 'push' ||
-      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
     environment: production
 
     steps:
@@ -46,14 +51,19 @@ jobs:
 
       - name: Compute image tag
         id: image
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_run" ]; then
-            # After Publish: use the SHA tag that was just built
-            echo "tag=sha-$(echo ${{ github.event.workflow_run.head_sha }} | cut -c1-7)" >> "$GITHUB_OUTPUT"
-          else
-            # Push/manual: use :main (always exists, avoids race with Publish)
-            echo "tag=main" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          # Push/manual: use :main (always exists, avoids race with Publish)
+          tag=main
+          if [ "$EVENT_NAME" = workflow_run ]; then
+            # After Publish: the SHA tag that was just built. The pattern also refuses a newline.
+            [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::head_sha is not a commit id"; exit 1; }
+            tag="sha-${HEAD_SHA:0:7}"
           fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Validate Azure collector image pinning
         if: >-
@@ -66,21 +76,31 @@ jobs:
         if: >-
           github.event_name == 'push' ||
           (github.event_name == 'workflow_dispatch' && inputs.full_deploy == true)
+        env:
+          RESOURCE_GROUP: ${{ secrets.AZURE_RESOURCE_GROUP }}
+          ENVIRONMENT_NAME: ${{ secrets.AZURE_ENVIRONMENT_NAME }}
+          REPOSITORY_OWNER: ${{ github.repository_owner }}
+          GHCR_PASSWORD: ${{ secrets.GHCR_PASSWORD }}
+          APPINSIGHTS_CONNECTION_STRING: ${{ secrets.APPINSIGHTS_CONNECTION_STRING }}
+          IMAGE: ghcr.io/${{ github.repository }}:${{ steps.image.outputs.tag }}
+          CUSTOM_DOMAIN_NAME: ${{ secrets.CUSTOM_DOMAIN_NAME }}
+          CUSTOM_DOMAIN_CERT_ID: ${{ secrets.CUSTOM_DOMAIN_CERT_ID }}
         run: |
+          set -euo pipefail
           az deployment group create \
-            --resource-group "${{ secrets.AZURE_RESOURCE_GROUP }}" \
+            --resource-group "$RESOURCE_GROUP" \
             --template-file deploy/azure/main.bicep \
             --parameters \
               location="eastus2" \
               scaleMinReplicas=1 \
               scaleMaxReplicas=2 \
-              environmentName="${{ secrets.AZURE_ENVIRONMENT_NAME }}" \
-              ghcrUsername="${{ github.repository_owner }}" \
-              ghcrPassword="${{ secrets.GHCR_PASSWORD }}" \
-              appInsightsConnectionString="${{ secrets.APPINSIGHTS_CONNECTION_STRING }}" \
-              containerImage="ghcr.io/${{ github.repository }}:${{ steps.image.outputs.tag }}" \
-              customDomainName="${{ secrets.CUSTOM_DOMAIN_NAME }}" \
-              customDomainCertificateId="${{ secrets.CUSTOM_DOMAIN_CERT_ID }}"
+              environmentName="$ENVIRONMENT_NAME" \
+              ghcrUsername="$REPOSITORY_OWNER" \
+              ghcrPassword="$GHCR_PASSWORD" \
+              appInsightsConnectionString="$APPINSIGHTS_CONNECTION_STRING" \
+              containerImage="$IMAGE" \
+              customDomainName="$CUSTOM_DOMAIN_NAME" \
+              customDomainCertificateId="$CUSTOM_DOMAIN_CERT_ID"
 
       # Image-only update — after Publish or manual (default)
       # Creates a new revision without full infra redeploy
@@ -88,12 +108,17 @@ jobs:
         if: >-
           github.event_name == 'workflow_run' ||
           (github.event_name == 'workflow_dispatch' && inputs.full_deploy != true)
+        env:
+          APP_NAME: ${{ secrets.AZURE_ENVIRONMENT_NAME }}-app
+          RESOURCE_GROUP: ${{ secrets.AZURE_RESOURCE_GROUP }}
+          IMAGE: ghcr.io/${{ github.repository }}:${{ steps.image.outputs.tag }}
         run: |
+          set -euo pipefail
           az containerapp update \
-            --name "${{ secrets.AZURE_ENVIRONMENT_NAME }}-app" \
-            --resource-group "${{ secrets.AZURE_RESOURCE_GROUP }}" \
+            --name "$APP_NAME" \
+            --resource-group "$RESOURCE_GROUP" \
             --container-name blogflow \
-            --image "ghcr.io/${{ github.repository }}:${{ steps.image.outputs.tag }}"
+            --image "$IMAGE"
 
       # Cleanup — deactivate the previously deployed revision(s).
       # The container app runs in 'Multiple' active-revisions mode, so both the
@@ -120,18 +145,28 @@ jobs:
           # old revisions once the new one is confirmed good, so a failed rollout
           # keeps the prior revision(s) active as a fallback.
           deadline=$(( SECONDS + 300 ))
+          failed=0
           while :; do
+            # One nested list, so all three values arrive on one line: a flat list
+            # prints one value per line and `read` takes only the first.
             read -r health running provisioning <<< "$(az containerapp revision show \
               --name "$APP_NAME" \
               --resource-group "$RESOURCE_GROUP" \
               --revision "$latest" \
-              --query "[properties.healthState, properties.runningState, properties.provisioningState]" \
+              --query "[[properties.healthState, properties.runningState, properties.provisioningState]]" \
               -o tsv)"
             echo "  health=$health running=$running provisioning=$provisioning"
             if [ "$health" = "Healthy" ]; then
               break
             fi
+            # `Failed` may be transient while a revision starts, so stop after three
+            # consecutive readings and reset the count on any other reading.
             if [ "$provisioning" = "Failed" ] || [ "$running" = "Failed" ]; then
+              failed=$(( failed + 1 ))
+            else
+              failed=0
+            fi
+            if [ "$failed" -ge 3 ]; then
               echo "::error::New revision $latest failed to start (running=$running provisioning=$provisioning); leaving prior revisions active as a fallback."
               exit 1
             fi

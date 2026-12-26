@@ -42,11 +42,14 @@ minimal scratch-like base, typically under **25 MB** total.
 ```dockerfile
 # Runtime stage — distroless, rootless, no shell
 # gcr.io/distroless/static-debian12:nonroot
-FROM gcr.io/distroless/static-debian12@sha256:a9329520abc449e3b14d5bc3a6ffae065bdde0f02667fa10880c49b35c109fd1 AS runtime
+FROM gcr.io/distroless/static-debian12@sha256:<digest> AS runtime
 COPY --from=build /app /app
 USER nonroot:nonroot
 ENTRYPOINT ["/app"]
 ```
+
+The [`Dockerfile`](../../Dockerfile) pins this image and the Go build image by digest. Look there for
+the current digests.
 
 ### Why distroless over scratch?
 
@@ -214,14 +217,15 @@ ghcr.io/your-org/blogflow@sha256:abc123def456...
 
 ### How to obtain the digest
 
-After pushing an image in CI, capture the digest:
+The summary of a green Publish or Release run shows the digest next to each tag that it set. You can also
+ask the registry:
 
 ```bash
-# From docker CLI
-docker inspect --format='{{index .RepoDigests 0}}' ghcr.io/your-org/blogflow:1.2.3
+# Docker: use the first "Digest:" line. The entries under "Manifests:" are for one platform each.
+docker buildx imagetools inspect ghcr.io/khaines/blogflow:<version>
 
-# From crane (recommended for CI)
-crane digest ghcr.io/your-org/blogflow:1.2.3
+# crane: prints only the digest
+crane digest ghcr.io/khaines/blogflow:<version>
 ```
 
 Store the digest in your Kubernetes manifests, Helm values, or GitOps
@@ -234,36 +238,49 @@ and scan.
 
 ### Trivy scanning in CI
 
-The `release.yml` workflow scans every release image for known vulnerabilities
-before it leaves CI:
+Publish (every merge to `main`) and Release (every `v*` tag) run the same three jobs, which are in
+[`_image-publish.yml`](../../.github/workflows/_image-publish.yml):
 
-```yaml
-- name: Scan image with Trivy
-  uses: aquasecurity/trivy-action@<PIN_BY_SHA>  # See https://github.com/aquasecurity/trivy-action/releases for latest SHA
-  with:
-    image-ref: ghcr.io/${{ github.repository }}:${{ github.ref_name }}
-    format: 'sarif'
-    output: 'trivy-results.sarif'
-    severity: 'CRITICAL,HIGH'
-    exit-code: '1'
+1. **Build** one image for `linux/amd64` and `linux/arm64`, and push it without a tag.
+2. **Scan** the image of each platform with Trivy, by its own digest.
+3. **Set the tags** on the image index, which joins both platforms, and check where each tag points.
 
-- name: Upload Trivy scan results
-  uses: github/codeql-action/upload-sarif@v3
-  if: always()
-  with:
-    sarif_file: 'trivy-results.sarif'
+A `v*` tag on a commit that does not have this file runs the older workflow of that commit.
+
+These rules hold:
+
+- No tag is set or moved before the images of both platforms have passed the scan.
+- A run sets all its tags on the one index that it built and whose platforms it scanned.
+- Only the build job and the tag job can write packages. The scan job cannot.
+- After a Publish run, Deploy starts only if the whole run succeeded.
+
+So each tag that these jobs set is on an index whose platforms had all passed the scan. Vulnerabilities
+that become known later are not covered. Tags from before these jobs existed were set without waiting
+for the scan: the version tags up to 0.5.0, older `:sha-` tags, and `:latest` until the next release
+that is not a prerelease.
+
+- **What blocks:** a `CRITICAL` or `HIGH` vulnerability that has a fix, and a secret of that severity.
+  The repository owner can accept a vulnerability for at most 90 days in `.trivyignore.yaml`. See
+  [When the Image Scan Stops a Run](../../CONTRIBUTING.md#when-the-image-scan-stops-a-run).
+- **Security tab:** Publish and Release report the findings of every severity there, for each platform,
+  including those without a fix and those that were accepted. A failed report does not stop the run.
+- **After a red scan:** the image stays in the registry without a tag, and anyone who knows its digest
+  can pull it. Use digests from green runs only.
+- **Pull requests:** CI applies the same rules for what blocks to the image that it builds, but only for
+  `linux/amd64`, and pushes nothing. The `linux/arm64` image is first scanned in Publish.
+
+### Provenance, signatures and SBOM
+
+Images from Publish and Release carry a provenance attestation for each platform. It records how the
+image was built, for example the base images and the build arguments:
+
+```bash
+docker buildx imagetools inspect --format '{{json .Provenance}}' ghcr.io/khaines/blogflow:<version>
 ```
 
-- **Severity gate**: Only `CRITICAL` and `HIGH` vulnerabilities are flagged.
-- **SARIF upload**: Results appear in the repository's Security tab under Code
-  Scanning alerts.
-- **`if: always()`**: Scan results are uploaded even if Trivy finds
-  vulnerabilities, ensuring visibility.
-
-### SBOM generation
-
-Generate a Software Bill of Materials for every release image to enable
-downstream vulnerability tracking:
+The provenance is not signed, so it does not prove who built the image. BlogFlow publishes no signature
+and no SBOM. Whether and how it will is not decided yet
+([#444](https://github.com/khaines/blogflow/issues/444)). You can create an SBOM yourself:
 
 ```bash
 # Generate SBOM with Trivy
@@ -273,8 +290,7 @@ trivy image --format cyclonedx --output sbom.json ghcr.io/your-org/blogflow:1.2.
 syft ghcr.io/your-org/blogflow:1.2.3 -o cyclonedx-json > sbom.json
 ```
 
-Attach the SBOM as a release artifact or push it alongside the image using
-cosign's attestation flow.
+Each command describes one platform. Add `--platform linux/arm64` to choose it.
 
 ### Additional recommendations
 
@@ -282,7 +298,7 @@ cosign's attestation flow.
   `actions/checkout@<sha>`) to prevent supply-chain attacks via
   compromised action tags.
 - **Enable Dependabot** for Go module and GitHub Actions version updates.
-- **Sign images** with cosign and verify signatures before deployment.
+- **Sign images** that you build yourself, and verify the signatures before deployment.
 
 ---
 

@@ -25,7 +25,7 @@ Ensure BlogFlow's security posture is strong across the full attack surface — 
 - **GitHub IP allowlisting**: In addition to HMAC validation, the webhook endpoint can restrict source IPs to GitHub's published webhook IP ranges (available via the GitHub meta API). This provides defense-in-depth but must be updated periodically.
 - **Credential injection model**: Secrets enter the container exclusively through environment variables or mounted K8s secret volumes. The `config.yaml` file must never contain credentials. go-git reads SSH keys from a file path specified by env var and PATs from env vars directly.
 - **go-git auth flow**: SSH clone uses a deploy key loaded from `/secrets/deploy-key` (mounted K8s secret). HTTPS clone uses a PAT injected as `BLOGFLOW_GIT_TOKEN` env var and passed as basic auth password. The URL scheme determines which auth method is used.
-- **Supply-chain security**: Container images are pinned by SHA256 digest in Dockerfiles and deployment manifests. CI runs Trivy vulnerability scanning on every build. Go dependencies are audited with govulncheck. An SBOM is generated and attached to container images.
+- **Supply-chain security**: Base images are pinned by SHA256 digest in the Dockerfile; the example manifests and the chart use tags. CI runs Trivy vulnerability scanning on every build. Go dependencies are audited with govulncheck. Images carry provenance, but no signature and no SBOM yet.
 - **CI security**: GitHub Actions workflows use pinned action versions (SHA, not tags). GITHUB_TOKEN permissions are scoped to minimum required. Self-hosted runners are not used. Secrets are GitHub Actions secrets, never hardcoded.
 
 ## Decision Heuristics

@@ -1,0 +1,11 @@
+# Vulnerabilities that the image scan ignores for a limited time. CI allows only the form below and
+# nothing else in the file: replace the last line with the lines below, and repeat the last three for
+# each entry. With no entry, the last line is `vulnerabilities: []`. Each entry needs an expired_at
+# date. From that date on, the entry no longer applies: the scan blocks again if the vulnerability is
+# still in the image and has a fix. The date is at most 90 days ahead. Only the owner approves an
+# entry. Never list a secret: revoke and remove it. See CONTRIBUTING.md, "When the Image Scan Stops a Run".
+# vulnerabilities:
+#   - id: CVE-2027-00000
+#     statement: "Why it cannot be exploited in BlogFlow, or why the fix has to wait."
+#     expired_at: 2027-01-31
+vulnerabilities: []

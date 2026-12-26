@@ -94,12 +94,7 @@ docs-site: build
 
 ## k8s-lint: Validate K8s manifests and Helm chart with kubeconform
 k8s-lint:
-	kubeconform -strict -summary -ignore-filename-pattern 'kustomization.yaml' examples/k8s/
-	helm template blogflow deploy/helm/blogflow/ | kubeconform -strict -summary
-	helm template blogflow deploy/helm/blogflow/ --set sync.strategy=webhook --set sync.webhook.secret=ci-placeholder | kubeconform -strict -summary
-	helm template blogflow deploy/helm/blogflow/ --set sync.strategy=sidecar --set sync.sidecar.repo=https://github.com/example/content.git | kubeconform -strict -summary
-	helm template blogflow deploy/helm/blogflow/ --set service.opsPort=9090 | kubeconform -strict -summary
-	helm template blogflow deploy/helm/blogflow/ --set ingress.enabled=true --set pdb.enabled=true | kubeconform -strict -summary
+	bash scripts/k8s-lint.sh
 
 ## helm-test: Render the chart for every ops-port shape (issue #310)
 helm-test:

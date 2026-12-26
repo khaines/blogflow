@@ -610,7 +610,7 @@ graph LR
 | Threat Category | Applicable? | Threat Description | Mitigation |
 |----------------|:-----------:|--------------------|------------|
 | **S**poofing | ❌ | Embedded defaults have no identity or auth context | N/A |
-| **T**ampering | ✅ | Attacker modifies `defaults/` in source repo to inject malicious templates | PR review required; CI validates all templates parse cleanly; binary checksums for distribution integrity; HTTP-level CSP header provides tamper-resistant security floor |
+| **T**ampering | ✅ | Attacker modifies `defaults/` in source repo to inject malicious templates | PR review required; CI validates all templates parse cleanly; HTTP-level CSP header provides tamper-resistant security floor |
 | **R**epudiation | ❌ | All changes to `defaults/` are tracked in git history | Git history provides full audit trail |
 | **I**nformation Disclosure | ❌ | Embedded defaults contain no secrets, credentials, or internal paths | Defaults are public by design |
 | **D**enial of Service | ✅ | Extremely large file embedded in `defaults/` bloats binary and memory usage | CI check: total embedded size must be < 100 KB; PR review for any new file in `defaults/` |
@@ -620,10 +620,10 @@ graph LR
 
 | Threat | Mitigation | Residual Risk |
 |--------|-----------|---------------|
-| Supply chain attack on `defaults/` | PR review, CI template validation, signed releases, binary checksums | **Low** — relies on GitHub branch protection and reviewer diligence |
+| Supply chain attack on `defaults/` | PR review, CI template validation | **Low** — relies on GitHub branch protection and reviewer diligence |
 | Malicious template contribution | `html/template` auto-escaping, CSP response header, no inline JS policy, CI SVG validation | **Low** — multiple layers of defense |
 | CSP removal via theme override | Server enforces CSP via HTTP response header (cannot be removed by theme override); documented security contract; operator controls mounts; monitoring for CSP header absence | **Low** — HTTP-level CSP header provides a server-enforced floor that theme overrides cannot remove |
-| Binary tampering | Distribute via signed container images pinned by SHA256 digest; distroless base minimizes attack surface | **Low** — standard supply chain best practice |
+| Binary tampering | Distribute as container images; operators can pin them by SHA256 digest; the images are not signed yet ([#444](https://github.com/khaines/blogflow/issues/444)); distroless base minimizes attack surface | **Medium** until images are signed — whoever can write to the registry can move a tag; a pinned digest is not affected |
 | Oversized embedded asset | CI enforces total `defaults/` size < 100 KB | **Low** — automated enforcement |
 
 ---

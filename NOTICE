@@ -17,3 +17,17 @@ limitations under the License.
 
 This product includes software developed by third parties. See go.mod
 for the complete list of dependencies and their respective licenses.
+
+---
+
+Kubernetes JSON schemas (`deploy/k8s-schemas/`)
+
+   Source: https://github.com/yannh/kubernetes-json-schema
+   Commit: d1c4696e4196b30341bd6831f1eaead0585ce936
+   Directory: v1.34.12-standalone-strict
+   Copyright (C) 2017 Gareth Rushgrove
+   Copyright (C) 2017 Yanh Hamon
+
+   Licensed under the Apache License, Version 2.0. The upstream licence notice is
+   in `deploy/k8s-schemas/LICENSE`; the full Apache-2.0 text is in `LICENSE`.
+   Refresh with `scripts/update-k8s-schemas.sh`.
