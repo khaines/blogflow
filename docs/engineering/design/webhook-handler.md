@@ -197,7 +197,6 @@ remote's host key. No setting turns this check off.
 | A poll pull has no limit | Nothing | [#455](https://github.com/khaines/blogflow/issues/455) |
 | An SSH connection has no limit, in every strategy | The start does not finish, or updates stop | [#455](https://github.com/khaines/blogflow/issues/455) |
 | Unpacking ignores the limit | A pull can take longer than the limit | [#397](https://github.com/khaines/blogflow/issues/397) |
-| `BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS` set but empty removes the allowlist | A WARN at startup and at each config reload | [#456](https://github.com/khaines/blogflow/issues/456) |
 | `branch_filter` differs from `sync.branch` | 202 with the ref, and `outcome="branch_skipped"` | [#457](https://github.com/khaines/blogflow/issues/457) |
 | `sync.branch` changed on an existing checkout | The new branch is not checked out | [#379](https://github.com/khaines/blogflow/issues/379) |
 | A failed reset is not retried | The checkout can stay partly updated until another commit arrives | [#375](https://github.com/khaines/blogflow/issues/375) |
