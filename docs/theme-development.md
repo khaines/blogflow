@@ -357,15 +357,18 @@ BlogFlow ships these partials in the embedded defaults:
 
 ### Creating Custom Partials
 
-Add new partials to your theme's `templates/partials/` directory:
+Add new partials to your theme's `templates/partials/` directory and wrap them
+in a `{{define}}` block:
 
 ```html
 <!-- templates/partials/social-links.html -->
+{{ define "social-links" }}
 <nav class="social-links" aria-label="Social media">
   {{ with .Site.Author.Name }}
     <a href="https://github.com/{{ urlize . }}">GitHub</a>
   {{ end }}
 </nav>
+{{ end }}
 ```
 
 Then include it in any template:
@@ -373,6 +376,10 @@ Then include it in any template:
 ```html
 {{ template "social-links" . }}
 ```
+
+Without a `{{define}}` block, the file is registered under its full path
+(`templates/partials/social-links.html`), so a short-name include fails at
+render time with `no such template "social-links"`.
 
 ---
 
