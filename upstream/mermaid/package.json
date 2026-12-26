@@ -3,7 +3,7 @@
   "private": true,
   "description": "Records which Mermaid release is in defaults/static/js, and the checksums of that directory. Not a published package. Do not edit vendored.release by hand: see \"Updating Mermaid\" in CONTRIBUTING.md.",
   "dependencies": {
-    "mermaid": "11.17.2"
+    "mermaid": "13.0.0"
   },
   "vendored": {
     "release": "11.17.2",
