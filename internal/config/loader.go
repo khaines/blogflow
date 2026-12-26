@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -166,7 +167,7 @@ func (l *Loader) Load() (*Config, error) {
 		l.logger.Debug("no config file found, using defaults")
 	}
 
-	applied, envErr := applyEnvOverrides(cfg, l.logger)
+	applied, ignored, envErr := applyEnvOverrides(cfg, l.logger)
 	if envErr != nil {
 		return nil, fmt.Errorf("applying environment overrides: %w", envErr)
 	}
@@ -185,6 +186,12 @@ func (l *Loader) Load() (*Config, error) {
 			"vars", redacted,
 		)
 	}
+	if len(ignored) > 0 {
+		sort.Strings(ignored)
+		// Repeated at each reload on purpose: a reload can change what a variable falls back to.
+		l.logger.Warn("empty env vars ignored", "count", len(ignored), "vars", ignored,
+			"hint", "site.yaml or the default applies; write the value if you meant one, for example false or 0, or remove the variable")
+	}
 
 	// Warn only when the deprecated alias is the effective source (ops_port
 	// unset). If ops_port is set, metrics_port is either redundant (same value)
@@ -193,6 +200,13 @@ func (l *Loader) Load() (*Config, error) {
 		l.logger.Warn("server.metrics_port is deprecated; use server.ops_port (env BLOGFLOW_SERVER_OPS_PORT). The metrics_port alias is scheduled for removal in v1.0.0.",
 			"metrics_port", cfg.Server.MetricsPort,
 		)
+	}
+
+	if slices.Contains(applied, "BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS") && len(cfg.Sync.Webhook.AllowedIPs) == 0 {
+		if cfg.Sync.Strategy == "webhook" {
+			return nil, errors.New("env var BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS is set but lists no addresses. Remove it to use sync.webhook.allowed_ips from site.yaml, or give it a value. If you remove it and BlogFlow finds no list in site.yaml, it accepts signed deliveries from every address")
+		}
+		l.logger.Warn("BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS is set but resolved to no entries — webhook IP allowlist enforcement is disabled")
 	}
 
 	if err := Validate(cfg); err != nil {
@@ -362,12 +376,6 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 		return nil
 	},
 	"BLOGFLOW_SYNC_ALLOW_INSECURE_REPO": func(c *Config, v string, _ *slog.Logger) error {
-		// Empty means unset, so the value from site.yaml (or the default) applies.
-		// A chart or Compose file that renders an optional value as empty must not
-		// turn the opt-in into a parse failure.
-		if v == "" {
-			return nil
-		}
 		b, err := strconv.ParseBool(v)
 		if err != nil {
 			return fmt.Errorf("cannot parse env var BLOGFLOW_SYNC_ALLOW_INSECURE_REPO as bool: %w", err)
@@ -387,12 +395,8 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 		c.Sync.Webhook.RateLimit = n
 		return nil
 	},
-	"BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS": func(c *Config, v string, log *slog.Logger) error {
+	"BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS": func(c *Config, v string, _ *slog.Logger) error {
 		if v == "" {
-			if log == nil {
-				log = slog.Default()
-			}
-			log.Warn("BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS is set but resolved to no entries — webhook IP allowlist enforcement is disabled")
 			c.Sync.Webhook.AllowedIPs = nil
 			return nil
 		}
@@ -402,12 +406,6 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 			if ip := strings.TrimSpace(p); ip != "" {
 				ips = append(ips, ip)
 			}
-		}
-		if len(ips) == 0 {
-			if log == nil {
-				log = slog.Default()
-			}
-			log.Warn("BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS is set but resolved to no entries — webhook IP allowlist enforcement is disabled")
 		}
 		c.Sync.Webhook.AllowedIPs = ips
 		return nil
@@ -534,17 +532,35 @@ var secretEnvVars = map[string]bool{
 	"BLOGFLOW_WEBHOOK_SECRET": true,
 }
 
-func applyEnvOverrides(cfg *Config, log *slog.Logger) ([]string, error) {
-	var applied []string
+// unsetWhenEmpty names the variables that count as not set when they are empty.
+// An empty variable is in one of three classes; a new one states its class in
+// TestEmptyEnvVarClasses:
+//   - unset: int, bool, and duration by meaning (POLL_INTERVAL is a string in Go),
+//     and the webhook secret (through envfile);
+//   - refused: a string or list that limits who can reach BlogFlow, or what
+//     browsers may load or embed (the allowlist only with the webhook strategy;
+//     with any other it is a value, with a WARN);
+//   - value: every other string or list.
+var unsetWhenEmpty = map[string]bool{
+	"BLOGFLOW_CACHE_ENABLED": true, "BLOGFLOW_SERVER_HSTS_MAX_AGE": true,
+	"BLOGFLOW_SERVER_IDLE_TIMEOUT": true, "BLOGFLOW_SERVER_METRICS_PORT": true,
+	"BLOGFLOW_SERVER_METRICS_PUBLIC": true, "BLOGFLOW_SERVER_OPS_PORT": true,
+	"BLOGFLOW_SERVER_PORT": true, "BLOGFLOW_SERVER_PRIVATE_HEALTH": true,
+	"BLOGFLOW_SERVER_READ_TIMEOUT": true, "BLOGFLOW_SERVER_TLS_TERMINATED": true,
+	"BLOGFLOW_SERVER_WRITE_TIMEOUT": true, "BLOGFLOW_SYNC_ALLOW_INSECURE_REPO": true,
+	"BLOGFLOW_SYNC_CLONE_DEPTH": true, "BLOGFLOW_SYNC_POLL_INTERVAL": true,
+	"BLOGFLOW_SYNC_WEBHOOK_RATE_LIMIT": true,
+}
+
+func applyEnvOverrides(cfg *Config, log *slog.Logger) (applied, ignored []string, err error) {
 	for name, setter := range envMap {
 		var v string
 		var ok bool
 
 		if secretEnvVars[name] {
-			var err error
 			v, ok, err = envfile.ReadEnvOrFile(name, log)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		} else {
 			v, ok = os.LookupEnv(name)
@@ -553,12 +569,16 @@ func applyEnvOverrides(cfg *Config, log *slog.Logger) ([]string, error) {
 		if !ok {
 			continue
 		}
+		if v == "" && unsetWhenEmpty[name] {
+			ignored = append(ignored, name)
+			continue
+		}
 		if err := setter(cfg, v, log); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		applied = append(applied, name)
 	}
-	return applied, nil
+	return applied, ignored, nil
 }
 
 // splitCSPSources parses a comma-separated CSP source list from an env var.

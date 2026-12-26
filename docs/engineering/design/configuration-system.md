@@ -281,7 +281,7 @@ type SyncConfig struct {
     SparseDirs  []string `yaml:"sparse_dirs"`
     // AllowInsecureRepo permits http://, git://, file:// and local paths for
     // local development only. It does not permit a credential on http:// or
-    // git://, and an empty BLOGFLOW_SYNC_ALLOW_INSECURE_REPO means unset.
+    // git://.
     AllowInsecureRepo bool          `yaml:"allow_insecure_repo"`
     Webhook           WebhookConfig `yaml:"webhook"`
 }
@@ -554,6 +554,8 @@ Environment variables use a `BLOGFLOW_` prefix with underscore-separated paths f
 
 Git authentication environment variables used directly by `internal/gitops` are outside the configuration override `envMap` and are not listed here.
 
+An empty variable is in one of three classes. **Unset** (`site.yaml` or the default applies): every int, bool and duration, `sync.poll_interval` included, and the webhook secret. **Refused:** a string or list that limits who can reach BlogFlow, or what browsers may load or embed, because treating it as unset would open what only the variable closes (the webhook allowlist only with `sync.strategy: webhook`; with any other strategy it is a value, with a WARN). **Value:** every other string or list. A new variable states its class in the table test (`internal/config/env_empty_test.go`).
+
 ### 2.6 Dependencies
 
 | Dependency | Type | Communication | Failure Behaviour |
@@ -669,15 +671,16 @@ If any pattern is detected, config loading fails with a `SecretInYAMLError` dire
 | 26 | Unencrypted repository URL | `sync.repo: "http://host/org/content.git"` | `FieldError{Field: "sync.repo", Value: "[REDACTED]"}`; startup exits 1. Accepted only with `sync.allow_insecure_repo: true` |
 | 27 | Credential on an unencrypted repository URL | `sync.repo: "http://user:token@host/org/content.git"`, or `git://user:pw@…` | Refused with or without the opt-in, and never sent. The same check runs on `--content-repo` and before the bootstrap clone. A later fetch relies on those checks for the configured URL |
 | 28 | Token over an unencrypted repository | `sync.repo: "http://host/…"` with `BLOGFLOW_GIT_TOKEN` or `BLOGFLOW_GIT_TOKEN_FILE` set | Refused with or without the opt-in; the message names the token variables, never the URL |
-| 29 | Empty env var for a bool field | `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO=` (rendered empty by a chart) | Treated as unset: the value from `site.yaml` or the default applies. A whitespace-only value is still an error |
+| 29 | Empty env var for an int, bool or duration field | `BLOGFLOW_SERVER_READ_TIMEOUT=`, `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO=` | Treated as unset: the value from `site.yaml` or the default applies, and one WARN `empty env vars ignored` names the variables. A value of only spaces is still an error |
 | 30 | Server timeout below the floor | `read_timeout: "200ms"` | `server.read_timeout: must be at least 1s (got 200ms)`; startup exits 1, or a reload keeps the running config |
 | 31 | Server timeouts changed on reload | `site.yaml` changes `idle_timeout` | Reload succeeds and `Get()` returns the new value, but both listeners keep the startup value. One WARN per changed field: `server.idle_timeout change ignored until restart` |
-| 32 | Empty env var for a timeout | `BLOGFLOW_SERVER_READ_TIMEOUT=` | Error `cannot parse env var BLOGFLOW_SERVER_READ_TIMEOUT as duration`; startup exits 1. Unlike row 29, empty does not mean unset |
+| 32 | Empty env var for a CSP list | `BLOGFLOW_SERVER_CSP_IMG_SRC=` | Error `env var BLOGFLOW_SERVER_CSP_IMG_SRC is set but lists no sources`; startup exits 1 |
 | 33 | Webhook path that the public listener answers with 404 | `sync.webhook.path: /metrics` (or `/metrics/`, `//metrics`, `/%6Detrics`) with `sync.strategy: webhook` | Refused whatever `metrics_public` is: `sync.webhook.path: must not be /metrics, which is reserved for metrics; use another path, for example /api/webhook, and change the webhook URL at your Git provider too`. `/metrics-hook`, `/metrics/hook` and `/api/metrics` load; so does `/metrics` with `sync.strategy: watch` |
 | 34 | Request ID and trace headers from an unlisted peer | A peer outside server.trusted_proxy_cidrs sends X-Request-Id, traceparent, tracestate and baggage | None of the sent values reaches a handler. The response, the access log and the request header carry one new UUID v4. The span is a new root with no parent and no link, and the request context holds no baggage |
 | 35 | Trusted proxies changed on reload | site.yaml changes server.trusted_proxy_cidrs | Reload succeeds and Get() returns the new list, but the process keeps trusting the startup list, including a proxy that was removed. One WARN: server.trusted_proxy_cidrs change ignored until restart. A different spelling of the same list (10.0.0.1 and 10.0.0.1/32, order, duplicates) does not warn |
 | 36 | Webhook settings changed on reload | `site.yaml` changes `sync.strategy` or, with the webhook strategy running, any value under `sync.webhook` (path, allowed_events, allowed_ips, branch_filter, rate_limit, max_body_size) | Reload succeeds and Get() returns the new values, but the running webhook handler keeps the ones it was built from. One WARN per changed value, once until the value changes again, and again after a value returns to the running one and changes away again: `sync.strategy change ignored until restart`, `sync.webhook.allowed_ips change ignored until restart` with no fields, and the twins for the other keys with `running_webhook_…` and `config_webhook_…`. The webhook rows appear only while both the running and the reloaded strategy are webhook; a reloaded configuration that names another strategy gives only the sync.strategy line, and the old webhook settings stay in force. Another spelling of the same address list, another order of the same events, a repeated event and `max_body_size: 0` against 1048576 do not warn |
 | 37 | Secret file rotated while running | `BLOGFLOW_WEBHOOK_SECRET_FILE` names a file whose contents were replaced | Reload succeeds and Get() returns the new secret, but the running handler keeps the old one: deliveries signed with the old secret are still `200` and deliveries signed with the new one are `401` until the process restarts. One WARN: `sync.webhook.secret change ignored until restart`, with no value, length or digest. A file that is missing, unreadable or shorter than 32 bytes after trimming fails the whole reload (`config reload failed`), the running configuration and secret stay, and no drift row fires |
+| 38 | Webhook allowlist variable without an address | `sync.strategy: webhook` and `BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS=` (or only commas and spaces) | Refused: startup exits 1, and a reload keeps the running configuration |
 
 ### 3.3 Integration Test Boundaries
 
@@ -980,6 +983,7 @@ All log entries include `component="config"` for filtering. Secret values are **
 | ERROR | Secret detected in YAML file | `"secret pattern detected in config file" field="sync.webhook.secret" pattern="ghp_*" action="load rejected"` |
 | ERROR | Config file exceeds size limit | `"config file exceeds size limit" path="site.yaml" size_bytes=2097152 limit_bytes=1048576` |
 | WARN | Environment variable override applied | `"env var override applied" var="BLOGFLOW_SERVER_PORT" field="server.port" old_value=8080 new_value=9090` |
+| WARN | Empty int, bool or duration env vars ignored, at each load | `"empty env vars ignored" count=1 vars=[BLOGFLOW_SERVER_OPS_PORT] hint="..."` |
 | WARN | Unknown YAML field rejected | `"unknown field in config file" field="servr" line=12` |
 | INFO | Config loaded successfully at startup | `"config loaded" source="/data/config/site.yaml" duration_ms=4 fields_overridden=2` |
 | INFO | Config loaded from embedded defaults | `"config loaded from embedded defaults" source="embed:defaults/config/defaults.yaml"` |

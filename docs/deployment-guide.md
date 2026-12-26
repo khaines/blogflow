@@ -2304,8 +2304,9 @@ BlogFlow does not start with a lower value, including `0`. There is no maximum: 
 very long timeout is accepted but protects no better than no timeout. The values
 apply to the main port and to `server.ops_port`.
 
-An environment variable overrides `site.yaml`. One that is set but empty also
-stops BlogFlow from starting: remove it, or give it a value.
+An environment variable overrides `site.yaml`. An empty one counts as not set, so the
+value from `site.yaml` or the default applies. See [Environment Variable
+Reference](#environment-variable-reference).
 
 BlogFlow reads `site.yaml` only when it is started with `--config`. The Helm chart
 ([#383](https://github.com/khaines/blogflow/issues/383)) and `examples/k8s/sidecar`
@@ -2824,10 +2825,12 @@ decide where BlogFlow serves it:
 | `9090` | `true` | On both ports | WARN, `served=public+ops` |
 
 The environment variables are `BLOGFLOW_SERVER_OPS_PORT` and
-`BLOGFLOW_SERVER_METRICS_PUBLIC`. They override `site.yaml`. One that is set but empty
-stops BlogFlow from starting: remove it, or give it a value. Prefer the variable for
-`metrics_public`, because v0.5.0 and older ignore it but do not start with the
-`site.yaml` key. Some deployments do not read `site.yaml` and need the variables;
+`BLOGFLOW_SERVER_METRICS_PUBLIC`. They override `site.yaml`. An empty one counts as not
+set, so with `metrics_public: true` in `site.yaml`, `/metrics` stays public. To keep
+`/metrics` off the main port, set `BLOGFLOW_SERVER_METRICS_PUBLIC` to `false`, not to an
+empty value. See [Environment Variable Reference](#environment-variable-reference). Prefer
+the variable for `metrics_public`, because v0.5.0 and older ignore it but do not start
+with the `site.yaml` key. Some deployments do not read `site.yaml` and need the variables;
 [Server timeout rules](#server-timeout-rules) lists them.
 
 **Protecting the ops port**
@@ -3160,7 +3163,7 @@ rollout will not start.
 
 **Rolling back to v0.5.0 or older**
 
-Before every rollback, do all nine, in this order:
+Before every rollback, do all ten, in this order:
 
 - **Remove hidden files.** Do step 1 under "Rolling back to v0.5.0 or older" in
   [Static asset rules](#static-asset-rules), if you have not done it yet, and then
@@ -3269,6 +3272,17 @@ Before every rollback, do all nine, in this order:
 
   When you return to the new version, add `--stale-worktree-timeout=10s` again, together with
   the version change.
+
+- **Fix empty variables.** The new version ignores a number, `true`/`false` or duration
+  variable that is set but empty, and names it in its log line `empty env vars ignored`.
+  With most of them, v0.5.0 does not start, and logs `cannot parse env var`. Give each one
+  the value that you want, or remove it. If an ops port variable is empty, set a port
+  instead of removing it: see "Keep `/metrics` private" above.
+
+  If you go back to old settings, check those for empty variables too. Also check that
+  they do not set `BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS` without an address. With the webhook
+  strategy, v0.5.0 then accepts correctly signed deliveries from every address, and only
+  logs a warning.
 
 - **Remove three keys from `site.yaml`, last.** First read the rest of this section. Remove
   the keys together with the version change, or just before you start the old version, and
@@ -3501,6 +3515,20 @@ delivery IDs would stop nobody.
 The table below covers the most common deployment variables. For server tuning
 and feed options, see the inline comments in the config examples above.
 
+An environment variable overrides the same setting in `site.yaml`. If the setting is a
+number, `true`/`false` or a duration, an empty variable counts as not set: the value from
+`site.yaml` applies, or the default if there is none. That can be more open than you want:
+to close something, write the value, for example `false` or `0`. The log line
+`empty env vars ignored` names these variables. A value of only spaces is an error, and
+BlogFlow does not start.
+
+For lists and texts, an empty variable does have an effect. BlogFlow does not start with
+an empty `BLOGFLOW_SERVER_CSP_*` variable or, with `sync.strategy: webhook`, an empty
+`BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS`. Any other empty list or text replaces the value from
+`site.yaml`. BlogFlow then does not start if the setting needs a value, such as
+`BLOGFLOW_SITE_BASE_URL`. The webhook secret, the Git token, the SSH key path and the two
+`_FILE` variables are different: if they are empty, they count as not set.
+
 | Variable | Description | Default | Used by |
 |---|---|---|---|
 | `BLOGFLOW_SYNC_STRATEGY` | Sync strategy: `watch`, `webhook`, `sidecar` | `watch` | All patterns |
@@ -3512,7 +3540,7 @@ and feed options, see the inline comments in the config examples above.
 | `BLOGFLOW_GIT_TOKEN_FILE` | Path to a file holding the git token, for mounted secrets. Used instead of `BLOGFLOW_GIT_TOKEN` if both are set | — | Webhook patterns (3, 4) |
 | `BLOGFLOW_GIT_SSH_KEY` | Path to SSH private key file. See [SSH key requirements](#ssh-key-requirements) | — | Pattern 4 and `sync.strategy: poll`; not from a Kubernetes Secret |
 | `SSH_KNOWN_HOSTS` | Path to a `known_hosts` file with the host keys of your Git server. Needed to pull over SSH. See [SSH key requirements](#ssh-key-requirements) | — | Pattern 4 and `sync.strategy: poll`, with an SSH repository URL |
-| `BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS` | Addresses or CIDR ranges that may send webhook deliveries, separated by commas. Replaces `sync.webhook.allowed_ips`. Do not set it to an empty value: BlogFlow then accepts correctly signed deliveries from every address and logs a warning at startup and at each config reload ([#456](https://github.com/khaines/blogflow/issues/456)) | — | Webhook patterns (3, 4) |
+| `BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS` | Addresses or CIDR ranges that may send webhook deliveries, separated by commas. Replaces `sync.webhook.allowed_ips`. With `sync.strategy: webhook`, BlogFlow does not start if the variable is set but lists no address. If the variable is not set and BlogFlow finds no list in `site.yaml` either, it accepts correctly signed deliveries from every address; [some deployments](#server-timeout-rules) do not read `site.yaml` | — | Webhook patterns (3, 4) |
 | `BLOGFLOW_SERVER_PORT` | HTTP listen port | `8080` | All patterns |
 | `BLOGFLOW_SERVER_OPS_PORT` | Separate port for `/metrics` and health checks. See [Metrics exposure rules](#metrics-exposure-rules) | *(not set)* | All patterns |
 | `BLOGFLOW_SERVER_METRICS_PUBLIC` | Serve `/metrics` on the main port, to everyone who can reach the site | `false` | All patterns |
