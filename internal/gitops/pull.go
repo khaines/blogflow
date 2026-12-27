@@ -46,7 +46,7 @@ type Puller struct {
 	mu sync.Mutex
 
 	// synced is what the last reset or clone made. A sync empties it and puts it
-	// back if the fetch failed or left the commit as it was; a failed update, a
+	// back if the fetch failed or left the commit as it was; a failed update or cleanup, a
 	// panic or a new process leaves it empty, which means "reset". Guarded by mu.
 	synced syncedState
 
@@ -121,9 +121,10 @@ func NewPuller(authCfg *AuthConfig, logger *slog.Logger, opts ...PullerOption) (
 
 // CloneOrPull clones a repo to destPath if it doesn't exist, or pulls if it does.
 // It returns true whenever it cloned or reset. At the first successful pull of a
-// Puller, at the first one after it failed to update the checkout, and at each new
+// Puller, at the first one after it failed to update or clean it, and at each new
 // commit that it fetches, it makes the checkout match the fetched commit of
-// branch, limited to SparseDirs. Other pulls do not check the files.
+// branch, limited to SparseDirs. Other pulls do not check the files. The
+// contract of the results is on PullExecutor.
 //
 // The configured repoURL is always the source of the content: when it differs
 // from the URL persisted in .git/config (a repository that was moved, renamed or
@@ -136,8 +137,9 @@ func NewPuller(authCfg *AuthConfig, logger *slog.Logger, opts ...PullerOption) (
 // classified once, here: only local repository state that a fresh clone repairs
 // (see pullFailureNeedsReclone) triggers a re-clone, and that re-clone installs
 // the new checkout over the old one without ever removing destPath. Transport,
-// authentication, remote-side and post-fetch failures are returned with the
-// existing checkout untouched, so the site keeps serving its current content.
+// authentication and remote-side failures leave the files untouched. A reset
+// that fails halfway can leave a mix of two commits on disk; the next successful
+// call resets again.
 //
 // CloneOrPull is serialised per Puller: callers must not sync the same content
 // volume concurrently, and every sync path (bootstrap, poll, webhook) must go
@@ -262,11 +264,12 @@ func (p *Puller) CloneOrPull(ctx context.Context, repoURL, branch, destPath stri
 		// A sparse clone ends in a reset already.
 		cloneErr = p.markSynced(span, destPath, branch, len(had) > 0 && len(p.SparseDirs) == 0)
 	}
+	cloneErr = p.acceptLeftovers(span, destPath, cloneErr) // after markSynced, which a leftover must not reach
 	if cloneErr = redactError(cloneErr); cloneErr != nil {
 		span.SetStatus(codes.Error, cloneErr.Error())
 		span.RecordError(cloneErr)
 	}
-	return true, cloneErr
+	return cloneErr == nil, cloneErr
 }
 
 // validateSparseDirs sanitizes and validates sparse directory entries.
@@ -852,7 +855,9 @@ func (p *Puller) pull(ctx context.Context, repoURL, branch, destPath string, las
 
 	// No context check from the fetch on: a reset cannot be stopped halfway.
 	if err := p.resetCheckout(span, repo, destPath, branch, current.hash); err != nil {
-		return false, fmt.Errorf("gitops: reset %s: %w", destPath, afterFetch(err))
+		if err = p.acceptLeftovers(span, destPath, fmt.Errorf("gitops: reset %s: %w", destPath, afterFetch(err))); err != nil {
+			return false, err
+		}
 	}
 	span.SetAttributes(attribute.Bool("gitops.changed", true))
 

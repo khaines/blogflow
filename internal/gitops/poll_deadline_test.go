@@ -28,15 +28,13 @@ func slogTo(buf *syncBuffer) *slog.Logger {
 
 // startPoll must run inside a synctest bubble: the ticker and the limit then use
 // the fake clock.
-func startPoll(t *testing.T, pull pullFunc, reloads *atomic.Int64) (*PollStrategy, *funcPuller, *syncBuffer) {
+func startPoll(t *testing.T, pull pullFunc, rescan ContentReloader) (*PollStrategy, *funcPuller, *syncBuffer) {
 	t.Helper()
 	logs := &syncBuffer{}
-	s, err := NewPollStrategy(30*time.Second, func() error {
-		if reloads != nil {
-			reloads.Add(1)
-		}
-		return nil
-	}, slogTo(logs))
+	if rescan == nil {
+		rescan = func() error { return nil }
+	}
+	s, err := NewPollStrategy(30*time.Second, rescan, slogTo(logs))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +90,7 @@ func TestPollStrategy_CloneLongerThanTheIntervalCompletes(t *testing.T) {
 			case <-ctx.Done():
 				return false, ctx.Err()
 			}
-		}, &reloads)
+		}, func() error { reloads.Add(1); return nil })
 		defer func() { _ = s.Stop(context.Background()) }()
 
 		time.Sleep(7 * time.Minute)

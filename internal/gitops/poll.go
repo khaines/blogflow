@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 )
@@ -29,12 +30,38 @@ type PollStrategy struct {
 	done     chan struct{}
 	mu       sync.Mutex
 	started  bool
+
+	reloadPending bool // rescan after the next good pull; only the loop uses it
 }
 
-// PullExecutor abstracts the git pull operation for testing.
+// PullExecutor makes a content directory match a branch of a repository.
 type PullExecutor interface {
+	// CloneOrPull clones repoURL into destPath, or updates the checkout there.
+	//
+	//   - true, nil: it cloned or reset the checkout, also without a new commit.
+	//     All files of the commit are in place, limited to the configured
+	//     directories. Publish them.
+	//   - false, nil: it changed no content file.
+	//   - false, err: do not publish. The files can be a mix of two commits. If
+	//     they changed, the next call that succeeds returns true.
+	//
+	// changed is never true with an error. The end of ctx stops the download, and
+	// the call then returns an error; a call that is past it finishes as if ctx had
+	// not ended.
+	//
+	// true, nil can leave behind an entry that does not belong there, such as an
+	// empty mount point, if only the cleanup around the reset failed to remove it:
+	// the puller logs an ERROR that names it, and the next call whose download
+	// succeeds tries again. An entry that the reset itself cannot delete is an
+	// error, and so is one left in the new clone of a re-clone.
+	//
+	// The puller does not know whether the caller published. A caller whose
+	// publish failed must remember that: the next call can return false, nil.
 	CloneOrPull(ctx context.Context, repoURL, branch, destPath string) (changed bool, err error)
 }
+
+// panicText redacts before it cuts: a cut could take the "@" of a credential.
+func panicText(rec any) string { return truncatedEcho(redactCredentials(fmt.Sprint(rec))) }
 
 // NewPollStrategy creates a poll-based sync strategy.
 // The puller and repo details can be wired after construction via SetPuller.
@@ -148,6 +175,19 @@ func (p *PollStrategy) loop(ctx context.Context) {
 func (p *PollStrategy) tick(ctx context.Context) {
 	p.logger.Debug("poll tick: pulling content")
 
+	stage := stagePull // recover per run, not around the loop: polling goes on
+	defer func() {
+		rec := recover()
+		if rec == nil {
+			return
+		}
+		p.reloadPending = true
+		p.logger.Error("poll sync: the run panicked — still serving the previous content; BlogFlow tries again at the next interval",
+			"action", "run_panicked", "stage", stage,
+			"panic", panicText(rec), "stack", string(debug.Stack()),
+		)
+	}()
+
 	pullCtx, cancel := context.WithTimeout(ctx, pollPullTimeout)
 	defer cancel()
 
@@ -162,13 +202,21 @@ func (p *PollStrategy) tick(ctx context.Context) {
 		return
 	}
 
-	if !changed {
+	if !changed && !p.reloadPending {
 		p.logger.Debug("poll tick: no changes")
 		return
 	}
 
-	p.logger.Info("poll tick: content changed, reloading")
-	if err := p.reloader(); err != nil {
-		p.logger.Error("poll content reload failed", "error", err)
+	if changed {
+		p.logger.Info("poll tick: content changed, reloading")
+	} else {
+		p.logger.Info("poll tick: nothing new, reloading because an earlier run failed")
 	}
+	stage = stageReload
+	if err := p.reloader(); err != nil {
+		p.reloadPending = true
+		p.logger.Error("poll content reload failed", "error", err)
+		return
+	}
+	p.reloadPending = false
 }

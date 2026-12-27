@@ -86,20 +86,44 @@ func (p *Puller) resetCheckout(span trace.Span, repo *git.Repository, dir, branc
 		return err
 	}
 	// go-git cannot replace every type of entry by another one. A failure here
-	// must not stop the reset: an entry that cannot be removed would block all files.
-	cleanErr := p.cleanCheckout(repo, dir)
+	// must not stop the reset, which may not need that entry gone; if go-git has to
+	// delete it too, the reset fails there.
+	left, cleanErr := p.cleanCheckout(repo, dir)
 	err = resetWorktree(wt, &git.ResetOptions{Commit: hash, Mode: git.HardReset}, p.SparseDirs)
 	if len(p.SparseDirs) > 0 {
 		// go-git writes "posts-old" for "posts" too, also when it then fails.
-		cleanErr = p.cleanCheckout(repo, dir)
+		left, cleanErr = p.cleanCheckout(repo, dir)
 	}
-	if cleanErr != nil {
-		err = errors.Join(err, fmt.Errorf("cleanup: %w", cleanErr))
-	}
-	if err != nil {
+	if err != nil || cleanErr != nil {
+		if all := errors.Join(left, cleanErr); all != nil {
+			err = errors.Join(err, fmt.Errorf("cleanup: %w", all))
+		}
 		return err
 	}
+	if left != nil {
+		// Not trusted, so the next sync tries again.
+		return &leftoverError{fmt.Errorf("cleanup: %w", left)}
+	}
 	p.synced = syncedState{dest: dir, branch: branch, hash: hash}
+	return nil
+}
+
+// leftoverError: the commit's files are in place; other entries stay.
+type leftoverError struct{ error }
+
+func (e *leftoverError) Unwrap() error { return e.error }
+
+// acceptLeftovers logs a leftoverError and returns nil. Not for a staging dir.
+func (p *Puller) acceptLeftovers(span trace.Span, dir string, err error) error {
+	var left *leftoverError
+	if !errors.As(err, &left) {
+		return err
+	}
+	err = redactError(err)
+	p.logger.Error("content sync: the content directory is updated, but BlogFlow could not remove the entries that the error names — the site can still show them; BlogFlow tries again at the next pull (with watch or sidecar, at the next start)",
+		"action", "cleanup_incomplete", "dest", dir, "error", err)
+	span.RecordError(err)
+	span.SetAttributes(attribute.Bool("gitops.leftovers", true))
 	return nil
 }
 
@@ -201,11 +225,11 @@ func fetchRefSpec(branch string) gitconfig.RefSpec {
 // set, a directory above one or the directory of a submodule in it. The names to
 // remove come from the disk, never the index; symlinks are not followed. At the
 // top level .git, in any case, and the reserved namespace stay. It goes on after
-// a failure and returns every error.
-func (p *Puller) cleanCheckout(repo *git.Repository, destPath string) error {
+// a failure. left holds failed removals only; unread says that it could not look.
+func (p *Puller) cleanCheckout(repo *git.Repository, destPath string) (left, unread error) {
 	idx, err := repo.Storer.Index()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	sparse := len(p.SparseDirs) > 0
 	inSet := func(name string) bool {
@@ -229,11 +253,10 @@ func (p *Puller) cleanCheckout(repo *git.Repository, destPath string) error {
 		}
 	}
 
-	var errs error
 	var clean func(rel string)
 	clean = func(rel string) {
 		entries, err := os.ReadDir(filepath.Join(destPath, rel))
-		errs = errors.Join(errs, err)
+		unread = errors.Join(unread, err)
 		for _, e := range entries {
 			if rel == "" && (strings.EqualFold(e.Name(), ".git") || hasReservedPrefix(e.Name())) {
 				continue
@@ -248,13 +271,13 @@ func (p *Puller) cleanCheckout(repo *git.Repository, destPath string) error {
 				// Not in the index: left to the reset.
 			default:
 				if err := vfs.removeAll(filepath.Join(destPath, name)); err != nil {
-					errs = errors.Join(errs, fmt.Errorf("remove %s: %w", name, err))
+					left = errors.Join(left, fmt.Errorf("remove %s: %w", name, err))
 				}
 			}
 		}
 	}
 	clean("")
-	return errs
+	return left, unread
 }
 
 // markSynced trusts a complete clone, or resets it first if the directory held

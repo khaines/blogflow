@@ -76,7 +76,7 @@ func TestWebhookWorker_RecoversFromPullPanic(t *testing.T) {
 	var once sync.Once
 	h := newWorkerHarness(t, func(p *fakeWorkerPuller) {
 		p.onCall = func() {
-			once.Do(func() { p.setPanic(errors.New("boom in the pull")) })
+			once.Do(func() { p.setPanic(errors.New(longPanic)) })
 		}
 	})
 	h.start(t)
@@ -88,11 +88,14 @@ func TestWebhookWorker_RecoversFromPullPanic(t *testing.T) {
 	if !strings.Contains(out, "action=run_panicked") || !strings.Contains(out, "stage=pull") {
 		t.Errorf("expected action=run_panicked stage=pull, got:\n%s", out)
 	}
-	if !strings.Contains(out, "level=ERROR") || !strings.Contains(out, "boom in the pull") {
+	if !strings.Contains(out, "level=ERROR") || !strings.Contains(out, "boom in the run") {
 		t.Errorf("expected an ERROR carrying the panic value, got:\n%s", out)
 	}
 	if !strings.Contains(out, "goroutine") {
 		t.Errorf("expected a captured stack trace, got:\n%s", out)
+	}
+	if strings.Contains(out, "user:secret") || strings.Contains(out, "TAIL") {
+		t.Errorf("the credential in the panic value leaked:\n%s", out)
 	}
 	if got := testutil.ToFloat64(syncPullTotal.WithLabelValues(triggerWebhook, syncOutcomePullFailed)); got != before+1 {
 		t.Errorf("pull_failed = %v, want %v", got, before+1)
@@ -123,7 +126,7 @@ func TestWebhookWorker_RecoversFromReloadPanic(t *testing.T) {
 
 	before := testutil.ToFloat64(syncPullTotal.WithLabelValues(triggerWebhook, syncOutcomeReloadFailed))
 
-	reloads := &panickingReloader{panicOn: map[int]any{1: "boom in the rescan"}}
+	reloads := &panickingReloader{panicOn: map[int]any{1: longPanic}}
 	h := newWorkerHarness(t, func(p *fakeWorkerPuller) { p.changed = true })
 	h.ws.reloader = reloads.reload
 	h.start(t)
@@ -135,8 +138,11 @@ func TestWebhookWorker_RecoversFromReloadPanic(t *testing.T) {
 	if !strings.Contains(out, "action=run_panicked") || !strings.Contains(out, "stage=reload") {
 		t.Errorf("expected action=run_panicked stage=reload, got:\n%s", out)
 	}
-	if !strings.Contains(out, "boom in the rescan") {
+	if !strings.Contains(out, "boom in the run") {
 		t.Errorf("expected the panic value in the log, got:\n%s", out)
+	}
+	if strings.Contains(out, "user:secret") || strings.Contains(out, "TAIL") {
+		t.Errorf("the credential in the panic value leaked:\n%s", out)
 	}
 	if got := testutil.ToFloat64(syncPullTotal.WithLabelValues(triggerWebhook, syncOutcomeReloadFailed)); got != before+1 {
 		t.Errorf("reload_failed = %v, want %v", got, before+1)

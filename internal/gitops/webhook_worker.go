@@ -2,7 +2,6 @@ package gitops
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -121,7 +120,7 @@ func (w *WebhookStrategy) runOnce(ctx context.Context) {
 				"duration_ms", dur.Milliseconds(),
 				"repo", repo,
 				"branch", w.branch,
-				"panic", fmt.Sprint(rec),
+				"panic", panicText(rec),
 				"stack", stack,
 			)
 
@@ -142,7 +141,7 @@ func (w *WebhookStrategy) runOnce(ctx context.Context) {
 			"checkout_present", w.checkoutPresent(),
 			"repo", repo,
 			"branch", w.branch,
-			"panic", fmt.Sprint(rec),
+			"panic", panicText(rec),
 			"stack", stack,
 		)
 	}()
@@ -157,8 +156,7 @@ func (w *WebhookStrategy) runOnce(ctx context.Context) {
 	}()
 	pullDur := time.Since(start)
 
-	// err is checked before changed on purpose: the clone path returns
-	// (true, err), and a cancelled or timed-out pull is an error, not a change.
+	// err is checked first: a failed pull is never a change.
 	if err != nil {
 		// A cancelled *parent* means the process is shutting down (Stop, SIGTERM),
 		// not that the sync failed: no site state changed, so it is not counted as
@@ -177,8 +175,8 @@ func (w *WebhookStrategy) runOnce(ctx context.Context) {
 		}
 
 		// The error can arrive after the pull's hard reset already moved the
-		// working tree (a sparse-cleanup or post-reset Head failure), so the disk
-		// may hold content this run never published. Rescan on the next run, which
+		// working tree (a reset that failed halfway), so the disk may hold content
+		// this run never published. Rescan on the next run, which
 		// is idempotent when nothing moved.
 		w.reloadPending = true
 
