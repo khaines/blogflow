@@ -255,6 +255,12 @@ func TestBootstrapContent_LogDistinguishesKeptCheckout(t *testing.T) {
 		t.Fatalf("expected the seeding clone to succeed, got: %s", logs.String())
 	}
 	logs.Reset()
+	// A start on an existing checkout resets it, and still clones nothing.
+	_, _, _, _ = bootstrapContent(cfg, destDir, logs.logger())
+	if got := logs.String(); !strings.Contains(got, "repository already up to date") || strings.Contains(got, "cloned successfully") {
+		t.Fatalf("expected a start on a checkout to say up to date, got: %s", got)
+	}
+	logs.Reset()
 	if err := os.RemoveAll(bareRepo); err != nil {
 		t.Fatalf("remove remote: %v", err)
 	}
