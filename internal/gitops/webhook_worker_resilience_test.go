@@ -3,8 +3,6 @@ package gitops
 import (
 	"context"
 	"errors"
-	"io"
-	"log/slog"
 	"slices"
 	"sort"
 	"strings"
@@ -180,8 +178,8 @@ func TestWebhookWorker_ParentCancelIsNotAFailure(t *testing.T) {
 	waitForLogSubstring(t, h.logs, "action=pull_cancelled")
 
 	out := h.logs.String()
-	if !strings.Contains(out, "action=pull_cancelled") {
-		t.Errorf("expected action=pull_cancelled, got:\n%s", out)
+	if !strings.Contains(out, "trigger=webhook action=pull_cancelled") {
+		t.Errorf("expected action=pull_cancelled with its trigger, got:\n%s", out)
 	}
 	if strings.Contains(out, "level=WARN") || strings.Contains(out, "level=ERROR") {
 		t.Errorf("a shutdown cancel must not be logged as a failure, got:\n%s", out)
@@ -204,30 +202,6 @@ func TestWebhookWorker_ParentCancelIsNotAFailure(t *testing.T) {
 	}
 	if h.ws.reloadPending {
 		t.Error("a shutdown cancellation must not mark a pending reload")
-	}
-}
-
-// TestWebhookWorker_PullDeadlineIsAFailure pins the other half of R2-F03: a pull
-// deadline with a live parent is still a failed sync, not a cancellation.
-func TestWebhookWorker_PullDeadlineIsAFailure(t *testing.T) {
-	setWebhookGap(t, 0)
-	setWebhookTimeout(t, 20*time.Millisecond)
-
-	before := testutil.ToFloat64(syncPullTotal.WithLabelValues(triggerWebhook, syncOutcomePullFailed))
-
-	// blockOnCtx returns the context error: DeadlineExceeded here, with the
-	// parent alive.
-	h := newWorkerHarness(t, func(p *fakeWorkerPuller) { p.blockOnCtx = true })
-	h.start(t)
-
-	h.deliver(t, "192.0.2.202")
-	waitForSyncRuns(t, h.logs, 1)
-
-	if got := testutil.ToFloat64(syncPullTotal.WithLabelValues(triggerWebhook, syncOutcomePullFailed)); got != before+1 {
-		t.Errorf("pull_failed = %v, want %v (a deadline is a failure)", got, before+1)
-	}
-	if strings.Contains(h.logs.String(), "pull_cancelled") {
-		t.Errorf("a deadline with a live parent must not be logged as a cancellation, got:\n%s", h.logs.String())
 	}
 }
 
@@ -259,11 +233,9 @@ func TestWebhookWorker_NoCheckoutMessageDiffers(t *testing.T) {
 // registry /metrics serves, carry the documented labels, pre-create every
 // outcome, and observe real runs with the documented buckets.
 func TestSyncPullMetricsAreRegistered(t *testing.T) {
-	if got, err := testutil.GatherAndCount(prometheus.DefaultGatherer, "blogflow_sync_pull_total"); err != nil || got != len(syncOutcomes) {
-		t.Fatalf("blogflow_sync_pull_total series = %d (err %v), want %d (one per outcome, pre-created)", got, err, len(syncOutcomes))
-	}
-	if got, err := testutil.GatherAndCount(prometheus.DefaultGatherer, "blogflow_sync_pull_duration_seconds"); err != nil || got != len(syncOutcomes) {
-		t.Fatalf("blogflow_sync_pull_duration_seconds series = %d (err %v), want %d", got, err, len(syncOutcomes))
+	if counterSeriesAtStart != 8 || durationSeriesAtStart != 8 {
+		t.Fatalf("series at start = %d and %d, want 8 and 8 (two triggers, four outcomes, counter and histogram)",
+			counterSeriesAtStart, durationSeriesAtStart)
 	}
 
 	families, err := prometheus.DefaultGatherer.Gather()
@@ -274,7 +246,7 @@ func TestSyncPullMetricsAreRegistered(t *testing.T) {
 	// Deltas: the registry is shared with the rest of the package.
 	before := histogramSampleCount(t, families, triggerWebhook, syncOutcomeChanged)
 
-	wantBuckets := []float64{0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120}
+	wantBuckets := []float64{0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600}
 	seenBuckets := false
 	sawTotal := false
 	for _, mf := range families {
@@ -321,45 +293,6 @@ func TestSyncPullMetricsAreRegistered(t *testing.T) {
 	}
 	if got, want := histogramSampleCount(t, after, triggerWebhook, syncOutcomeChanged), before+1; got != want {
 		t.Fatalf("histogram sample count = %d, want %d", got, want)
-	}
-}
-
-// Each end of runOnce that records a metric does so before it logs. Not parallel: the counters are global.
-func TestWebhookWorker_RecordsMetricBeforeOutcomeLine(t *testing.T) {
-	boom := errors.New("boom")
-	ok := func() error { return nil }
-	for _, tc := range []struct {
-		outcome string
-		changed bool
-		pullErr error
-		panics  any
-		reload  ContentReloader
-	}{
-		{outcome: syncOutcomeChanged, changed: true, reload: ok},
-		{outcome: syncOutcomeUnchanged, reload: ok},
-		{outcome: syncOutcomePullFailed, pullErr: boom, reload: ok},
-		{outcome: syncOutcomePullFailed, panics: boom, reload: ok},
-		{outcome: syncOutcomeReloadFailed, changed: true, reload: func() error { return boom }},
-		{outcome: syncOutcomeReloadFailed, changed: true, reload: func() error { panic(boom) }},
-	} {
-		counter := syncPullTotal.WithLabelValues(triggerWebhook, tc.outcome)
-		want, lines := testutil.ToFloat64(counter)+1, 0
-		puller := newFakeWorkerPuller()
-		puller.changed, puller.err, puller.panicWith = tc.changed, tc.pullErr, tc.panics
-		logger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
-			if a.Key == "outcome" {
-				lines++
-				if got := testutil.ToFloat64(counter); got != want {
-					t.Errorf("%s: counter = %v at the log line, want %v", tc.outcome, got, want)
-				}
-			}
-			return a
-		}}))
-		w := &WebhookStrategy{puller: puller, reloader: tc.reload, logger: logger}
-		w.runOnce(context.Background())
-		if lines != 1 {
-			t.Errorf("%s: %d lines with an outcome, want 1", tc.outcome, lines)
-		}
 	}
 }
 

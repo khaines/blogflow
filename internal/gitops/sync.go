@@ -56,22 +56,54 @@ func NewStrategy(cfg *config.SyncConfig, reloader ContentReloader, logger *slog.
 		if len(resolver) == 0 || resolver[0] == nil {
 			return nil, fmt.Errorf("gitops: webhook strategy requires an IP resolver (no trusted-proxy boundary)")
 		}
-		return NewWebhookStrategy(cfg.Webhook, reloader, logger, resolver[0])
+		w, err := NewWebhookStrategy(cfg.Webhook, reloader, logger, resolver[0])
+		if err != nil {
+			return nil, err
+		}
+		if cfg.PollInterval != "" {
+			if w.interval, err = parsePollInterval(cfg.PollInterval); err != nil {
+				return nil, err
+			}
+		}
+		return w, nil
 	case "sidecar":
 		return NewSidecarStrategy(reloader, logger), nil
 	case "poll":
-		return newPollFromConfig(cfg, reloader, logger)
+		p, err := newPollFromConfig(cfg, reloader, logger)
+		if err != nil {
+			return nil, err
+		}
+		return p, nil
 	default:
 		return nil, fmt.Errorf("gitops: unknown sync strategy %q (must be watch, webhook, sidecar, or poll)", cfg.Strategy)
 	}
 }
 
+// minPollInterval is the shortest sync.poll_interval.
+const minPollInterval = 30 * time.Second
+
+func checkPollInterval(interval time.Duration) error {
+	if interval < minPollInterval {
+		return fmt.Errorf("gitops: poll interval must be >= 30s, got %s", interval)
+	}
+	return nil
+}
+
+// parsePollInterval reads sync.poll_interval, for both strategies that use it.
+func parsePollInterval(value string) (time.Duration, error) {
+	interval, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("gitops: invalid poll_interval %q: %w", value, err)
+	}
+	return interval, checkPollInterval(interval)
+}
+
 // newPollFromConfig parses PollInterval and constructs a PollStrategy.
 // The puller must be wired post-construction via SetPuller before Start.
 func newPollFromConfig(cfg *config.SyncConfig, reloader ContentReloader, logger *slog.Logger) (*PollStrategy, error) {
-	interval, err := time.ParseDuration(cfg.PollInterval)
+	interval, err := parsePollInterval(cfg.PollInterval)
 	if err != nil {
-		return nil, fmt.Errorf("gitops: invalid poll_interval %q: %w", cfg.PollInterval, err)
+		return nil, err
 	}
 	return NewPollStrategy(interval, reloader, logger)
 }

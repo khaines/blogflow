@@ -175,16 +175,16 @@ func TestWebhookRequestsTotal_CountsEveryExit(t *testing.T) {
 			for i := 0; i < tc.prior; i++ {
 				wsp.Handler().ServeHTTP(httptest.NewRecorder(), newReq())
 			}
-			for len(wsp.trigger) > 0 {
-				<-wsp.trigger // drain what a prior delivery queued
+			for len(wsp.deliveries) > 0 {
+				<-wsp.deliveries // drain what a prior delivery queued
 			}
 			wsp.Handler().ServeHTTP(httptest.NewRecorder(), newReq())
 			wantPulls := 0
 			if tc.outcome == outcomeOK || tc.outcome == outcomeReloadFailed {
 				wantPulls = 1
 			}
-			if len(wsp.trigger) != wantPulls {
-				t.Errorf("queued pulls = %d, want %d", len(wsp.trigger), wantPulls)
+			if len(wsp.deliveries) != wantPulls {
+				t.Errorf("queued pulls = %d, want %d", len(wsp.deliveries), wantPulls)
 			}
 		})
 	}

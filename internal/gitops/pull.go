@@ -3,6 +3,7 @@ package gitops
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -30,6 +31,11 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 )
+
+// ErrRepoURLRefused is returned by CloneOrPull when it refuses the repository
+// URL. Nothing was sent and no file was changed. The same URL is always refused.
+// The text holds no part of the URL.
+var ErrRepoURLRefused = errors.New("gitops: the content repository URL is refused")
 
 // Puller handles git clone and pull operations for content/theme repos.
 type Puller struct {
@@ -145,21 +151,21 @@ func NewPuller(authCfg *AuthConfig, logger *slog.Logger, opts ...PullerOption) (
 // volume concurrently, and every sync path (bootstrap, poll, webhook) must go
 // through this method so the interrupted-re-clone sweep sees one writer.
 //
-// CloneOrPull does NOT refuse a plaintext repoURL. It checks the URL a checkout was
-// cloned from (config.CheckRepoURLCredentials, so a saved origin cannot send a
-// credential) and configures the fetch from the URL it is given, but it trusts the
-// caller for that URL's transport. Every shipped caller validates it first
-// (config.ValidateRepoURL and the --content-repo check); a new caller must call
-// config.CheckRepoURLCredentials with what it knows about the token before handing
-// a URL here.
-// A ctx without a deadline gets pollPullTimeout, so no caller can forget the limit.
+// CloneOrPull returns ErrRepoURLRefused, before it changes a file or opens a
+// connection, if repoURL is empty or config.CheckRepoURLCredentials refuses it.
+// This covers the clone, the fetch and the re-clone, so a caller needs no check
+// of its own. The only other URL that go-git can get is the saved origin, and
+// only if it is https:// and names the same repository (planSavedRemote). A
+// plaintext URL without a credential is not refused here: config.ValidateRepoURL
+// decides about that.
+// A ctx without a deadline gets syncPullTimeout, so no caller can forget the limit.
 func (p *Puller) CloneOrPull(ctx context.Context, repoURL, branch, destPath string) (changed bool, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, pollPullTimeout)
+		ctx, cancel = context.WithTimeout(ctx, syncPullTimeout)
 		defer cancel()
 	}
 
@@ -167,16 +173,15 @@ func (p *Puller) CloneOrPull(ctx context.Context, repoURL, branch, destPath stri
 	ctx, span := tracer.Start(ctx, "gitops.CloneOrPull")
 	defer span.End()
 
-	span.SetAttributes(
-		attribute.String("gitops.repo_url", SanitizeURL(repoURL)),
-		attribute.String("gitops.branch", branch),
-	)
+	span.SetAttributes(attribute.String("gitops.branch", branch))
 
-	if urlErr := checkRepoURL(repoURL); urlErr != nil {
+	if urlErr := p.refuseRepoURL(repoURL); urlErr != nil {
 		span.SetStatus(codes.Error, urlErr.Error())
 		span.RecordError(urlErr)
 		return false, urlErr
 	}
+	// Only now: SanitizeURL guarantees nothing for a refused value.
+	span.SetAttributes(attribute.String("gitops.repo_url", SanitizeURL(repoURL)))
 
 	if len(p.SparseDirs) > 0 {
 		cleaned, valErr := validateSparseDirs(p.SparseDirs)
@@ -270,6 +275,22 @@ func (p *Puller) CloneOrPull(ctx context.Context, repoURL, branch, destPath stri
 		span.RecordError(cloneErr)
 	}
 	return cloneErr == nil, cloneErr
+}
+
+// refuseRepoURL is the one place that refuses a configured repository URL. A URL
+// that the credential rule refuses is ErrRepoURLRefused, also when checkRepoURL
+// refuses it too; one that only checkRepoURL refuses is not.
+func (p *Puller) refuseRepoURL(raw string) error {
+	if raw == "" {
+		return fmt.Errorf("%w: it is empty", ErrRepoURLRefused)
+	}
+	malformed := checkRepoURL(raw)
+	// What the puller would send over HTTP: a token. An SSH key is never sent so.
+	_, sendsHTTP := p.auth.(http.AuthMethod)
+	if err := config.CheckRepoURLCredentials(raw, sendsHTTP); err != nil {
+		return fmt.Errorf("%w: %w", ErrRepoURLRefused, cmp.Or(malformed, err))
+	}
+	return malformed
 }
 
 // validateSparseDirs sanitizes and validates sparse directory entries.
@@ -373,6 +394,9 @@ func planSavedRemote(saved, configured string, hasAuth bool) savedRemotePlan {
 	cred := savedCredentialScheme(saved)
 	moved := remoteURLDiffers(saved, configured)
 	savedUnsafe := config.CheckRepoURLCredentials(saved, true) != nil
+	// CloneOrPull has already refused a configured URL with a query, a fragment
+	// or an unreadable value. So a refusal of the configured URL here means
+	// http:// or git://.
 	configuredUnencrypted := config.CheckRepoURLCredentials(configured, true) != nil
 
 	// The only case that uses the saved URL: its https credential is the only one

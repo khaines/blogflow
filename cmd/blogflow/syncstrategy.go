@@ -18,7 +18,8 @@ import (
 // It is the only place those decisions are made, so main() has no branching of
 // its own and every arm is testable. The arms are:
 //
-//	webhook + repo + puller + --content   -> pulls before rescanning
+//	webhook + repo + puller + --content   -> pulls before rescanning, also on
+//	                                         sync.poll_interval when it is set
 //	webhook + repo + no puller            -> Warn: deliveries only rescan the local disk
 //	webhook + repo + no --content         -> Error: a pull would land outside the served overlay
 //	webhook + no repo                     -> untouched (deliveries rescan the local disk)
@@ -41,17 +42,6 @@ func buildSyncStrategy(
 		logger = slog.Default()
 	}
 
-	// sync.poll_interval is only meaningful for strategy: poll. Every other
-	// strategy runs exactly one mechanism, so a configured interval is silently
-	// ignored — say so once, at startup, rather than let an operator believe the
-	// other replicas converge.
-	if cfg.Sync.PollInterval != "" && cfg.Sync.Strategy != "poll" {
-		logger.Warn("sync.poll_interval is ignored with this sync strategy — only the pod that receives a delivery updates; use the sidecar strategy for multiple replicas",
-			"strategy", cfg.Sync.Strategy,
-			"poll_interval", cfg.Sync.PollInterval,
-		)
-	}
-
 	strategy, err := gitops.NewStrategy(&cfg.Sync, reloader, logger, resolver)
 	if err != nil {
 		return nil, err
@@ -59,6 +49,7 @@ func buildSyncStrategy(
 
 	switch s := strategy.(type) {
 	case *gitops.WatchStrategy:
+		warnIgnoredPollInterval(cfg, "after the start, BlogFlow does not pull; it reacts to file changes in the content directory", logger)
 		if contentPath != "" {
 			s.SetDirs(contentPath)
 		}
@@ -66,12 +57,15 @@ func buildSyncStrategy(
 		warnWebhookAllowlistWithoutProxy(cfg, logger)
 		if p := wirePullTarget(cfg, puller, branch, dest, contentPath, logger); p != nil {
 			s.SetPuller(p, cfg.Sync.Repo, branch, dest)
+		} else {
+			warnIgnoredPollInterval(cfg, "BlogFlow does not pull from git: sync.repo or --content is not set, or the git credentials could not be loaded", logger)
 		}
 	case *gitops.PollStrategy:
 		if p := wirePullTarget(cfg, puller, branch, dest, contentPath, logger); p != nil {
 			s.SetPuller(p, cfg.Sync.Repo, branch, dest)
 		}
 	case *gitops.SidecarStrategy:
+		warnIgnoredPollInterval(cfg, "git-sync decides when to pull; set its --period instead", logger)
 		if contentPath == "" {
 			logger.Error("sync will not follow git-sync — --content is not set, so the site does not show your content; set --content to git-sync's link (for example --content=/data/content/current)",
 				"strategy", "sidecar")
@@ -82,6 +76,19 @@ func buildSyncStrategy(
 	}
 
 	return strategy, nil
+}
+
+// warnIgnoredPollInterval says, once at startup, that a set sync.poll_interval
+// starts no pull in this process, so an operator does not wait for one.
+func warnIgnoredPollInterval(cfg *config.Config, effect string, logger *slog.Logger) {
+	if cfg.Sync.PollInterval == "" {
+		return
+	}
+	logger.Warn("sync.poll_interval is ignored",
+		"strategy", cfg.Sync.Strategy,
+		"poll_interval", cfg.Sync.PollInterval,
+		"effect", effect,
+	)
 }
 
 // webhookAllowlistHint is a hint: a direct connection is correct as it is.

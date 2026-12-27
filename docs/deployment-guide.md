@@ -40,7 +40,7 @@ Choose a deployment pattern based on your environment and update-latency needs:
 | Local dev | `watch` | fsnotify file events | Instant (< 1 s) | 1 | None |
 | K8s sidecar | `sidecar` | git-sync symlink swap | ≤ poll period (default 60 s) | 1+ (**recommended for HA**) | Egress to git remote |
 | K8s webhook | `webhook` | GitHub push webhook | Instant on push | 1 | Ingress (webhook) + egress (git clone) |
-| K8s webhook + poll | `webhook` | Webhook + `poll_interval` — **not supported yet, see [#381](https://github.com/khaines/blogflow/issues/381)** | Instant on the pod that receives the push only | — | Ingress (webhook) + egress (git clone) |
+| K8s webhook + poll | `webhook` | GitHub push webhook, and a pull by itself after `sync.poll_interval` ([details](#webhook-with-poll_interval)) | Instant on the pod that receives the push; within `poll_interval` plus the pulls before and after it on the others | 1+ | Ingress (webhook) + egress (git clone) |
 | Docker prod | `webhook` | GitHub push webhook | Instant on push | 1 | Ingress (webhook) + egress (git clone) |
 
 All patterns share the same binary and container image. Only the `sync.strategy`
@@ -732,6 +732,7 @@ sync:
   # the handlers but not to the pull target, and logs a WARN that says so.
   # repo: "https://github.com/your-org/your-content.git"
   # branch: "main"
+  # poll_interval: "5m"   # also pull without a delivery: see Webhook with poll_interval
   webhook:
     path: "/api/webhook"
     branch_filter: "main"     # the same branch as sync.branch
@@ -742,7 +743,8 @@ sync:
 
 **Set `sync.branch` and `sync.webhook.branch_filter` to the same branch.** Both are `main` by
 default, so if your content is on another branch, set both. If `branch_filter` is set and
-differs, BlogFlow answers a push to `sync.branch` with `202` and does not pull it. It logs no
+differs, BlogFlow answers a push to `sync.branch` with `202` and does not pull it. With
+`sync.poll_interval`, BlogFlow still publishes that push when it next pulls by itself. It logs no
 warning, but `blogflow_webhook_requests_total{outcome="branch_skipped"}` counts the delivery.
 
 ### GitHub Webhook Setup
@@ -773,9 +775,10 @@ curl -s -X POST \
 ```
 
 A `200` means the delivery was **accepted**, not that the content is live. The
-pull runs afterwards, on BlogFlow's worker. Confirm it landed with the
-`webhook sync: content updated` log line, or with
-`blogflow_sync_pull_total{trigger="webhook",outcome="changed"}`.
+pull runs afterwards, on BlogFlow's worker. Confirm it with a log line that has
+`trigger=webhook` (0.6.0 does not write this field) and says `webhook sync:
+content updated`, or `webhook sync: already up to date` if an earlier pull
+already brought the commit.
 
 ### Webhook status codes
 
@@ -803,10 +806,12 @@ pod restarts. On startup, go-git detects the existing `.git` directory and
 pulls instead of re-cloning.
 
 A failed pull never takes the site's content offline: the checkout keeps
-serving templates, static files and media **until the next successful sync — in
-webhook mode, the next delivery**. A failed webhook sync is **not retried
+serving templates, static files and media **until the next successful sync**:
+after the next delivery or, with `sync.poll_interval`, when BlogFlow next pulls
+by itself. Without `sync.poll_interval`, a failed webhook sync is **not retried
 automatically**: push again, re-run the Deploy Content workflow, or use
-**Redeliver** in GitHub's webhook settings. GitHub's delivery log shows success
+**Redeliver** in GitHub's webhook settings. To let BlogFlow try again by itself,
+set [`sync.poll_interval`](#webhook-with-poll_interval). GitHub's delivery log shows success
 even when the pull failed, because the delivery was accepted before the pull ran;
 check the `webhook sync:` log lines or
 `blogflow_sync_pull_total{outcome="pull_failed"}` instead. The configured
@@ -864,7 +869,7 @@ the clone size:
 One residual to know about: a swap that fails and is rolled back returns an
 error, so no content reload runs for it. A page that was cached as "missing"
 during that window keeps resolving to the embedded defaults until the next sync
-that changes content, or a restart. Restarting the pod is the quickest fix.
+that publishes content, or a restart. Restarting the pod is the quickest fix.
 
 #### BlogFlow overwrites the content directory
 
@@ -889,21 +894,31 @@ directory, BlogFlow brings it back at the next reset.
 While pulls fail, the old content stays online, **including posts that you have removed in
 the repository**, and the log contains `pull failed`. If a kill, a crash or a full disk
 interrupted an update, the site can show a mix of old and new content. Correct the cause.
-With `poll`, BlogFlow then tries again by itself. With `webhook`, push again, redeliver, or
-restart BlogFlow. With `watch` or `sidecar`, restart it.
+With `poll`, and with `webhook` and `sync.poll_interval`, BlogFlow then tries again by
+itself. With `webhook` and no `sync.poll_interval`, push again, redeliver, or restart
+BlogFlow. With `watch` or `sidecar`, restart it.
+
+With `poll` and `webhook`, BlogFlow waits up to 10 minutes for a Git server that does not
+answer. Until then, the log can show nothing, a new push waits too, and a removed post stays
+online.
 
 With `poll` and `webhook`, removed posts also stay online while BlogFlow cannot read the new
 content, for example because two posts have the same slug. The log then contains
-`content reload failed`, `rescan failed` or `panicked`. Correct the cause that the log names,
-and push if it is in the repository. With `webhook`, redeliver if you did not push: BlogFlow
-does not try again by itself.
+`rescan failed` or `panicked`. Correct the cause that the log names, and push if it is in the
+repository. With `webhook` and no `sync.poll_interval`, redeliver if you did not push:
+BlogFlow does not try again by itself.
 
-To check that a removed post is offline, open its address: it must answer `404`. With several
-replicas, check each one directly, because one can be up to date while another still shows the
-post. If you use a CDN, purge its whole cache after that. If you cannot wait, stop every
-replica of BlogFlow and purge the CDN's cache. This takes the whole site offline. Do not rely
-on a restart: if the update stopped before it deleted the file, the post can still be online
-after the restart.
+To check that a removed post is offline, open its address on every replica: it must answer
+`404`, and so must the images that you removed with it. The public address is not enough with
+several replicas, because one can be up to date while another still shows the post. Do not
+rely on the log alone: `content updated` does not say which commit is online. With
+`sync.poll_interval`, BlogFlow can also publish the removal before the delivery arrives, and
+then logs `already up to date` for the delivery. If you use a CDN, purge its whole cache when
+every replica answers `404`.
+
+If you cannot wait, stop every replica of BlogFlow and purge the CDN's cache. This takes the
+whole site offline. Do not rely on a restart: if the pull at the start fails, or an earlier
+update stopped before it deleted the file, the post can still be online after the restart.
 
 #### Recovering from an interrupted re-clone
 
@@ -962,9 +977,9 @@ procedure that is safe in every state:
 | Sync errors mention `check sync.branch` | The branch in `sync.branch` does not exist on the remote. An existing site keeps its current content and gets no updates | Correct `sync.branch` and restart BlogFlow; no volume work needed |
 | Sync errors contain `gitops: reset` | BlogFlow fetched the content but could not update the content directory. The site can show a mix of old and new content. Exception: in a log line with `action=cleanup_incomplete`, the update worked, but BlogFlow could not remove the entries that the error names. The site can still show them, including a page that you removed | For the exception, remove the named entries, or give BlogFlow's user write access to them and to the directory that they are in. Move a mount point out of the content directory. BlogFlow tries again at the next pull (with `watch` or `sidecar`, at the next start). Otherwise: correct the cause that the error names first, directly after `gitops: reset` and the directory, then restart BlogFlow. `no space left on device`: free space on the disk or enlarge the volume. `permission denied`: give BlogFlow's user (65532 in the container image) read and write access to the path in the error and to the directory that it is in. If that path is `lost+found`, use a subdirectory of the volume as the content directory. If it is a file that is not in the repository, BlogFlow then deletes it: copy it first if you need it. `device or resource busy` or `read-only file system`: if the path in the error is a mount point or on a mount inside the content directory, move that mount out of it, and do not empty the volume. If the content volume itself is read-only, make it writable. `invalid path` or `directory not found`: a file or directory name is not allowed, such as `.GIT` or `aux.md`. If it is in the repository, rename it there and push. If it is only in the content directory, delete it there and restart BlogFlow. Do not empty the volume: if the name is in the repository, a new clone fails too. For any other cause, or if the error comes back, use the procedure above |
 | Auth failures after changing `sync.repo` | Credentials stored only in `.git/config` are not forwarded to the new URL (the "sync.repo no longer matches" warning says so) | Configure `BLOGFLOW_GIT_TOKEN` for an `https://` URL, or an [SSH key](#ssh-key-requirements) for an SSH address; deleting the content directory is the last resort |
-| Webhook pod shows no new content after a push | Either the pull failed (the delivery was still acked) or `--content` is unset so pulled content is not served | Check the `webhook sync:` log lines and `blogflow_sync_pull_total{trigger="webhook"}`; if the log says `--content is not set`, add `--content` to the args |
+| Webhook pod shows no new content after a push | Either the pull failed (the delivery was still acked), or `--content` is unset so pulled content is not served, or another replica received the delivery | Check the `webhook sync:` log lines and `blogflow_sync_pull_total`; if the log says `--content is not set`, add `--content` to the args. With several replicas, see [Webhook with `poll_interval`](#webhook-with-poll_interval) |
 | Poll deployment never picks up changes | `--content` is unset, so the poll strategy logs an ERROR and does not pull at all (the checkout would land outside the served overlay) | Add `--content` to the container args; the startup log says which arm was taken |
-| Updates stopped, or the site shows only the built-in pages after a start, and a log line contains `did not finish within its time limit` | The Git server did not answer, or the download took too long. BlogFlow stops waiting after 2 minutes at startup and for a webhook pull, and after 10 minutes for a poll pull | Check the Git server and the network. With `poll`, BlogFlow then tries again by itself. With `webhook`, push again or redeliver. With `watch` or `sidecar`, restart BlogFlow: it pulls only when it starts. If the download always takes too long, use `poll` (limit: 10 minutes), or use [git-sync](#pattern-2-kubernetes--git-sync-sidecar) with a higher `--sync-timeout` in both its containers (default: 2 minutes) |
+| Updates stopped, or the site shows only the built-in pages after a start, and a log line contains `did not finish within its time limit` | The Git server did not answer, or the download took too long. BlogFlow stops waiting after 2 minutes at startup, and after 10 minutes in a later pull. Until then, new pushes wait too | Check the Git server and the network. With `poll`, and with `webhook` if `sync.poll_interval` is set, BlogFlow then tries again by itself. With `webhook` without it, push again or redeliver. With `watch` or `sidecar`, restart BlogFlow: it pulls only when it starts. If the download takes longer than 2 minutes, use `poll` or `webhook` and do not restart BlogFlow, because a later pull has more time. If it takes longer than 10 minutes, use [git-sync](#pattern-2-kubernetes--git-sync-sidecar) with a higher `--sync-timeout` in both its containers (default: 2 minutes) |
 | A hot config reload changed `sync.repo` or `sync.branch` and nothing moved | Both fields are restart-scoped: the pull target is captured at startup, and the reload logs `sync.repo change ignored until restart` | Restart the pod to apply the new target |
 
 Steps for that procedure, per shipped deployment shape (the BlogFlow image has no
@@ -1151,7 +1166,7 @@ defaults to `AuthNone`.
     event and branch filters (the ones that would reload content). Past
     this budget they get 429. Pushes to other branches and filtered events
     do not use it up. A 429 here means that push was not applied; content
-    catches up on the next accepted push, so alert on
+    catches up on the next pull, so alert on
     `verified_budget_exceeded` and raise `rate_limit` if it fires.
 
     For requests that pass the signature check and are then refused, for their event, their
@@ -1177,11 +1192,13 @@ defaults to `AuthNone`.
   instead, so `forbidden_ip` stops rising while that source floods.
 - **Deliveries are not replay-protected.** [Captured deliveries](#captured-deliveries)
   says what someone who captured one can and cannot do.
-- **After a push that removes a post,** do not rely on the `200`. Wait until the log has
-  `webhook sync: content updated`, then open the post's address: it must answer `404`.
-  If the delivery got any other answer than `200`, or the pull failed, the post is still
-  online: correct the cause and push again. The content volume and the repository's
-  history can still hold the post.
+- **After a push that removes a post,** do not rely on the `200` or on a log line. Open the
+  post's address on every replica: it must answer `404`
+  ([what can delay it](#blogflow-overwrites-the-content-directory)). If the delivery got any
+  other answer than `200`, or the pull or rescan failed, correct the cause. Without
+  `sync.poll_interval`, then push again. With it, BlogFlow tries again by itself, and the
+  post stays online until that succeeds. The content volume of each replica and the
+  repository's history can still hold the post.
 - Request body size is capped at 1 MB by default.
 - Behind a reverse proxy, list the proxy in `server.trusted_proxy_cidrs` so per-IP
   budgets and `allowed_ips` see the real client address. The proxy must also remove some
@@ -1206,7 +1223,7 @@ defaults to `AuthNone`.
 |----------|---------------------|----------------|-------------------|------------|
 | 1 | **Webhook** | Instant | None | Low — single container, no sidecar |
 | 2+ | **Sidecar** ✅ | ≤ `--period` (default 60 s) | None — all pods converge | Low — git-sync is battle-tested |
-| 2+ (sidecar not possible) | Webhook + `poll_interval` — **not supported yet, see [#381](https://github.com/khaines/blogflow/issues/381)** | Instant on the receiving pod only | Indefinite for N−1 pods | Low, but the other replicas never converge |
+| 2+ (sidecar not possible) | [Webhook with `poll_interval`](#webhook-with-poll_interval) | Instant on the receiving pod; within `poll_interval` plus the pulls before and after it on the others | Until each pod has pulled; longer while a pull or reload fails | Medium — an inbound endpoint, and a content volume for each pod |
 
 #### ⚠️ What does NOT work
 
@@ -1287,31 +1304,57 @@ for full setup instructions.
 
 ---
 
-#### Webhook + poll is not supported yet
+#### Webhook with `poll_interval`
 
-Earlier versions of this guide described "webhook + `poll_interval`" as a way
-to keep N−1 replicas converging. **That topology does not exist.**
-`gitops.NewStrategy` builds exactly one strategy from `sync.strategy`, so with
-`strategy: webhook` the poller is never wired and `poll_interval` is ignored —
-the process now logs a WARN at startup that says so. Tracking issue:
-[#381](https://github.com/khaines/blogflow/issues/381).
+This needs a version after 0.6.0. With `sync.strategy: webhook`, you can also set
+`sync.poll_interval`. BlogFlow then pulls after a delivery, and also by itself when this time
+has passed since the end of its last pull.
 
-What that means in practice: **with `strategy: webhook` and `replicas > 1`,
-only the pod that receives the delivery pulls.** The other replicas keep
-serving whatever they last pulled, indefinitely.
+- **With one replica,** BlogFlow tries a failed pull or reload again without a new delivery.
+- **With several replicas,** those that did not receive the delivery follow the repository
+  too. If you can use the [sidecar](#pattern-2-kubernetes--git-sync-sidecar), it is still the
+  recommended strategy.
 
-What a multi-replica operator should do instead:
+```yaml
+sync:
+  strategy: webhook
+  repo: https://github.com/myorg/blog-content.git
+  branch: main
+  poll_interval: 5m   # at least 30s
+```
 
-- **Use the sidecar strategy** (recommended). Every pod runs git-sync and
-  converges within `--period`, independent of which pod got the event.
-- **Or stay at `replicas: 1`** with the webhook strategy. One pod, one puller,
-  instant updates — see the "What does NOT work" note above.
-- **Or fan out the delivery yourself:** a CI step or CronJob can curl each
-  pod's webhook endpoint individually (pod IPs, or a headless Service), so every
-  replica receives its own accepted delivery and each pulls on its own worker.
-  This works today and costs operational complexity.
+Before you set it:
 
-Do not rely on `poll_interval` alongside `strategy: webhook`; it is inert.
+- **Give each pod its own content volume,** because each pod writes to it: see "Storage"
+  [below](#kubernetes-considerations-for-multi-replica-deployments). With an `emptyDir`, there
+  is nothing else to set. If you have one replica in a Deployment and its content volume is a
+  claim (PVC), also set `strategy.type: Recreate`. Otherwise the old pod can pull into the
+  claim while the new one starts. With `Recreate`, the site is down at every rollout until the
+  new pod is ready, and it stays down if the new pod does not start.
+- **Deliveries no longer decide when something is published.** BlogFlow publishes the newest
+  commit of `sync.branch` by itself, as it already does at every start. This includes a commit
+  whose delivery was refused, skipped or never sent, for example because you turned the webhook
+  off. If you send the delivery only after a check, for example after a test run, do not set
+  `poll_interval`. To hold a commit back, keep it out of `sync.branch`.
+- **Each pod fetches on its own.** With `30s`, the interval alone causes up to 2,880 fetches a day
+  for each pod. Check the limits of your Git host.
+
+**After a push, the replicas can show different content** for up to `poll_interval` plus the
+time of the pulls before and after it. While pulls or reloads fail on a replica, the old content
+stays there without a time limit, including posts that you removed. If you redeliver, only one
+pod receives it. [Check every replica](#blogflow-overwrites-the-content-directory), not the
+address of the Service.
+
+**Upgrade:** 0.6.0 and older ignore `poll_interval` with `webhook`. If it is already set,
+BlogFlow starts to pull by itself after the upgrade. If you do not want that, remove it from
+`site.yaml` and remove `BLOGFLOW_SYNC_POLL_INTERVAL` before you upgrade.
+
+**Going back:** 0.6.0 pulls only when it starts and on the pod that receives a delivery, and
+v0.5.0 only when it starts. If your readiness probe uses `/readyz?strict=true`, first read
+[Choosing a Readiness Strategy](#choosing-a-readiness-strategy).
+
+**Without `poll_interval`,** use one replica, or send the delivery to every pod yourself: a CI
+step or CronJob can call the webhook endpoint of each pod (pod IPs, or a headless Service).
 
 ---
 
@@ -1327,10 +1370,9 @@ Do not rely on `poll_interval` alongside `strategy: webhook`; it is inert.
   restart). The sidecar pattern already uses `emptyDir` by default.
 - **Readiness probes** — Use the `/readyz` endpoint so traffic is not routed
   to pods that haven't completed their initial content load. The probe returns
-  `200 OK` when ready and `503 Service Unavailable` during startup. Use
-  `/readyz?strict=true` only where the pod pulls for itself (poll or sidecar);
-  a single-replica webhook pod must stay on plain `/readyz`, because a pod that
-  is removed from the Service can never receive the delivery that would fill it.
+  `200 OK` when ready and `503 Service Unavailable` during startup.
+  [Choosing a Readiness Strategy](#choosing-a-readiness-strategy) says when to use
+  `/readyz?strict=true`.
 
 ---
 
@@ -1951,14 +1993,24 @@ healthcheck:
 
 Which probe to use depends on whether the pod fills itself:
 
-* **Webhook strategy** — use plain `/readyz` (this is what
+* **Webhook strategy without `sync.poll_interval`** — use plain `/readyz` (this is what
   `examples/k8s/webhook/deployment.yaml` does). A single webhook pod fills only
   when it receives a delivery; if `/readyz?strict=true` takes it out of the
   Service while it is empty, the delivery that would fill it never arrives and
-  the pod stays unready forever. Plain `/readyz` reports `ready (no content)`,
+  the pod stays unready until you restart it. Plain `/readyz` reports `ready (no content)`,
   which is the honest state.
-* **Poll or sidecar strategy** — use `/readyz?strict=true`. The pod pulls on
-  its own, so holding traffic until content exists costs only the first sync.
+* **Poll or sidecar strategy, or webhook with `sync.poll_interval`** — use
+  `/readyz?strict=true`. The pod pulls on its own, so it becomes ready without a delivery.
+  With `poll` and `webhook`, a pod whose pull at the start failed tries again after one
+  `poll_interval`. Until it has content, it does not replace the old pod in a rolling update;
+  if it is the only pod, the site does not answer. A repository without a published post never
+  makes the pod ready.
+
+With `webhook`, 0.6.0 and older ignore `sync.poll_interval`. Change the probe to strict
+together with the upgrade or after it, not before. If you go back to 0.6.0, change it to plain
+`/readyz` in the same step; otherwise an empty pod stays unready until you restart it. If you go
+back to v0.5.0, leave it strict: there a delivery does not fill an empty pod either, and with
+plain `/readyz` that pod would replace one that shows your posts.
 
 ```yaml
 startupProbe:
@@ -1969,7 +2021,7 @@ startupProbe:
   periodSeconds: 2
 readinessProbe:
   httpGet:
-    path: /readyz            # /readyz?strict=true for poll and sidecar
+    path: /readyz            # /readyz?strict=true for poll, sidecar, and webhook with poll_interval
     port: 8080
   periodSeconds: 5
 livenessProbe:
@@ -1985,13 +2037,13 @@ limit; otherwise Kubernetes restarts the pod again and again.
 
 If the pull fails and there is no earlier copy, BlogFlow starts with only its built-in
 pages. With plain `/readyz`, the new pod then counts as ready and replaces the old one,
-even if the old one shows your posts. After each rollout with the webhook strategy, look
+even if the old one shows your posts. After each rollout with plain `/readyz`, look
 for a `content bootstrap` line with `level=ERROR` in the log. If you find one, fix the cause
 and restart the pod.
 
 #### Kubernetes — Multi-Replica (HA)
 
-Use `/readyz?strict=true` with the **sidecar** or **poll** strategy — each pod independently syncs content and only receives traffic once ready. Do not use strict readiness with the webhook strategy: only the pod that receives a delivery pulls, so an unready webhook pod cannot fill itself:
+Use `/readyz?strict=true` with the **sidecar** or **poll** strategy, or with **webhook** and `sync.poll_interval`: each pod syncs on its own and receives traffic only once it has content. Do not use it with webhook without `sync.poll_interval`: only the pod that receives a delivery pulls, so an unready pod cannot fill itself:
 
 ```yaml
 startupProbe:
@@ -2007,7 +2059,7 @@ readinessProbe:
   periodSeconds: 5
 ```
 
-If the first pull fails, the new pod stays unready and the old pods keep serving.
+If the first pull fails and the volume is empty, the new pod stays unready and the other pods keep serving.
 
 ### Ops Port
 
@@ -2090,7 +2142,7 @@ ports. The ops port has no authentication, so let only your scraper reach it. Se
 | Content analytics | Views per content item: `blogflow_content_views_total{type, slug}` |
 | Overlay FS metrics | Layer hit rate, cache hit ratio, resolve duration, negative-cache size |
 | Webhook outcomes | `blogflow_webhook_requests_total{outcome}` — every webhook request by result (see [Pattern 3](#pattern-3-kubernetes--webhook--go-git-pull) security notes) |
-| Sync pulls | `blogflow_sync_pull_total{trigger,outcome}` and `blogflow_sync_pull_duration_seconds{trigger,outcome}` — the *pull* a delivery triggered, by result: `changed`, `unchanged`, `pull_failed`, `reload_failed` |
+| Sync pulls | `blogflow_sync_pull_total{trigger,outcome}` and `blogflow_sync_pull_duration_seconds{trigger,outcome}` — the pulls after the start, by what started them (`webhook`: a delivery, `poll`: only `sync.poll_interval`) and by result: `changed`, `unchanged`, `pull_failed`, `reload_failed`. The pull at the start is not counted |
 | Sidecar reloads | `blogflow_sync_reload_total{strategy,outcome}` — with the `sidecar` strategy, each attempt to publish new content, by result: `ok`, `relink_failed`, `reload_failed` (see [Sidecar reload health](#sidecar-reload-health)) |
 | Content scan skips | `blogflow_content_scan_skipped_files{reason}` — files the most recent successful scan left off the site, by `reason`: `size`, `read`, `parse`, `render`, `slug` |
 | Go runtime | Goroutines, memory, GC pause duration, open file descriptors |
@@ -2100,32 +2152,48 @@ ports. The ops port has no authentication, so let only your scraper reach it. Se
 
 #### Sync pull health
 
-A webhook delivery is acknowledged before its pull runs, so
-`blogflow_webhook_requests_total{outcome="ok"}` only says the delivery was
-accepted. The pull is reported separately:
+BlogFlow answers a delivery before its pull runs, so
+`blogflow_webhook_requests_total{outcome="ok"}` only says that the delivery was accepted.
+`blogflow_sync_pull_total` counts the pulls: with `trigger="webhook"` if at least one delivery
+waited for the pull, and with `trigger="poll"` if only `sync.poll_interval` started it. The pull
+at the start is not counted: if it fails, the log has a `content bootstrap` line with
+`level=ERROR`.
+
+With `webhook` and no `sync.poll_interval`, nothing tries again by itself, so alert on every
+failure:
 
 ```promql
 # Any failed sync in the last 30 minutes (warning severity)
 sum(increase(blogflow_sync_pull_total{outcome=~"pull_failed|reload_failed"}[30m])) > 0
 ```
 
-A firing alert means **content is stale while the site is still serving** — the
-previous snapshot is still up, so this is a warning, not a page. A pull that was
-cancelled because the process was shutting down is **not** counted: it is logged
-as `action=pull_cancelled` and leaves both failure outcomes untouched, so a
-rolling restart does not look like a content problem. A pull that hit its
-2-minute budget is a failure and is counted. If the log has an ERROR line with
-`action=cleanup_incomplete`, the pull updated all files of the commit and is not
-counted as `pull_failed`. The site can still show the entries that the line names.
-After a `pull_failed` the next sync
-republishes once there is content to publish: a pull can fail after it has already
-checked out new content, and that content would otherwise stay on disk and off the
-site. Note that
-`increase()` over a window resolves itself on the next successful pull, so a
-firing alert that has already gone quiet can still describe a site that has not
-caught up: read the `webhook sync:` log lines to see the current state, and
-`blogflow_sync_pull_total{outcome="changed"}` to see whether a pull has
-succeeded since.
+With `poll`, or with `webhook` and `sync.poll_interval`, BlogFlow tries again by itself, and
+that alert would stay on for 30 minutes after one short failure. Use this one, which names the
+replica:
+
+```promql
+# Syncs fail and none succeeded in the last 30 minutes (warning severity)
+sum by (job, instance) (increase(blogflow_sync_pull_total{outcome=~"pull_failed|reload_failed"}[30m])) > 0
+unless
+sum by (job, instance) (increase(blogflow_sync_pull_total{outcome=~"changed|unchanged"}[30m])) > 0
+```
+
+If `poll_interval` is longer than 15 minutes, make both windows at least 15 minutes longer than
+the interval, because a pull can take 10 minutes before it fails.
+
+A firing alert normally means that **content is stale while the site is still serving**, so this
+is a warning, not a page. A pull is counted when it ends. One that hit its 10-minute limit is a
+failure and is counted. One that a shutdown cancelled is not: it is logged as
+`action=pull_cancelled`. If the log has an ERROR line with `action=cleanup_incomplete`, the pull
+updated all files of the commit and is not counted as `pull_failed`, but the site can still show
+the entries that the line names.
+
+`changed` means that BlogFlow published, not that there was a new commit. The first success
+after a failure counts as `changed`, and so does every pull while an entry cannot be removed
+(`action=cleanup_incomplete`).
+
+The first alert goes quiet 30 minutes after the last failure, even if the site has not caught
+up. For the current state, read the last `webhook sync:` or `poll sync:` line with an `outcome`.
 
 #### Sidecar reload health
 
@@ -2184,9 +2252,10 @@ exits and a running one keeps its previous content.
 If a file or directory that the scan has already found disappears before BlogFlow reads it, the
 effect is the same, and the error contains `disappeared during the scan`. A linked file is skipped
 instead (`read`). There is usually no file to correct. With the `sidecar` strategy, BlogFlow tries
-again within about 30 seconds, and with `poll` after the next successful pull, normally at the
-next interval. With `webhook` or `watch`, it tries again after the next delivery or file change;
-a restart also reads the content again. Until a scan succeeds, a running site keeps its previous
+again within about 30 seconds, and with `poll`, or with `webhook` if `sync.poll_interval` is set,
+after the next successful pull. With `webhook` without it, or with `watch`, it tries again after
+the next delivery or file change; a restart also reads the content again. Until a scan succeeds,
+a running site keeps its previous
 content, including posts that you have just removed.
 
 Valid drafts and files with no front matter block are not counted. A draft is
@@ -3706,8 +3775,9 @@ deployment, change settings in Git, because it can undo a change made by hand:
 
 - **Plan a restart after every push.** Do this in these two cases:
 
-  **With `sync.strategy: webhook`:** v0.5.0 answers a delivery with `200` but does not pull, so
-  a push appears only after a restart. Until then, a post that you removed stays public. Do only
+  **With `sync.strategy: webhook`:** v0.5.0 answers a delivery with `200` but does not pull, and
+  it ignores `sync.poll_interval`, so a push appears only after a restart. Until then, a post
+  that you removed stays public. Do only
   the third of the steps below, and do "Check the repository" above again before each restart.
 
   **If `--content` goes through git-sync's link,** such as `/data/content/current`: those
@@ -3917,7 +3987,7 @@ exposure rules](#metrics-exposure-rules), which says what to check and save befo
 
 If a content sync reloads a changed config, BlogFlow logs a WARN, such as
 `sync.webhook.allowed_ips change ignored until restart`. Do not wait for it: with the webhook
-strategy, BlogFlow reloads the config only after a delivery that it accepts. If the log
+strategy, BlogFlow does not watch `site.yaml`. If the log
 contains `config reload failed`, for example because the new secret file is too short, correct
 the cause before you restart, or BlogFlow does not start.
 
@@ -3954,8 +4024,9 @@ to save before the restart.
    still have different secrets: check steps 2 to 4 again. For any other answer, check that
    BlogFlow is running, and see [Webhook status codes](#webhook-status-codes).
 6. **Check the site.** v0.2.0 to v0.5.0 fetch only when they start: restart them once more
-   first. If a later version pulls, wait for the log line that starts with `webhook sync:` and
-   follows the delivery of step 5. If it says `pull failed` or `rescan failed`, correct the cause
+   first. If a later version pulls, wait for the log line that starts with `webhook sync:`, has
+   `trigger=webhook` (0.6.0 does not write this field) and follows the delivery of step 5. If it
+   says `pull failed` or `rescan failed`, correct the cause
    and push again. Then the newest post must open. If you removed a post since step 2, its
    address must answer `404`. Later versions that pull also do so when they start, so the restart
    in step 4 already brings in the refused pushes.
@@ -3980,7 +4051,8 @@ delivery IDs would stop nobody.
 - **What a repeat does:** the same as a new delivery. BlogFlow publishes what your branch holds
   now or, if it does not pull, what is on disk. The sender cannot choose the content, or bring
   back a post that you removed there. If you turn off the webhook at your Git provider, repeats
-  still work.
+  still work. With `sync.poll_interval`, BlogFlow also publishes new commits without any
+  delivery.
 - **What limits it:** if BlogFlow pulls, each BlogFlow process starts at most one fetch every
   10 seconds, from however many addresses the requests come. If it does not pull, each
   accepted delivery rescans the disk, one after the other, and only `rate_limit` for each
@@ -3988,7 +4060,7 @@ delivery IDs would stop nobody.
 - **What it can block:** repeats use up the budget of the address they come from. If your Git
   provider reaches BlogFlow from the same address, for example behind a proxy that is not in
   `server.trusted_proxy_cidrs`, a real push can get `429`. It is then not published until the
-  next accepted delivery. List the proxy, and after a `429` push again.
+  next pull. List the proxy, and after a `429` push again.
 - **If you think that somebody captured a delivery,**
   [replace the secret](#replace-the-webhook-secret).
 

@@ -42,7 +42,7 @@ graph LR
 | Component | Owns |
 |---|---|
 | handler (`webhook.go`) | admission, the answer, the trigger |
-| worker (`webhook_worker.go`) | one pull-and-rescan at a time, its log line and metric |
+| worker (`sync_worker.go`) | one pull-and-rescan at a time, started by a delivery or by `sync.poll_interval`, its log line and metric |
 | puller (`pull.go`) | the checkout: clone, fetch, reset, re-clone, credential handling |
 | reloader (`cmd/blogflow/reload.go`) | config, theme, content and search republish, under one lock |
 | server (`internal/server`) | the access-log line, client IP resolution |
@@ -65,7 +65,7 @@ signature header, body size, signature, event, branch, verified budget. The firs
 check that fails decides the answer.
 
 **G2.** Without a valid signature, the answer does not depend on the event filter,
-the branch filter or the verified budget, and no pull or rescan starts.
+the branch filter or the verified budget, and the request starts no pull or rescan.
 
 **G3.** The handler reads the body only if the signature header is well formed, and
 refuses a body that is larger than `max_body_size`.
@@ -77,7 +77,7 @@ neither the event filter nor a list of delivery IDs would stop a repeat.
 **G5.** The branch filter compares the `ref` in the body with
 `refs/heads/<branch_filter>`. An empty filter skips the check. Nothing compares
 `branch_filter` with `sync.branch`: if both are set and differ, a push to `sync.branch`
-gets `202` and starts no pull.
+gets `202`, and that delivery starts no pull.
 
 **G6.** Each process keeps two budgets per client address and minute. Refusals from the
 client address check to the signature check use the rejected budget; past it, the answer
@@ -92,17 +92,21 @@ The answer does not wait for the pull and does not contain its result.
 **G8.** Without a puller, a delivery rescans the files on disk and the answer waits
 for it: `200` if the rescan succeeds, `500` if it fails.
 
-**G9.** One worker does all pulls that deliveries cause. Deliveries that arrive while
-a pull runs or waits cost one more pull together. A minimum gap separates the starts of
-two pulls.
+**G9.** One worker does all pulls after the startup pull: those that deliveries cause and
+those of `sync.poll_interval`. Unless BlogFlow stops first, a pull starts after each accepted
+delivery. Deliveries that arrive before a pull starts share it; those that arrive while it
+runs share the next one. A minimum gap separates the starts of two pulls. The interval counts
+from the end of the last pull and its rescan, whatever started them.
 
-**G10.** BlogFlow does not repeat a failed webhook pull or rescan by itself. The next
-accepted delivery pulls again and, if that pull succeeds, rescans even if it finds no
-new commit.
+**G10.** After a failed pull or rescan, BlogFlow pulls again at the next accepted delivery
+and, if `sync.poll_interval` is set, at the latest when the interval has passed. Without the
+interval, it does not try again by itself. The first of these pulls that succeeds is followed
+by a rescan, even if it finds no new commit. Nothing limits how long the failures can last.
 
 **G11.** After a failed pull or rescan, the posts, pages and search index of the last
 successful rescan stay online, including posts that a newer commit has removed.
-Configuration, templates and files under `/static/` can already be newer.
+Configuration, templates and files under `/static/` can already be newer. Each replica is on
+its own: one can be up to date while another still shows a removed post.
 
 **G12.** If the new `site.yaml` cannot be loaded, the rescan publishes the content
 with the old configuration. The outcome is still `changed`; only the log line
@@ -116,14 +120,17 @@ the new clone before it replaces the old checkout. After any other failed fetch,
 checkout stays in place.
 
 **G15.** Over HTTP, HTTPS and SSH, BlogFlow waits for the server at most two minutes in
-the startup pull and in each webhook pull, and at most ten minutes in each poll pull.
-Unpacking ignores this limit (§6.1), so a pull can take longer.
+the startup pull and at most ten minutes in each later pull. A server that does not answer
+can therefore delay the pull of a later delivery by up to ten minutes. Unpacking ignores
+this limit (§6.1), so a pull can take longer.
 
 **G16.** Each process runs exactly one sync strategy. The webhook path exists only
-with `sync.strategy: webhook`, and there, after startup, only the process that receives a delivery pulls.
+with `sync.strategy: webhook`. There, after startup, a process pulls only after a delivery
+that it receives itself and, if `sync.poll_interval` is set, on that interval.
 
-**G17.** The strategy, the webhook settings, `sync.repo` and `sync.branch` are read at
-startup. A reload does not apply a change to them: the running value stays in force until
+**G17.** The strategy, `sync.poll_interval`, the webhook settings, `sync.repo` and
+`sync.branch` are read at startup. A reload does not apply a change to them: the running value
+stays in force until
 a restart. [`configuration-system.md`](./configuration-system.md) §2.6 says which changes
 log a WARN. After a restart, a changed `sync.branch` takes effect with the first successful
 pull. Until then the old branch stays online.
@@ -153,17 +160,18 @@ part of one, that has no row here is not claimed to be tested;
 | G3: the header shape, and `max_body_size` | `TestWebhookHandler_MalformedSignatureSkipsBodyRead`, `TestWebhookHandler_BodyTooLarge` |
 | G1: the client address before the signature header, and the verified budget after the filters; G6: both budgets, the verified one per address, and the WARN bound | `TestWebhookHandler_ForbiddenIPUsesFailureBudget`, `TestWebhookHandler_FilteredDeliveriesSkipVerifiedBudget`, `TestWebhook_VerifiedBudget429EnqueuesNothing`, `TestWebhookHandler_XForwardedFor`, `TestWebhookHandler_WarnLineBound` |
 | G7: the enqueue only | `TestWebhookWorker_HandlerEnqueuesOnly` |
-| G9: coalescing, and the gap | `TestWebhookWorker_CoalescesConcurrentDeliveries`, `TestWebhookWorker_GapBetweenPullStarts` |
-| G10: the next delivery rescans | `TestWebhookWorker_ReloadPending` |
+| G9: coalescing, the gap, and the interval after the end of a run | `TestWebhookWorker_CoalescesConcurrentDeliveries`, `TestWebhookWorker_GapBetweenPullStarts`, `TestSyncWorker_Schedule`, `TestSyncWorker_DeliveryAndTickAtOnce` |
+| G10: the next delivery or the next interval rescans | `TestWebhookWorker_ReloadPending`, `TestSyncWorker_WhatRescansNext`, `TestSyncWorker_Schedule` |
 | G11: a failed pull rescans nothing | `TestWebhookWorker_PullErrorSkipsRescan` |
 | G13: the order of publishes | `TestContentReloaderPublishesInScanOrder` |
 | G14: a failed fetch keeps the checkout, and the old one until a new clone is complete | `TestCloneOrPull_FetchFailureKeepsCheckout`, `TestCloneOrPull_FailedRecloneKeepsCheckout` |
-| G15: a limit on the webhook and the poll pull, and that a clone and a fetch over HTTP and SSH stop waiting at it; not the startup pull, and not the two minutes | `TestWebhookWorker_PullBudget`, `TestPollStrategy_StalledPullFailsAtTheLimit`, `TestPollStrategy_CloneLongerThanTheIntervalCompletes`, `TestCloneOrPull_StalledServerEndsAtTheLimit` |
-| G16: the webhook wiring only | `TestBuildSyncStrategy_WebhookWiring` |
-| G17: the strategy and webhook WARNs only | `TestReloadHandler_StartupScopedWebhookValues` |
+| G15: a limit on the pulls after startup, and that a clone and a fetch over HTTP and SSH stop waiting at it; not the startup pull, and not the two minutes | `TestSyncWorker_PullLimit`, `TestCloneOrPull_StalledServerEndsAtTheLimit` |
+| G16: the webhook wiring only | `TestBuildSyncStrategy_WebhookWiring`, `TestBuildSyncStrategy_WebhookPullsOnInterval` |
+| G17: the strategy, interval and webhook WARNs only | `TestReloadHandler_StartupScopedWebhookValues`, `TestReloadHandler_StartupScopedPollInterval` |
 | G18: a connection with the right host key, and none with an unknown or a different one, before any login; not that no setting turns the check off | `TestCloneOrPull_SSHHostKey` |
 | G17: after a restart, a changed `sync.branch` takes effect with the first successful pull | `TestPull_FollowsBranch` |
 | G21: a new process repairs a cut-off checkout; when a quiet pull resets; an entry that only the cleanup has to remove, and cannot, does not fail the pull, and its removal is tried again; a cleanup that cannot read the index or a directory fails the pull; the files match the commit and `sync.sparse_dirs` | `TestPull_RepairsCheckoutAtStart`, `TestPull_TrustsOnlyACompleteSync`, `TestPull_FailedCleanupIsRetried`, `TestResetCheckout_SparseFuzz`, `TestCloneOrPull_SparseCloneHoldsOnlyTheSet`, `TestPull_MissingObjectsChangeNothing`, `TestCloneOrPull_CloneOverFiles`, `TestPull_TypeChanges`, `TestClone_SparseResetFails`, `TestPull_Leftovers`, `TestPull_LeftoverInAFullCheckout`, `TestClone_SparseLeftover`, `TestReclone_SparseLeftoverFails`, `TestPull_BlindCleanupFails` |
+| G22: a refused URL opens no connection and changes no file, also with a damaged checkout; an empty URL does not fall back to the saved one; when a saved credential is used | `TestCloneOrPull_RefusesURL`, `TestPlanSavedRemote` |
 
 ## 4 · Performance
 
@@ -180,13 +188,24 @@ No target is stated for push-to-visible time: nothing measures it (§7.4).
 body, compared in constant time. The signature covers the body only, not the event
 header, the delivery ID or the sender's address. `allowed_ips` is a second, optional
 limit. It is only as good as the client address (guide,
-[Client IP resolution](../../deployment-guide.md#client-ip-resolution)).
+[Client IP resolution](../../deployment-guide.md#client-ip-resolution)). The signature
+decides who can ask for a pull, not what is published: BlogFlow does not compare the
+delivery with the commit that it fetches. It also publishes the newest commit of
+`sync.branch` without a delivery: at each start and, with `sync.poll_interval`, on that
+interval.
 
 **Outbound.** BlogFlow uses the SSH key if one is set, otherwise the token (guide,
 [Authentication Reference](../../deployment-guide.md#authentication-reference)). An
 `https://` remote is checked by its certificate, an SSH remote by its host key.
 **G18.** BlogFlow connects to an SSH remote only if a known_hosts file contains the
 remote's host key. No setting turns this check off.
+
+**G22.** Before a clone, a fetch or a re-clone changes a file or opens a connection,
+BlogFlow refuses a configured repository URL that would send a password or a token
+unencrypted, that has a query or a fragment, or that it cannot read (guide,
+[Repository URL rules](../../deployment-guide.md#repository-url-rules)). It uses a
+credential saved in `.git/config` only over `https://`, for the same repository, and if no
+other is configured.
 
 ### 5.2 Data classification
 
@@ -195,7 +214,7 @@ remote's host key. No setting turns this check off.
 | Delivery body | Can contain contributors' names and e-mail addresses | Held in memory for the request only, except a skipped `ref`, which the `202` answer and a DEBUG line repeat. Only `ref` is read from it, and only when a branch filter is set |
 | Signature and secret | Secret | Never logged |
 | Client IP | Normally personal data | Used for the allowlist and the budgets, and held in memory for the budgets. Written to the log: see the guide, [Visitor data in logs and traces](../../deployment-guide.md#visitor-data-in-logs-and-traces) |
-| Checkout | Can be private. Its `.git` holds contributors' names and e-mail addresses | Stays on the content volume. A removed post can remain there and in the repository's history |
+| Checkout | Can be private. Its `.git` holds contributors' names and e-mail addresses | Stays on the content volume, one for each replica. A removed post can remain on each of them and in the repository's history |
 
 ## 6 · Threat Model
 
@@ -204,8 +223,9 @@ remote's host key. No setting turns this check off.
 | Who | What they can do | What limits it |
 |---|---|---|
 | Anyone who reaches the webhook path without the secret | Cause a refusal, at most one bounded body read and one HMAC, and one access-log line for each request | `allowed_ips`; the rejected budget limits WARN lines, not access-log lines |
-| Someone with one captured delivery | Repeat it, also under another allowed event name. BlogFlow then publishes what the branch holds now (without a puller, the files on disk). They cannot choose the content | The verified budget and, if BlogFlow pulls, the gap between pulls. Replacing the secret and restarting ends it (D-4) |
-| Someone who can push to the content branch | Choose what the site publishes | Not limited here. `overlay-filesystem.md` §6.4 says which files are never served |
+| Someone with one captured delivery | Repeat it, also under another allowed event name. BlogFlow then publishes what the branch holds now (without a puller, the files on disk). They cannot choose the content | The verified budget for each address and, if BlogFlow pulls, the gap: at most one pull start every 10 seconds in each process, from however many addresses. `sync.poll_interval` does not raise this limit. Replacing the secret and restarting ends it (D-4) |
+| Someone who can push to the content branch | Choose what the site publishes. The webhook secret, `allowed_events` and `branch_filter` do not hold a commit back: a start publishes it too and, with `sync.poll_interval`, so does the next pull on the interval | Not limited here: limit who can push at your Git host. `overlay-filesystem.md` §6.4 says which files are never served |
+| Someone who controls the Git server | Choose the content. Keep a pull waiting, so that a push goes online later, also one that removes a post. Send data until the volume or the memory is full | The time limit (G15), except while unpacking. Only one pull runs at a time, and no request waits for it. Nothing limits the amount of data ([#397](https://github.com/khaines/blogflow/issues/397)) |
 | Someone between BlogFlow and the Git remote | Over `https://` or SSH, stop updates, but not read or change the content. With an unencrypted URL (`sync.allow_insecure_repo`), choose the content | Certificate or host key (G18) |
 
 ### 6.1 Weaknesses and their issues
@@ -215,10 +235,11 @@ remote's host key. No setting turns this check off.
 | Unpacking ignores the limit | A pull can take longer than the limit | [#397](https://github.com/khaines/blogflow/issues/397) |
 | `branch_filter` differs from `sync.branch` | 202 with the ref, and `outcome="branch_skipped"` | [#457](https://github.com/khaines/blogflow/issues/457) |
 | After a kill, a crash or a failed reset (full disk, missing permission, a file that BlogFlow cannot delete), the checkout stays half-updated until a pull succeeds | `pull failed` in the log; the site can show removed posts and, after a restart, a mix of old and new content | Accepted: see the guide, [BlogFlow overwrites the content directory](../../deployment-guide.md#blogflow-overwrites-the-content-directory), [#516](https://github.com/khaines/blogflow/issues/516) |
-| With `poll`, a removed post stays online while a pull or a rescan fails, for example because the disk is full or two posts in the new commit have the same slug | `poll pull failed`, `poll content reload failed` or `poll sync: the run panicked` at each interval; no metric counts it | [#458](https://github.com/khaines/blogflow/issues/458) |
-| With the webhook strategy and a puller, a removed post stays online if the startup pull, a later pull or the rescan fails, until a later rescan publishes the removal | `content bootstrap: pull failed` at a start, otherwise `pull_failed` or `reload_failed`; the provider shows 200 | [#442](https://github.com/khaines/blogflow/issues/442) |
+| With `poll`, a removed post stays online while a pull or a rescan fails, for example because the disk is full or two posts in the new commit have the same slug | `poll sync:` with `pull failed`, `rescan failed` or `panicked` at each interval, counted as `pull_failed` or `reload_failed` with `trigger="poll"` | [#458](https://github.com/khaines/blogflow/issues/458) |
+| With the webhook strategy and a puller, a removed post stays online if the startup pull, a later pull or the rescan fails, until a later rescan publishes the removal. Without `sync.poll_interval`, only a delivery or a restart tries again | `content bootstrap: pull failed` at a start, otherwise `pull_failed` or `reload_failed`; the provider shows 200 | [#442](https://github.com/khaines/blogflow/issues/442) |
 | No freshness signal | Nothing reports how old the content is | [#458](https://github.com/khaines/blogflow/issues/458) |
-| Several webhook replicas: only the one that receives a delivery pulls | The other replicas serve stale content | [#381](https://github.com/khaines/blogflow/issues/381) |
+| Several webhook replicas: without `sync.poll_interval`, only the one that receives a delivery pulls. With it, the others follow up to one interval plus the time of the pulls before and after it later | The other replicas serve stale content, including removed posts | Accepted: see the guide, [Webhook with `poll_interval`](../../deployment-guide.md#webhook-with-poll_interval) |
+| A Git server that does not answer holds up the worker for up to ten minutes (G15) | Possibly no log line until then; a push that removes a post waits | [#524](https://github.com/khaines/blogflow/issues/524) |
 | The chart's webhook setup does not pull | 404 on the webhook path | [#383](https://github.com/khaines/blogflow/issues/383) |
 
 ## 7 · Observability
@@ -236,11 +257,15 @@ If a webhook or poll pull still runs when BlogFlow exits, a WARN says so
 ### 7.2 Metrics
 
 **G19.** `blogflow_webhook_requests_total` counts the handler's answers to POST
-requests. `blogflow_sync_pull_total` counts finished webhook pulls. It does not count
-bootstrap pulls, poll pulls or pulls that a shutdown cancelled.
+requests. `blogflow_sync_pull_total` counts finished pulls after the startup pull, by what
+started them: `trigger="webhook"` if at least one delivery waited for the pull,
+`trigger="poll"` if only `sync.poll_interval` did. It does not count the startup pull or a
+pull that a shutdown cancelled.
 
 With a puller, `outcome="ok"` means accepted; `blogflow_sync_pull_total` and the `webhook
 sync:` log lines say whether the push reached the site (guide, [Sync pull health](../../deployment-guide.md#sync-pull-health)).
+With `sync.poll_interval`, a push whose own pull failed can go online with a later pull that
+counts as `trigger="poll"`.
 
 ### 7.3 Tracing
 
@@ -256,8 +281,10 @@ Azure rule is for missing metrics, and it is off when the app may scale to zero.
 ## 8 · Rollout & Risk
 
 The operator steps are the guide's [Pattern 3](../../deployment-guide.md#pattern-3-kubernetes--webhook--go-git-pull).
-To check a push, wait for `webhook sync: content updated`; the delivery's 200 does not show
-it. To go back, follow the rollback steps in [Repository URL rules](../../deployment-guide.md#repository-url-rules).
+To check a push, wait for a line with `trigger=webhook` that says
+`webhook sync: content updated` or `webhook sync: already up to date`; the delivery's 200
+does not show it. To go back, follow the rollback steps in [Repository URL
+rules](../../deployment-guide.md#repository-url-rules).
 
 ## 9 · Open Questions & Decisions
 
