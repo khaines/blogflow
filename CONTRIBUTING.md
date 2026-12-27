@@ -93,6 +93,7 @@ make test         # Unit tests with -race detector
 make smoke-test   # Container smoke tests (requires Docker)
 make e2e          # End-to-end tests via Docker Compose
 make k8s-lint     # Validate K8s manifests and Helm chart
+make helm-test    # Check the chart's rules (requires Helm)
 ```
 
 - **Unit tests** are required for all new logic.
@@ -102,6 +103,8 @@ make k8s-lint     # Validate K8s manifests and Helm chart
 - **K8s lint** validates all manifests and Helm chart variants with `kubeconform`, against the schemas
   in `deploy/k8s-schemas/`. If you add a new kind of resource, add it to
   `scripts/update-k8s-schemas.sh` and run that script.
+- **Helm test** renders the chart and checks its ports, volumes, memory settings and startup probe, and
+  the matching settings in `examples/k8s`, `docker-compose.yml` and `deploy/azure`.
 
 ---
 
@@ -119,6 +122,7 @@ make k8s-lint     # Validate K8s manifests and Helm chart
 | `make smoke-test` | Run container smoke tests (requires Docker)    |
 | `make e2e`     | Run end-to-end tests via Docker Compose           |
 | `make k8s-lint`| Validate K8s manifests and Helm chart             |
+| `make helm-test`| Check chart rules and matching deployment settings |
 | `make clean`   | Remove build artifacts and caches                 |
 | `make help`    | Show available targets                            |
 

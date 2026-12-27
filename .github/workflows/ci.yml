@@ -66,6 +66,23 @@ jobs:
           go test -coverprofile=coverage.out -covermode=atomic ./...
           go tool cover -func=coverage.out
 
+  # Dependencies have arm64 assembly and CPU detection (sha1cd, through go-git) that the
+  # amd64 job never runs, and we publish a linux/arm64 image. Only the amd64 job measures coverage.
+  test-arm64:
+    name: Test (arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    needs: [build]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Unit Tests
+        run: go test -v -count=1 -race -shuffle=on ./...
+
   govulncheck:
     name: Vulnerability Scan
     runs-on: ubuntu-latest
@@ -97,7 +114,7 @@ jobs:
       - name: Helm template render
         run: helm template blogflow deploy/helm/blogflow/ > /dev/null
 
-      - name: Ops port render rules (issue #310)
+      - name: Chart, example and deployment setting rules
         run: make helm-test
 
   k8s-lint:
@@ -130,12 +147,19 @@ jobs:
   docker:
     name: Docker Build
     runs-on: ubuntu-latest
-    needs: [lint, test, govulncheck, helm-lint, k8s-lint]
+    needs: [lint, test, test-arm64, govulncheck, helm-lint, k8s-lint]
+    env:
+      # The version must not contain the commit: the arm64 check looks for each one.
+      VERSION: ci-${{ github.run_id }}
+      COMMIT: ${{ github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Set the build date
+        run: echo "DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_ENV"
 
       - name: Build image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -144,6 +168,10 @@ jobs:
           push: false
           load: true
           tags: blogflow:ci-${{ github.sha }}
+          build-args: |
+            VERSION=${{ env.VERSION }}
+            COMMIT=${{ env.COMMIT }}
+            DATE=${{ env.DATE }}
 
       - name: Check image size
         run: |
@@ -283,14 +311,58 @@ jobs:
             exit 1
           fi
 
+      # Publish cross-compiles the arm64 image on an amd64 runner, and does not check which
+      # architecture a binary is for. This builds the image the same way, to check its binary.
+      - name: Build the arm64 image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/arm64
+          push: false
+          load: true
+          tags: blogflow:ci-arm64-${{ github.sha }}
+          build-args: |
+            VERSION=${{ env.VERSION }}
+            COMMIT=${{ env.COMMIT }}
+            DATE=${{ env.DATE }}
+
+      # This runner cannot run the arm64 binary, so its ELF header and strings are read.
+      # The amd64 binary comes from the same build command and shows what is printed.
+      - name: Check architecture, version, commit and date of both images
+        env:
+          AMD64_IMAGE: blogflow:ci-${{ github.sha }}
+          ARM64_IMAGE: blogflow:ci-arm64-${{ github.sha }}
+        run: |
+          set -euo pipefail
+          fail=0
+          want="blogflow version $VERSION (commit: $COMMIT, built: $DATE)"
+          got="$(docker run --rm --network none "$AMD64_IMAGE" version)" || got="does not run"
+          echo "linux/amd64: $got"
+          [ "$got" = "$want" ] || { echo "::error::linux/amd64: expected '$want'"; fail=1; }
+
+          platform="$(docker image inspect "$ARM64_IMAGE" --format '{{.Os}}/{{.Architecture}}')"
+          [ "$platform" = linux/arm64 ] || { echo "::error::the arm64 image is $platform"; exit 1; }
+          app="$RUNNER_TEMP/app-arm64"
+          id="$(docker create --platform linux/arm64 "$ARM64_IMAGE")"
+          docker cp "$id:/app" "$app"
+          docker rm "$id" > /dev/null
+          machine="$(readelf -h "$app" | sed -n 's/^ *Machine: *//p')"
+          echo "linux/arm64: binary for $machine"
+          [ "$machine" = AArch64 ] || { echo "::error::linux/arm64: the binary is for $machine"; fail=1; }
+          for value in "$VERSION" "$COMMIT" "$DATE"; do
+            grep -qaF -- "$value" "$app" ||
+              { echo "::error::linux/arm64: '$value' is not in the binary"; fail=1; }
+          done
+          exit "$fail"
+
       # Trivy also reads trivy.yaml, trivy-secret.yaml and .cache/trivy: a pull request could
       # bring them. The scan is the last step, so nothing else needs the checkout.
       - name: Leave Trivy only .trivyignore.yaml, as in Publish
         run: find . -mindepth 1 -maxdepth 1 ! -name .git ! -name .trivyignore.yaml -exec rm -rf {} +
 
       # The same gate Publish applies, for linux/amd64 only: arm64 is first
-      # scanned in Publish. Last in the job, so the size and smoke checks above
-      # have still run when it is red; E2E Tests is then skipped.
+      # scanned in Publish. Last in the job, so the checks above have still
+      # run when it is red; E2E Tests is then skipped.
       - name: Scan the image for fixable CRITICAL/HIGH
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:

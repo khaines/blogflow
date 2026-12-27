@@ -1,13 +1,19 @@
-# Build stage
-FROM golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS build
-ARG VERSION=dev
-ARG COMMIT=unknown
-ARG DATE=unknown
+# Build stage. It runs on the builder's own platform and cross-compiles, so the
+# Go compiler does not run under emulation. The fallback is for the classic builder
+# (DOCKER_BUILDKIT=0), which sets none of the platform arguments.
+FROM --platform=${BUILDPLATFORM:-linux} golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS build
 WORKDIR /src
 COPY go.mod go.sum* ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath \
+# DATE is new in every build, so these stay below the module download.
+ARG VERSION=dev
+ARG COMMIT=unknown
+ARG DATE=unknown
+# Set by BuildKit. When empty, go builds for the platform it runs on.
+ARG TARGETOS
+ARG TARGETARCH
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
     -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.date=${DATE}" \
     -o /app ./cmd/blogflow
 
