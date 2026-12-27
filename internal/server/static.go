@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"path"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -14,7 +15,8 @@ import (
 )
 
 // safeStaticFS restricts the filesystem mounted at /static/ so that only regular
-// files with public names are served, and turns every refusal into one 404.
+// files with public names that are not backup names are served, and turns every
+// refusal into one 404.
 //
 // http.FileServerFS serves two things beyond named files: it renders a directory
 // listing when the requested path is a directory (or when a directory has no
@@ -28,13 +30,15 @@ import (
 // previous release, v0.5.0, served "static/.git/…" as well, because the overlay
 // refused nothing then, which is why that rule is not redundant.
 //
-// Three rules are applied here, and this type is where a request meets them:
+// Four rules are applied here, and this type is where a request meets them:
 //
 //   - the requested-name rule: no path element may begin with "." ("." and ".."
 //     included). isPublicStaticPath implements it here, with no exception, not
 //     even for .well-known. The PublicSub("static") view refuses a hidden name that
 //     resolves to itself, but not a hidden link to a public file, so this rule is
 //     not redundant.
+//   - the backup-name rule: a file that isBackupName reports answers 404. It is
+//     a safety net against a file added by accident, not access control.
 //   - the regular-file rule: only a regular file is served. A directory answers
 //     404, so it can never be listed. A named pipe, a socket and a device are
 //     refused one layer down, by the PublicSub view, before it opens them: opening
@@ -69,7 +73,7 @@ func newSafeStaticFS(fsys fs.FS) fs.FS {
 // to a missing target inside its layer falls through to the next layer, so the
 // answer can still show whether the target exists.
 func (s safeStaticFS) Open(name string) (fs.File, error) {
-	if !isPublicStaticPath(name) || !isServableStaticName(name) {
+	if !isPublicStaticPath(name) || !isServableStaticName(name) || isBackupName(name) {
 		return nil, notExistError("open", name)
 	}
 
@@ -96,7 +100,7 @@ func (s safeStaticFS) Open(name string) (fs.File, error) {
 	return f, nil
 }
 
-// newStaticHandler serves fsys under /static/ through safeStaticFS, with an
+// newStaticHandler serves fsys through safeStaticFS, with an
 // ETag for every embedded file.
 func newStaticHandler(fsys fs.FS) http.Handler {
 	safe := newSafeStaticFS(fsys)
@@ -162,6 +166,19 @@ func isPublicStaticPath(name string) bool {
 		}
 	}
 	return true
+}
+
+// isBackupName reports whether the last element of name ends in "~" or in a
+// suffix below, optionally followed by ".gz", in any letter case. It is a
+// safety net against a file added by accident, not a control. It refuses no
+// other name.
+func isBackupName(name string) bool {
+	base := strings.TrimSuffix(strings.ToLower(name), ".gz")
+	switch path.Ext(base) {
+	case ".sql", ".bak", ".dump", ".old", ".orig", ".swp", ".swo":
+		return true
+	}
+	return strings.HasSuffix(base, "~")
 }
 
 // isServableStaticName reports whether name can be handed to a filesystem at all.

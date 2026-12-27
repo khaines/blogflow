@@ -242,7 +242,7 @@ func main() {
 	cfgLoader.OnChange(newReloadHandler(deps.SetConfig, runningRepo, runningBranch, *contentRepo, *contentBranch, running, logger))
 
 	// 7b. The static asset view. PublicSub holds the resolved-path rule; the
-	// requested-name, regular-file and error-mapping rules are applied by
+	// requested-name, backup-name, regular-file and error-mapping rules are applied by
 	// RegisterRoutes through server.safeStaticFS.
 	staticFS, fsErr := contentOverlay.PublicSub("static")
 	if fsErr != nil {

@@ -495,8 +495,8 @@ Error classification:
 serves any syntactically valid path, except `.git` and the reserved `.blogflow-`
 namespace, which it refuses on both the requested and the resolved path
 (§5.3). The template loader reads `.html` files and the content pipeline reads
-`.md` files by convention. File extensions are not restricted: a public-named file
-such as `static/backup.sql` is served.
+`.md` files by convention. The overlay does not restrict extensions; the `/static/`
+mount refuses backup names (below).
 
 **Static mount guarantee**: `/static/` returns bytes only from a regular file. No
 element of the requested name may begin with `.`, and no element of the path it
@@ -505,9 +505,13 @@ atomic-writer directory — `os.MkdirTemp(dir, "..2006_01_02_15_04_05.")`, match
 by `^\.\.\d{4}(_\d{2}){5}\.\d+$` — whose removal gives back exactly the requested
 name. `..data` is never exempt: the kubelet always makes it a symlink, so it never
 appears in a fully resolved path, and a real directory with that name stays
-refused. A name that is absent or refused by these rules gets the same 404: same
-status, same body, no `Last-Modified` or `ETag`. The limits below say where that
-stops: a link to a missing target inside its layer falls through to the next layer.
+refused. The requested name may not end in `~`, `.sql`, `.bak`, `.dump`, `.old`,
+`.orig`, `.swp` or `.swo`, optionally followed by `.gz`, in any letter case. This
+list is best effort. `GET /.well-known/security.txt` serves the file `security.txt`
+of the same mount, under the same rules. A name that is absent or refused by these
+rules gets the same 404: same status, same body, no `Last-Modified` or `ETag`. The
+limits below say where that stops: a link to a missing target inside its layer falls
+through to the next layer.
 
 The rules live in one place each, and the placement is the security property:
 
@@ -516,14 +520,15 @@ The rules live in one place each, and the placement is the security property:
   is served. There is no second lookup that could pick a different layer, and a refusal
   does not fall through to a lower layer.
 - `internal/server.safeStaticFS` holds the requested-name rule (no exemption,
-  not even for `.well-known`), the regular-file rule and the HTTP mapping, and
-  `RegisterRoutes` always applies it.
+  not even for `.well-known`), the backup-name rule, the regular-file rule and the HTTP
+  mapping, and `RegisterRoutes` always applies it.
 
 Limits of the guarantee: net/http still sends a 301 for any path ending in
 `/index.html`, whether or not the file exists, and for a trailing slash on a
 public file. A public file the server may not read is 403, and a real I/O fault is 500.
 Any public name below a public directory that the server may not read and enter is 403,
-whether or not it exists. A path through a link into such a directory is 404.
+whether or not it exists. A path through a link into such a directory is 404. A backup
+name is 404 before the open, whatever is there.
 
 A link that leads out of its layer, into `.git` or into the reserved namespace is refused
 at that element, before anything behind it is looked at. The answer is 404 whether or not
@@ -540,9 +545,9 @@ The rules also hold while the tree changes, because the layer looks at each name
 the open, and the name must lead directly to the opened object. If the tree changes during
 all four attempts, the answer is 500.
 Someone who can write to the volume can still publish a file by giving it a public name,
-for example with a hard link or by renaming `.git`. The rules do not restrict file types,
-and they do not stop a link to a public name elsewhere in the layer. What remains open is
-listed in §6.4.
+for example with a hard link or by renaming `.git`. Apart from the backup names, the rules
+do not restrict file types, and they do not stop a link to a public name elsewhere in
+the layer. What remains open is listed in §6.4.
 
 ---
 
@@ -605,10 +610,12 @@ listed in §6.4.
 | 31 | Link whose target resolves through a dot-prefixed element | Content repo commits `static/media/brand.svg -> ../../.env`; `GET /static/media/brand.svg` | 404. `PublicSub` refuses the resolved path, and `safeStaticFS` turns the refusal into the same 404 a missing file gets — same body, no `Last-Modified`, no `ETag`. If the target did not exist, the link would fall through to the next layer instead: 200 or 403 from below, or 404 if nothing is there. See the limits |
 | 32 | Kubernetes atomic-writer mount | A ConfigMap or Secret mounted at the theme root, at `static/` or at `static/css/`; `GET /static/css/main.css` | The file. Exactly one `..<timestamp>` element may be dropped from the resolved path if that gives back the requested name; `..data` is never exempt, and a real directory named `..data` stays refused |
 | 33 | Static homepage that is or goes through a hidden link | `site.homepage: "static:docs/index.html"`, `docs/index.html -> ../.env` | The post list, one WARN `static homepage refused` per content reload, and nothing cached; a homepage file the server may not read is not reported as refused, because the errno tells the two apart |
-| 34 | Link to a public name elsewhere in the layer | Content repo commits `static/media -> ../media`; `GET /static/media/images/hero.png` | The file. The rule is about names and hidden elements, not about a subtree; a public-named backup file such as `static/backup.sql` is served too (#416) |
+| 34 | Link to a public name elsewhere in the layer | Content repo commits `static/media -> ../media`; `GET /static/media/images/hero.png` | The file. The rule is about names and hidden elements, not about a subtree; the backup rule judges the requested name only, so a link `data.txt -> backup.sql` is served (#416) |
 | 39 | Content link switched to another checkout | `current` goes from `.worktrees/<commit A>` to `.worktrees/<commit B>`, then `RelinkLayer("content")` | The next lookup reads checkout B, also for a name that was missing in A. Links that lead out, `.git` and the reserved namespace are refused as before |
 | 40 | Content link switched to a target that is not accepted | The link names a directory outside the rule in §5.4, a file, or nothing | `RelinkLayer` returns an error that does not name the target. The layer keeps its directory |
 | 41 | Lookup during a relink | A lookup took the layer before the relink, and the old checkout is deleted before it opens the directory | A lower layer may answer this one lookup. The next lookup reads the new checkout. A file that was already open stays readable |
+| 42 | Backup name | `GET /static/backup.sql`, `/static/DUMP.SQL.GZ`, `/static/app.bak~` | The 404 of a missing file; no lower layer answers |
+| 43 | security.txt | `static/security.txt`; `GET /.well-known/security.txt` | The file, as `text/plain; charset=utf-8`; a link to a hidden file is 404 |
 
 ### 3.3 Integration Test Boundaries
 
@@ -735,7 +742,7 @@ relative link, a directory with 50 entries and 2,000 posts.
 
 The overlay FS does not handle authentication or authorization directly. It is an internal component invoked by other BlogFlow subsystems. Access control is enforced at two levels:
 
-- **HTTP layer**: The HTTP server controls which URLs are routable. Static assets are served from an explicit `/static/` prefix; templates are never directly accessible via HTTP.
+- **HTTP layer**: The HTTP server controls which URLs are routable. Static assets are served from an explicit `/static/` prefix, and `static/security.txt` also at `/.well-known/security.txt`; templates are never directly accessible via HTTP.
 - **Filesystem layer**: Each directory layer is confined to its base directory by the walk in §2.7 and by `os.Root`. The overlay FS validates all paths with `fs.ValidPath()` first.
 
 There is no per-file ACL. All files visible through the overlay are considered readable by the BlogFlow process. This is appropriate because the process runs as UID 65532 (nonroot) with read-only access to content volumes.
@@ -839,7 +846,7 @@ graph LR
 | Path traversal attacker | Any `Open`/`ReadFile`/`Stat` call with crafted path | Read files outside overlay boundary (e.g., `/etc/passwd`, env vars) |
 | Denial-of-service | Thousands of requests for nonexistent paths | Exhaust filesystem I/O with stat storms |
 | User-authored symlink in content/theme git repo | Content/theme layer files (symlinks) | Escape overlay root to read credentials, secrets, or system files; or point *within* the root at `.git/config` to publish the remote URL and any credentials in it |
-| Operator routing misconfiguration | HTTP server serves non-public file types from overlay | Expose `.env`, editor swap files and directory listings from a content layer by direct URL. `/static/` refuses those now (§2.7, scenarios 29–33), but a public-named `.pem`, `.key` or `.sql` is still served: the rule is about names, not file types (#416) |
+| Operator routing misconfiguration | HTTP server serves non-public file types from overlay | Expose `.env`, editor swap files and directory listings from a content layer by direct URL. `/static/` refuses those and backup names now (§2.7, scenarios 29–33 and 42), but a public-named `.pem` or `.key` is still served: the backup list is best effort (#416) |
 
 ### 6.3 STRIDE Analysis
 
@@ -862,7 +869,7 @@ graph LR
 | DoS via stat storm | Limits on one lookup (§2.7); requests for posts and pages look up no file; rate limiting in a proxy | **Low**: one request costs a bounded number of system calls, but BlogFlow does not limit how many requests arrive |
 | Symlink escape | The walk refuses the link; `os.Root` refuses to leave the directory it holds (§2.7) | **Low**: an operator can still mount a directory that itself holds private files |
 | In-root symlink to `.git` | VCS metadata exclusion on every directory layer (§5.3), checked at every element before it is opened | **Low**: the rule is about names. A hard link to a `.git` file, or a renamed `.git`, is not recognized. Both need write access to the volume |
-| In-root symlink to a hidden file under `/static/` | `PublicSub` refuses a resolved path with a dot-prefixed element, except one Kubernetes atomic-writer timestamp directory (§2.7) | **Low** — a dotfile, a `.git` file, an editor swap file and a listing are unreachable, but a *public-named* file of any type is still served: `static/backup.sql`, `static/server.pem` and `static/id_rsa` are one URL away from disclosure, and only a file-type policy closes that (#416). A link to another public name in the layer is published on purpose (scenario 34) |
+| In-root symlink to a hidden file under `/static/` | `PublicSub` refuses a resolved path with a dot-prefixed element, except one Kubernetes atomic-writer timestamp directory (§2.7) | **Low** — a dotfile, a `.git` file, an editor swap file and a listing are unreachable, but a *public-named* file that is not on the backup list is still served: `static/server.pem`, `static/id_rsa` and `static/site.zip` are one URL away from disclosure. A link to another public name in the layer is published on purpose (scenario 34) |
 | Tree changes during a read | After each open, the name must still lead directly to the opened object; four attempts, then an error | **Low**: see "What remains open" below |
 | git-sync compromise | While BlogFlow runs, the content layer follows git-sync's link only from one checkout to another in the same place (§5.4). Pod security and RBAC limit what else git-sync can reach | **Accepted**: git-sync decides what the site publishes. It can write any file into its checkout, and it can choose the first target of the link (item 13 below) |
 
@@ -878,7 +885,9 @@ graph LR
 8. **The layer path itself.** Someone who can write to a parent of the layer directory can defeat the root check with two swaps in one operation.
 9. **Constant renaming.** A file that is replaced without pause can answer 500 until that stops.
 10. **Unconfined layers.** A plain `os.DirFS` passed to `NewOverlayFS` gets the requested-name rule only. BlogFlow does not do this.
-11. **Public names of any file type** are still served (#416).
+11. **Public names that are not on the backup list** are served (#416). So is a listed name
+    in another spelling that the file system accepts, as in item 6, for example `backup.ſql`
+    on a disk that ignores case.
 12. **A directory that is replaced during a read.** A name in it can look missing for a moment, and a lower layer then answers. If one does, that answer stays until the next content reload.
 13. **The first target of the link.** When BlogFlow starts, the content layer accepts the directory that the configured path leads to. Someone who can write to the volume can point the link at another directory and wait for a restart. Mount only what BlogFlow needs into its container.
 
@@ -1045,6 +1054,7 @@ graph LR
 | 4 | Where should the overlay FS package live: `internal/theme/overlayfs` or `internal/overlayfs`? | ✅ Resolved | internal/overlayfs (top-level internal package). Used by theme, content, and config — nesting under theme would create a false ownership signal. |
 | 5 | Should `NewFromPaths` validate that base directories exist at construction time, or defer to first access? | ✅ Resolved | Validate at construction. Fail fast with a clear error message if a configured path does not exist. Omitted (empty string) paths are fine. |
 | 6 | Should `embed.FS` path prefix stripping use `fs.Sub()` or a custom wrapper? | ✅ Resolved | Use `fs.Sub()` from Go stdlib. It handles prefix stripping correctly and returns a valid `fs.FS`. |
+| 7 | Should `/static/` restrict file types? | ✅ Resolved | A best-effort list of backup names is refused (§2.7). An allowlist was rejected because it breaks sites that publish other types, such as `.webp`, `.pdf` or `.woff`. (#416) |
 
 ---
 

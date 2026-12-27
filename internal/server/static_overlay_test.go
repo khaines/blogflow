@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -467,5 +468,93 @@ func TestStaticOverlay_UnreadableFiles(t *testing.T) {
 				t.Errorf("%s %s = %d, want %d", method, tc.path, rec.Code, tc.want)
 			}
 		}
+	}
+}
+
+// TestSecurityTxt: /.well-known/security.txt is static/security.txt, under the
+// rules of /static/, and without a file it answers like an unknown page.
+func TestSecurityTxt(t *testing.T) {
+	const body = "<!DOCTYPE html>Contact: mailto:sec@example.com\n"
+	tests := []struct {
+		name  string
+		build func(t *testing.T, root string)
+		want  int
+	}{
+		{
+			name: "file",
+			build: func(t *testing.T, root string) {
+				writeOverlayFile(t, filepath.Join(root, "static/security.txt"), body)
+				writeOverlayFile(t, filepath.Join(root, "static/other.txt"), body)
+			},
+			want: http.StatusOK,
+		},
+		{name: "missing", build: func(*testing.T, string) {}, want: http.StatusNotFound},
+		{
+			name: "link to a hidden file",
+			build: func(t *testing.T, root string) {
+				writeOverlayFile(t, filepath.Join(root, ".env"), "SECRET")
+				linkOverlayFile(t, "../.env", filepath.Join(root, "static/security.txt"))
+			},
+			want: http.StatusNotFound,
+		},
+		{
+			name: "directory",
+			build: func(t *testing.T, root string) {
+				writeOverlayFile(t, filepath.Join(root, "static/security.txt/a.txt"), "a")
+			},
+			want: http.StatusNotFound,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			content := t.TempDir()
+			tc.build(t, content)
+			checkFixtureLinks(t, content)
+			s := overlayStaticFixture{content: content}.server(t, false)
+
+			// One path and no other, for reading only.
+			if tc.want == http.StatusOK {
+				for target, want := range map[string]int{"GET /.well-known/other.txt": 404, "POST /.well-known/security.txt": 405} {
+					method, path, _ := strings.Cut(target, " ")
+					rec := httptest.NewRecorder()
+					s.httpServer.Handler.ServeHTTP(rec, httptest.NewRequest(method, path, nil))
+					if rec.Code != want {
+						t.Errorf("%s status = %d, want %d", target, rec.Code, want)
+					}
+				}
+			}
+
+			for _, method := range []string{http.MethodGet, http.MethodHead} {
+				rec := httptest.NewRecorder()
+				s.httpServer.Handler.ServeHTTP(rec, httptest.NewRequest(method, "/.well-known/security.txt", nil))
+				if rec.Code != tc.want {
+					t.Fatalf("%s status = %d, want %d (body %q)", method, rec.Code, tc.want, rec.Body.String())
+				}
+				if tc.want == http.StatusOK {
+					if got := rec.Header().Get("Content-Type"); got != "text/plain; charset=utf-8" {
+						t.Errorf("%s Content-Type = %q", method, got)
+					}
+					if got := rec.Header().Get("Cache-Control"); got != "" {
+						t.Errorf("%s Cache-Control = %q, want none", method, got)
+					}
+					if method == http.MethodGet && rec.Body.String() != body {
+						t.Errorf("body = %q, want %q", rec.Body.String(), body)
+					}
+					continue
+				}
+				unknown := httptest.NewRecorder()
+				s.httpServer.Handler.ServeHTTP(unknown, httptest.NewRequest(method, "/unknown", nil))
+				if rec.Body.String() != unknown.Body.String() {
+					t.Errorf("%s body = %q, want that of an unknown page %q", method, rec.Body.String(), unknown.Body.String())
+				}
+				got, want := rec.Header().Clone(), unknown.Header().Clone()
+				got.Del("X-Request-Id")
+				want.Del("X-Request-Id")
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("%s headers = %v, want those of an unknown page %v", method, got, want)
+				}
+			}
+		})
 	}
 }

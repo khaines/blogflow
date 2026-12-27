@@ -511,8 +511,9 @@ content/
 ### Referencing Images in Markdown
 
 Files under `static/` are served under the `/static/` URL prefix. Use that
-prefix when referencing images. Directories, and names that start with `.`,
-return 404 ([Static asset rules](deployment-guide.md#static-asset-rules)):
+prefix when referencing images. Directories, names that start with `.`, and backup files
+such as `*.bak` or `*.sql` return 404
+([Static asset rules](deployment-guide.md#static-asset-rules)):
 
 ```markdown
 ![Architecture diagram](/static/media/images/architecture-diagram.svg)
