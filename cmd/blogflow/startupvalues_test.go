@@ -104,3 +104,21 @@ func TestReloadHandler_StartupScopedPullerValues(t *testing.T) {
 		{"no repository", nil, one(func(c *config.Config) { depth(c); dirs("posts")(c) }), nil},
 	})
 }
+
+// The ops listener keeps its address. Another spelling of it is not a change. #421
+func TestReloadHandler_StartupScopedOpsHost(t *testing.T) {
+	const line = `level=WARN msg="server.ops_host change ignored until restart — the listeners are fixed at startup"`
+	host := func(h string) func(*config.Config) { return func(c *config.Config) { c.Server.OpsHost = h } }
+	one := func(f func(*config.Config)) []func(*config.Config) { return []func(*config.Config){f} }
+
+	runStartupRows(t, func(c *config.Config) { c.Server.OpsPort = 9090 }, []startupRow{
+		{"changed, three reloads", host("127.0.0.1"), []func(*config.Config){host("::1"), host("::1"), host("::1")}, []string{line + ` running_ops_host=127.0.0.1 config_ops_host=::1`}},
+		{"added", nil, one(host("127.0.0.1")), []string{line + ` running_ops_host="every address" config_ops_host=127.0.0.1`}},
+		{"removed", host("127.0.0.1"), one(nil), []string{line + ` running_ops_host=127.0.0.1 config_ops_host="every address"`}},
+		{"another spelling", host("::1"), one(host("0:0:0:0:0:0:0:1")), nil},
+		{"mapped", host("127.0.0.1"), one(host("::ffff:127.0.0.1")), nil},
+		{":: against none", nil, one(host("::")), nil},
+		{"removed with the port", host("127.0.0.1"), one(func(c *config.Config) { c.Server.OpsPort = 0 }), []string{lineOpsPort + ` running_ops_port=9090 config_ops_port=0`}},
+		{"added with the port", func(c *config.Config) { c.Server.OpsPort = 0 }, one(host("127.0.0.1")), []string{lineOpsPort + ` running_ops_port=0 config_ops_port=9090`}},
+	})
+}

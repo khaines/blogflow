@@ -32,6 +32,11 @@ server:
   # served unless metrics_public is true. The port has no authentication: let only your
   # scraper reach it.
   ops_port: 0
+  # The one IP address that the ops port listens on. Not set = every network interface.
+  # Needs ops_port. Do not use a loopback address in a container with its own network,
+  # or in Kubernetes.
+  # BlogFlow 0.6.0 and older do not start with this key. Restart BlogFlow after a change.
+  # ops_host: "127.0.0.1"
   # Serve /metrics on the main port, to everyone who can reach the site. Off by default.
   # BlogFlow v0.5.0 and older do not start with this key. Restart BlogFlow after a change.
   # metrics_public: false

@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -307,20 +308,20 @@ func isWordChar(c byte) bool {
 }
 
 // envMap maps BLOGFLOW_* env var names to setter functions.
-var envMap = map[string]func(*Config, string, *slog.Logger) error{
-	"BLOGFLOW_SITE_TITLE": func(c *Config, v string, _ *slog.Logger) error {
+var envMap = map[string]func(*Config, string) error{
+	"BLOGFLOW_SITE_TITLE": func(c *Config, v string) error {
 		c.Site.Title = v
 		return nil
 	},
-	"BLOGFLOW_SITE_DESCRIPTION": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_SITE_DESCRIPTION": func(c *Config, v string) error {
 		c.Site.Description = v
 		return nil
 	},
-	"BLOGFLOW_SITE_BASE_URL": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_SITE_BASE_URL": func(c *Config, v string) error {
 		c.Site.BaseURL = v
 		return nil
 	},
-	"BLOGFLOW_SERVER_PORT": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_SERVER_PORT": func(c *Config, v string) error {
 		n, err := strconv.Atoi(v)
 		if err != nil {
 			return fmt.Errorf("cannot parse env var BLOGFLOW_SERVER_PORT as int: %w", err)
@@ -328,7 +329,7 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 		c.Server.Port = n
 		return nil
 	},
-	"BLOGFLOW_SERVER_READ_TIMEOUT": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_SERVER_READ_TIMEOUT": func(c *Config, v string) error {
 		d, err := time.ParseDuration(v)
 		if err != nil {
 			return fmt.Errorf("cannot parse env var BLOGFLOW_SERVER_READ_TIMEOUT as duration: %w", err)
@@ -336,7 +337,7 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 		c.Server.ReadTimeout = d
 		return nil
 	},
-	"BLOGFLOW_SERVER_WRITE_TIMEOUT": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_SERVER_WRITE_TIMEOUT": func(c *Config, v string) error {
 		d, err := time.ParseDuration(v)
 		if err != nil {
 			return fmt.Errorf("cannot parse env var BLOGFLOW_SERVER_WRITE_TIMEOUT as duration: %w", err)
@@ -344,7 +345,7 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 		c.Server.WriteTimeout = d
 		return nil
 	},
-	"BLOGFLOW_SERVER_IDLE_TIMEOUT": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_SERVER_IDLE_TIMEOUT": func(c *Config, v string) error {
 		d, err := time.ParseDuration(v)
 		if err != nil {
 			return fmt.Errorf("cannot parse env var BLOGFLOW_SERVER_IDLE_TIMEOUT as duration: %w", err)
@@ -352,7 +353,7 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 		c.Server.IdleTimeout = d
 		return nil
 	},
-	"BLOGFLOW_CACHE_ENABLED": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_CACHE_ENABLED": func(c *Config, v string) error {
 		b, err := strconv.ParseBool(v)
 		if err != nil {
 			return fmt.Errorf("cannot parse env var BLOGFLOW_CACHE_ENABLED as bool: %w", err)
@@ -360,19 +361,19 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 		c.Cache.Enabled = b
 		return nil
 	},
-	"BLOGFLOW_SYNC_STRATEGY": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_SYNC_STRATEGY": func(c *Config, v string) error {
 		c.Sync.Strategy = v
 		return nil
 	},
-	"BLOGFLOW_SYNC_REPO": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_SYNC_REPO": func(c *Config, v string) error {
 		c.Sync.Repo = v
 		return nil
 	},
-	"BLOGFLOW_SYNC_BRANCH": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_SYNC_BRANCH": func(c *Config, v string) error {
 		c.Sync.Branch = v
 		return nil
 	},
-	"BLOGFLOW_SYNC_ALLOW_INSECURE_REPO": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_SYNC_ALLOW_INSECURE_REPO": func(c *Config, v string) error {
 		b, err := strconv.ParseBool(v)
 		if err != nil {
 			return fmt.Errorf("cannot parse env var BLOGFLOW_SYNC_ALLOW_INSECURE_REPO as bool: %w", err)
@@ -380,11 +381,11 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 		c.Sync.AllowInsecureRepo = b
 		return nil
 	},
-	"BLOGFLOW_WEBHOOK_SECRET": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_WEBHOOK_SECRET": func(c *Config, v string) error {
 		c.Sync.Webhook.Secret = v
 		return nil
 	},
-	"BLOGFLOW_SYNC_WEBHOOK_RATE_LIMIT": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_SYNC_WEBHOOK_RATE_LIMIT": func(c *Config, v string) error {
 		n, err := strconv.Atoi(v)
 		if err != nil {
 			return fmt.Errorf("cannot parse env var BLOGFLOW_SYNC_WEBHOOK_RATE_LIMIT as int: %w", err)
@@ -392,7 +393,7 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 		c.Sync.Webhook.RateLimit = n
 		return nil
 	},
-	"BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS": func(c *Config, v string) error {
 		if v == "" {
 			c.Sync.Webhook.AllowedIPs = nil
 			return nil
@@ -407,11 +408,11 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 		c.Sync.Webhook.AllowedIPs = ips
 		return nil
 	},
-	"BLOGFLOW_SYNC_POLL_INTERVAL": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_SYNC_POLL_INTERVAL": func(c *Config, v string) error {
 		c.Sync.PollInterval = v
 		return nil
 	},
-	"BLOGFLOW_SYNC_SPARSE_DIRS": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_SYNC_SPARSE_DIRS": func(c *Config, v string) error {
 		if v == "" {
 			c.Sync.SparseDirs = nil
 			return nil
@@ -426,7 +427,7 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 		c.Sync.SparseDirs = dirs
 		return nil
 	},
-	"BLOGFLOW_SYNC_CLONE_DEPTH": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_SYNC_CLONE_DEPTH": func(c *Config, v string) error {
 		n, err := strconv.Atoi(v)
 		if err != nil {
 			return fmt.Errorf("cannot parse env var BLOGFLOW_SYNC_CLONE_DEPTH as int: %w", err)
@@ -434,11 +435,11 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 		c.Sync.CloneDepth = n
 		return nil
 	},
-	"BLOGFLOW_FEED_TYPE": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_FEED_TYPE": func(c *Config, v string) error {
 		c.Feed.Type = v
 		return nil
 	},
-	"BLOGFLOW_SERVER_TLS_TERMINATED": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_SERVER_TLS_TERMINATED": func(c *Config, v string) error {
 		b, err := strconv.ParseBool(v)
 		if err != nil {
 			return fmt.Errorf("cannot parse env var BLOGFLOW_SERVER_TLS_TERMINATED as bool: %w", err)
@@ -446,7 +447,7 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 		c.Server.TLSTerminated = b
 		return nil
 	},
-	"BLOGFLOW_SERVER_HSTS_MAX_AGE": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_SERVER_HSTS_MAX_AGE": func(c *Config, v string) error {
 		n, err := strconv.Atoi(v)
 		if err != nil {
 			return fmt.Errorf("cannot parse env var BLOGFLOW_SERVER_HSTS_MAX_AGE as int: %w", err)
@@ -454,7 +455,7 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 		c.Server.HSTSMaxAge = n
 		return nil
 	},
-	"BLOGFLOW_SERVER_CSP_IMG_SRC": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_SERVER_CSP_IMG_SRC": func(c *Config, v string) error {
 		sources, err := splitCSPSources(v, "BLOGFLOW_SERVER_CSP_IMG_SRC")
 		if err != nil {
 			return err
@@ -462,7 +463,7 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 		c.Server.CSP.ImgSrc = sources
 		return nil
 	},
-	"BLOGFLOW_SERVER_CSP_FONT_SRC": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_SERVER_CSP_FONT_SRC": func(c *Config, v string) error {
 		sources, err := splitCSPSources(v, "BLOGFLOW_SERVER_CSP_FONT_SRC")
 		if err != nil {
 			return err
@@ -470,7 +471,7 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 		c.Server.CSP.FontSrc = sources
 		return nil
 	},
-	"BLOGFLOW_SERVER_CSP_STYLE_SRC": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_SERVER_CSP_STYLE_SRC": func(c *Config, v string) error {
 		sources, err := splitCSPSources(v, "BLOGFLOW_SERVER_CSP_STYLE_SRC")
 		if err != nil {
 			return err
@@ -478,7 +479,14 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 		c.Server.CSP.StyleSrc = sources
 		return nil
 	},
-	"BLOGFLOW_SERVER_OPS_PORT": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_SERVER_OPS_HOST": func(c *Config, v string) error {
+		if strings.TrimSpace(v) == "" {
+			return errors.New("env var BLOGFLOW_SERVER_OPS_HOST is set but has no address. Remove it to use server.ops_host from site.yaml, or give it a value. If you remove it and BlogFlow finds no server.ops_host in site.yaml, the ops port is open on every address")
+		}
+		c.Server.OpsHost = v
+		return nil
+	},
+	"BLOGFLOW_SERVER_OPS_PORT": func(c *Config, v string) error {
 		n, err := strconv.Atoi(v)
 		if err != nil {
 			return fmt.Errorf("cannot parse env var BLOGFLOW_SERVER_OPS_PORT as int: %w", err)
@@ -486,7 +494,7 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 		c.Server.OpsPort = n
 		return nil
 	},
-	"BLOGFLOW_SERVER_METRICS_PORT": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_SERVER_METRICS_PORT": func(c *Config, v string) error {
 		n, err := strconv.Atoi(v)
 		if err != nil {
 			return fmt.Errorf("cannot parse env var BLOGFLOW_SERVER_METRICS_PORT as int: %w", err)
@@ -494,7 +502,7 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 		c.Server.MetricsPort = n
 		return nil
 	},
-	"BLOGFLOW_SERVER_PRIVATE_HEALTH": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_SERVER_PRIVATE_HEALTH": func(c *Config, v string) error {
 		b, err := strconv.ParseBool(v)
 		if err != nil {
 			return fmt.Errorf("cannot parse env var BLOGFLOW_SERVER_PRIVATE_HEALTH as bool: %w", err)
@@ -502,7 +510,7 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 		c.Server.PrivateHealth = b
 		return nil
 	},
-	"BLOGFLOW_SERVER_METRICS_PUBLIC": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_SERVER_METRICS_PUBLIC": func(c *Config, v string) error {
 		b, err := strconv.ParseBool(v)
 		if err != nil {
 			return fmt.Errorf("cannot parse env var BLOGFLOW_SERVER_METRICS_PUBLIC as bool: %w", err)
@@ -510,15 +518,15 @@ var envMap = map[string]func(*Config, string, *slog.Logger) error{
 		c.Server.MetricsPublic = b
 		return nil
 	},
-	"BLOGFLOW_SITE_HOMEPAGE": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_SITE_HOMEPAGE": func(c *Config, v string) error {
 		c.Site.Homepage = v
 		return nil
 	},
-	"BLOGFLOW_CONTENT_POSTS_DIR": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_CONTENT_POSTS_DIR": func(c *Config, v string) error {
 		c.Content.PostsDir = v
 		return nil
 	},
-	"BLOGFLOW_CONTENT_PAGES_DIR": func(c *Config, v string, _ *slog.Logger) error {
+	"BLOGFLOW_CONTENT_PAGES_DIR": func(c *Config, v string) error {
 		c.Content.PagesDir = v
 		return nil
 	},
@@ -570,7 +578,7 @@ func applyEnvOverrides(cfg *Config, log *slog.Logger) (applied, ignored []string
 			ignored = append(ignored, name)
 			continue
 		}
-		if err := setter(cfg, v, log); err != nil {
+		if err := setter(cfg, v); err != nil {
 			return nil, nil, err
 		}
 		applied = append(applied, name)
@@ -675,6 +683,25 @@ func Validate(cfg *Config) error {
 			Value:   cfg.Server.MetricsPort,
 			Message: "conflicts with server.ops_port; set only one (metrics_port is a deprecated alias for ops_port)",
 		})
+	}
+
+	if host := cfg.Server.OpsHost; host != "" {
+		if opsPort == 0 {
+			errs = append(errs, FieldError{
+				Field:   "server.ops_host",
+				Value:   host,
+				Message: "requires server.ops_port (or the deprecated server.metrics_port) to be set",
+			})
+		}
+		// Go ignores the zone of a wildcard address and listens on every
+		// address, so a zone is accepted only where it chooses an interface.
+		if a, err := netip.ParseAddr(host); err != nil || (a.Zone() != "" && !a.IsLinkLocalUnicast()) {
+			errs = append(errs, FieldError{
+				Field:   "server.ops_host",
+				Value:   host,
+				Message: "must be an IP address such as 127.0.0.1 or ::1, without brackets or a port; a hostname is not accepted, and a zone such as %eth0 only with a link-local address (fe80::/10)",
+			})
+		}
 	}
 
 	// Server.MetricsPublic is an exposure control without structural constraints:

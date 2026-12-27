@@ -10,8 +10,10 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"path"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -96,7 +98,7 @@ func New(cfg *config.Config, logger *slog.Logger) *Server {
 		opsMux.HandleFunc("GET /readyz", s.readyHandler)
 		opsMux.HandleFunc("GET /readyz/content", s.contentReadyHandler)
 		s.opsServer = &http.Server{
-			Addr:              fmt.Sprintf(":%d", opsPort),
+			Addr:              net.JoinHostPort(cfg.Server.OpsBindHost(), strconv.Itoa(opsPort)),
 			Handler:           s.middleware(opsMux),
 			ReadTimeout:       cfg.Server.ReadTimeout,
 			ReadHeaderTimeout: 5 * time.Second,
@@ -382,7 +384,12 @@ func (s *Server) StartOps() error {
 		return nil
 	}
 	addr := s.opsServer.Addr
-	ln, err := net.Listen("tcp", addr)
+	// With "tcp", Go listens on IPv6 too for 0.0.0.0; an IPv4 address means IPv4.
+	network := "tcp"
+	if a, err := netip.ParseAddr(s.config.Server.OpsBindHost()); err == nil && a.Is4() {
+		network = "tcp4"
+	}
+	ln, err := net.Listen(network, addr)
 	if err != nil {
 		return fmt.Errorf("ops server: %w", err)
 	}
