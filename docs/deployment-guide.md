@@ -836,14 +836,15 @@ local repository state that a fresh clone actually repairs:
 * a local repository that has lost its remote configuration (`.git/config`);
 * local refs or objects that the fetch itself cannot read.
 
-Everything else is reported and left alone: transport, DNS and authentication
-failures, a remote that is down, a `sync.branch` that does not exist on the
-remote (the error text says "check `sync.branch`"), and any failure after the
-fetch (a worktree or reset error). Those leave the checkout serving its current
-content, which means content deleted upstream keeps being served until a sync
-succeeds. A **corrupt or missing object store is not repaired by a re-clone**:
-the next successful fetch re-downloads the objects and the worktree is hard-reset
-from the remote.
+Everything else is reported, and the checkout stays in place. This includes transport,
+DNS and authentication failures, a remote that is down, a `sync.branch` that does not exist
+on the remote (the error text says "check `sync.branch`"), and any failure after the fetch,
+such as a full disk. Content deleted upstream then stays online until a sync succeeds. A
+**corrupt or missing object store is not repaired by a re-clone** either. The next fetch can
+download missing objects again. If the error comes back, use the procedure under
+[Recovering from an interrupted re-clone](#recovering-from-an-interrupted-re-clone).
+[BlogFlow overwrites the content directory](#blogflow-overwrites-the-content-directory) says
+what a sync does to your files.
 
 The replacement checkout is built in a staging directory inside the content
 volume and swapped in per top-level name. The previous checkout stays in place
@@ -876,6 +877,31 @@ One residual to know about: a swap that fails and is rolled back returns an
 error, so no content reload runs for it. A page that was cached as "missing"
 during that window keeps resolving to the embedded defaults until the next sync
 that changes content, or a restart. Restarting the pod is the quickest fix.
+
+#### BlogFlow overwrites the content directory
+
+If `sync.repo` is set, BlogFlow resets the content directory to the newest commit of
+`sync.branch`:
+
+* at the first successful fetch after every start;
+* at every new commit that BlogFlow fetches (with `watch` or `sidecar`, it fetches only at
+  its start);
+* at the next successful fetch after a failed update.
+
+This repairs a checkout that a kill, a crash or a full disk left half-updated. It also
+undoes your own edits and deletes files that are not in the repository or are outside
+`sync.sparse_dirs`, even if `.gitignore` lists them. BlogFlow does not check out submodules,
+and it also deletes files inside their directories. Do not use a clone that you work in as
+the content directory. Between the resets, BlogFlow does not check the files.
+
+To remove a post, delete it in the repository. If you delete only the file in the content
+directory, BlogFlow brings it back at the next reset.
+
+While pulls fail, the old content stays online, **including posts that you have removed in
+the repository**, and the log contains `pull failed`. If a kill, a crash or a full disk
+interrupted an update, the site can show a mix of old and new content. Correct the cause.
+With `poll`, BlogFlow then tries again by itself. With `webhook`, push again, redeliver, or
+restart BlogFlow. With `watch` or `sidecar`, restart it.
 
 #### Recovering from an interrupted re-clone
 
@@ -931,7 +957,8 @@ procedure that is safe in every state:
 | A warning names a `.blogflow-*` directory that is not in the content repo | Leftover engine state from a crash inside a removal | Never served. The procedure above reclaims it when convenient; nothing is wrong with the running site |
 | `.blogflow-*` directories keep coming back | Re-clone fails repeatedly (remote down, auth, `ENOSPC`) | Fix the underlying sync failure; check the `gitops.reclone` span and the log lines named above |
 | The repo itself contains `.blogflow-*` paths | Content repos must not commit reserved paths; they are hidden and left alone, and the sync continues | Remove them upstream if they are unexpected. Nothing is served from them |
-| Sync errors mention `check sync.branch` | The configured branch is not in the fetched repository | Correct `sync.branch`, then let the next sync pull; no volume work needed |
+| Sync errors mention `check sync.branch` | The branch in `sync.branch` does not exist on the remote. An existing site keeps its current content and gets no updates | Correct `sync.branch` and restart BlogFlow; no volume work needed |
+| Sync errors contain `gitops: reset` | BlogFlow fetched the content but could not update the content directory. The site can show a mix of old and new content | Correct the cause at the end of the error, then restart BlogFlow. `no space left on device`: free space on the disk or enlarge the volume. `permission denied`: give BlogFlow's user (65532 in the container image) access to the path in the error. If that path is `lost+found`, use a subdirectory of the volume as the content directory. `invalid path` or `directory not found`: a file or directory name is not allowed, such as `.GIT` or `aux.md`. If it is in the repository, rename it there and push. If it is only in the content directory, delete it there and restart BlogFlow. Do not empty the volume: if the name is in the repository, a new clone fails too. For any other cause, or if the error comes back, use the procedure above |
 | Auth failures after changing `sync.repo` | Credentials stored only in `.git/config` are not forwarded to the new URL (the "sync.repo no longer matches" warning says so) | Configure `BLOGFLOW_GIT_TOKEN` for an `https://` URL, or an [SSH key](#ssh-key-requirements) for an SSH address; deleting the content directory is the last resort |
 | Webhook pod shows no new content after a push | Either the pull failed (the delivery was still acked) or `--content` is unset so pulled content is not served | Check the `webhook sync:` log lines and `blogflow_sync_pull_total{trigger="webhook"}`; if the log says `--content is not set`, add `--content` to the args |
 | Poll deployment never picks up changes | `--content` is unset, so the poll strategy logs an ERROR and does not pull at all (the checkout would land outside the served overlay) | Add `--content` to the container args; the startup log says which arm was taken |
@@ -967,9 +994,14 @@ a true erasure, rewrite history upstream, then use this procedure so the next
 sync does a fresh clone from the rewritten history, and handle snapshots and
 backups separately.
 
-Manual switch of remote or branch follows the same procedure: copy the content
-directory aside, delete it, and let the next sync clone from the corrected
-`sync.repo` or `sync.branch`.
+To switch to another branch, change `sync.branch` and, with the webhook strategy, also
+`sync.webhook.branch_filter`. Then restart BlogFlow. The content volume can stay as it is.
+Exception: if one branch name continues the other after a `/`, such as `foo` and `foo/bar`,
+use the procedure above.
+
+v0.6.0 and older keep serving the old branch after such a change: use the procedure above
+there. If a newer version still shows the old branch or the old repository after the restart,
+first correct any sync error in the log. If that does not help, use the procedure above.
 
 ### Authentication setup
 
@@ -1076,9 +1108,16 @@ applies `secret.yaml`, the file must contain your real webhook secret: see [Secr
 The changed Deployment starts a new pod. Check its log, because the pod can become ready although
 BlogFlow cannot pull. The log must contain `repository cloned successfully` or `repository
 already up to date`. If it contains an error, look for it in the table under [SSH key
-requirements](#ssh-key-requirements). If the pod restarts and its log contains `cloning
-repository` but neither of these lines, or if the error contains `did not finish within its time
-limit`, the Git server has probably not answered: check that egress to TCP 22 is allowed.
+requirements](#ssh-key-requirements). If the error contains `did not finish within its time
+limit`, the Git server has probably not answered: check that egress to TCP 22 is allowed. If the
+pod restarts before either line appears, run `kubectl describe pod`. If it shows `OOMKilled`, see
+[Memory limit](#memory-limit). Otherwise read the log from before the restart
+(`kubectl logs --previous`). If it ends without an error, the startup probe has probably ended
+BlogFlow. Check that `startupProbe` in your Deployment allows at least 4 minutes
+(`failureThreshold: 120` with `periodSeconds: 2`): older manifests allow only 1 minute. BlogFlow
+waits at most 2 minutes for the Git server and then logs an error, so with 4 minutes you see that
+error if the server does not answer. If the pod still restarts without an error, BlogFlow needs
+more time to unpack and write the content: raise `failureThreshold` further.
 
 **Option C: No auth (public repos)**
 
@@ -1518,7 +1557,7 @@ shows only the built-in pages, so check these lines:
   repository, and look for `skipping file`.
 - **A `content bootstrap` line with `level=ERROR`:** the `error` in that line names the cause.
   After `clone failed`, the site shows only the built-in pages. After `pull failed`, it shows
-  the content of the last successful pull.
+  the content that is already on the volume.
 - **No `content bootstrap` line:** BlogFlow did not start, and the last line says why, or it
   found no `sync.repo`. Check that `./config/site.yaml` exists and sets it.
 

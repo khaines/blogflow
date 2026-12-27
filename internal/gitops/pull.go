@@ -19,10 +19,12 @@ import (
 	"syscall"
 
 	"github.com/go-git/go-git/v5"
+	gitconfig "github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/go-git/go-git/v5/plumbing/transport/http"
 	"github.com/go-git/go-git/v5/plumbing/transport/ssh"
+	"github.com/go-git/go-git/v5/storage/filesystem/dotgit"
 	"github.com/khaines/blogflow/internal/config"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -42,6 +44,14 @@ type Puller struct {
 	// place. Deployments must therefore run exactly one pulling writer per
 	// content volume; see docs/deployment-guide.md.
 	mu sync.Mutex
+
+	// synced is what the last reset or clone made. A sync empties it and puts it
+	// back if the fetch failed or left the commit as it was; a failed update, a
+	// panic or a new process leaves it empty, which means "reset". Guarded by mu.
+	synced syncedState
+
+	branchSaveWarn   sync.Once // warn once when the branch cannot be saved
+	indexRebuildWarn sync.Once // warn once about an unreadable index
 
 	// remoteOverrideWarned deduplicates the "sync.repo changed" warning per URL
 	// pair. Guarded by mu.
@@ -110,7 +120,10 @@ func NewPuller(authCfg *AuthConfig, logger *slog.Logger, opts ...PullerOption) (
 }
 
 // CloneOrPull clones a repo to destPath if it doesn't exist, or pulls if it does.
-// Returns true if content changed, false if already up-to-date.
+// It returns true whenever it cloned or reset. At the first successful pull of a
+// Puller, at the first one after it failed to update the checkout, and at each new
+// commit that it fetches, it makes the checkout match the fetched commit of
+// branch, limited to SparseDirs. Other pulls do not check the files.
 //
 // The configured repoURL is always the source of the content: when it differs
 // from the URL persisted in .git/config (a repository that was moved, renamed or
@@ -173,6 +186,17 @@ func (p *Puller) CloneOrPull(ctx context.Context, repoURL, branch, destPath stri
 		p.SparseDirs = cleaned
 	}
 
+	// An unchecked "*" would make the refspec fetch every branch, drafts included.
+	if refErr := plumbing.NewBranchReferenceName(branch).Validate(); refErr != nil {
+		err := fmt.Errorf("gitops: %q is not a branch name (check sync.branch): %w", branch, refErr)
+		span.SetStatus(codes.Error, err.Error())
+		span.RecordError(err)
+		return false, err
+	}
+
+	last := p.synced
+	p.synced = syncedState{}
+
 	// Reclaim scaffolding left by an interrupted re-clone before deciding
 	// clone-vs-pull: a swap installs the new .git last, so the decision to pull
 	// depends on a checkout that may currently be parked in a holding dir.
@@ -193,7 +217,7 @@ func (p *Puller) CloneOrPull(ctx context.Context, repoURL, branch, destPath stri
 
 	if _, err := os.Stat(filepath.Join(destPath, ".git")); err == nil {
 		span.SetAttributes(attribute.String("gitops.operation", "pull"))
-		changed, pullErr := p.pull(ctx, repoURL, branch, destPath)
+		changed, pullErr := p.pull(ctx, repoURL, branch, destPath, last)
 		if pullErr == nil {
 			return changed, nil
 		}
@@ -207,6 +231,10 @@ func (p *Puller) CloneOrPull(ctx context.Context, repoURL, branch, destPath stri
 		if !pullFailureNeedsReclone(pullErr) {
 			// Every unrepairable failure reports the same thing to the caller:
 			// the checkout was kept and is still being served.
+			// A failed fetch wrote no file: what was trusted still is.
+			if !errors.Is(pullErr, errAfterFetch) {
+				p.synced = last
+			}
 			keepErr := newKeepCheckoutError(destPath, pullErr)
 			span.SetAttributes(attribute.Bool("gitops.checkout_kept", true))
 			span.SetStatus(codes.Error, keepErr.Error())
@@ -223,12 +251,18 @@ func (p *Puller) CloneOrPull(ctx context.Context, repoURL, branch, destPath stri
 			span.RecordError(recloneErr)
 			return false, recloneErr
 		}
+		_ = p.markSynced(span, destPath, branch, false) // no error without a reset
 		return true, nil
 	}
 
 	span.SetAttributes(attribute.String("gitops.operation", "clone"))
-	cloneErr := redactError(p.clone(ctx, repoURL, branch, destPath))
-	if cloneErr != nil {
+	had, _ := os.ReadDir(destPath) // an error means that there is nothing to keep
+	cloneErr := p.clone(ctx, repoURL, branch, destPath)
+	if cloneErr == nil {
+		// A sparse clone ends in a reset already.
+		cloneErr = p.markSynced(span, destPath, branch, len(had) > 0 && len(p.SparseDirs) == 0)
+	}
+	if cloneErr = redactError(cloneErr); cloneErr != nil {
 		span.SetStatus(codes.Error, cloneErr.Error())
 		span.RecordError(cloneErr)
 	}
@@ -674,15 +708,14 @@ func (p *Puller) clone(ctx context.Context, repoURL, branch, destPath string) (r
 	}
 
 	if sparse {
-		wt, wtErr := repo.Worktree()
-		if wtErr != nil {
-			return fmt.Errorf("gitops: worktree after clone %s: %w", SanitizeURL(repoURL), wtErr)
+		// The reset of a pull, not a checkout: go-git writes "posts-old" for
+		// "posts" too, and the reset removes it also when it fails.
+		ref, err := repo.Reference(plumbing.NewRemoteReferenceName("origin", branch), true)
+		if err == nil {
+			err = p.resetCheckout(span, repo, destPath, branch, ref.Hash())
 		}
-		if coErr := wt.Checkout(&git.CheckoutOptions{
-			Branch:                    plumbing.NewBranchReferenceName(branch),
-			SparseCheckoutDirectories: p.SparseDirs,
-		}); coErr != nil {
-			return fmt.Errorf("gitops: sparse checkout %s: %w", SanitizeURL(repoURL), coErr)
+		if err != nil {
+			return fmt.Errorf("gitops: reset %s: %w", destPath, err)
 		}
 		p.logger.Info("sparse checkout applied", "dirs", p.SparseDirs)
 	}
@@ -691,7 +724,7 @@ func (p *Puller) clone(ctx context.Context, repoURL, branch, destPath string) (r
 	return nil
 }
 
-func (p *Puller) pull(ctx context.Context, repoURL, branch, destPath string) (_ bool, retErr error) {
+func (p *Puller) pull(ctx context.Context, repoURL, branch, destPath string, last syncedState) (_ bool, retErr error) {
 	tracer := otel.Tracer("github.com/khaines/blogflow/gitops")
 	ctx, span := tracer.Start(ctx, "gitops.pull")
 	defer func() {
@@ -777,14 +810,15 @@ func (p *Puller) pull(ctx context.Context, repoURL, branch, destPath string) (_ 
 		Tags:         git.NoTags,
 		Force:        true,
 		ProxyOptions: proxyOpts,
+		// Named each time: the saved refspec is that of the branch cloned.
+		RefSpecs: []gitconfig.RefSpec{fetchRefSpec(branch)},
 	})
 
 	switch {
-	case fetchErr == nil:
-		// New objects fetched — fast-forward worktree below.
-	case errors.Is(fetchErr, git.NoErrAlreadyUpToDate):
-		p.logger.Debug("already up to date", "dest", destPath)
-		return false, nil
+	case fetchErr == nil, errors.Is(fetchErr, git.NoErrAlreadyUpToDate):
+		// Whether the checkout needs a reset is decided below, not by the fetch.
+	case errors.Is(fetchErr, git.NoMatchingRefSpecError{}):
+		return false, fmt.Errorf("gitops: remote branch %q not found (check sync.branch): %w", branch, fetchErr)
 	default:
 		// A fetch only fails because of the local checkout (unreadable refs or
 		// objects, a lost remote configuration) in a few cases; the classification
@@ -809,41 +843,26 @@ func (p *Puller) pull(ctx context.Context, repoURL, branch, destPath string) (_ 
 			branch, destPath, afterFetch(err))
 	}
 
-	wt, err := repo.Worktree()
-	if err != nil {
-		return false, fmt.Errorf("gitops: worktree %s: %w", destPath, afterFetch(err))
+	current := syncedState{dest: destPath, branch: branch, hash: remoteRef.Hash()}
+	if current == last {
+		p.synced = current
+		p.logger.Debug("already up to date", "dest", destPath)
+		return false, nil
 	}
 
-	if err := wt.Reset(&git.ResetOptions{
-		Commit: remoteRef.Hash(),
-		Mode:   git.HardReset,
-	}); err != nil {
+	// No context check from the fetch on: a reset cannot be stopped halfway.
+	if err := p.resetCheckout(span, repo, destPath, branch, current.hash); err != nil {
 		return false, fmt.Errorf("gitops: reset %s: %w", destPath, afterFetch(err))
 	}
+	span.SetAttributes(attribute.Bool("gitops.changed", true))
 
-	headAfter, err := repo.Head()
-	if err != nil {
-		return false, fmt.Errorf("gitops: head after pull %s: %w", destPath, afterFetch(err))
-	}
-
-	changed := headBefore.Hash() != headAfter.Hash()
-	span.SetAttributes(attribute.Bool("gitops.changed", changed))
-
-	// Re-apply sparse checkout after pull — PullContext checks out all files,
-	// so we remove entries outside the sparse set.
-	if changed && len(p.SparseDirs) > 0 {
-		if cleanErr := p.cleanNonSparsePaths(destPath); cleanErr != nil {
-			return false, fmt.Errorf("gitops: sparse cleanup after pull %s: %w", destPath, cleanErr)
-		}
+	if len(p.SparseDirs) > 0 {
 		p.logger.Info("sparse checkout re-applied after pull", "dirs", p.SparseDirs)
 	}
-
-	if changed {
+	if headBefore.Hash() != current.hash {
 		p.logger.Info("pull complete — content updated", "dest", destPath)
-	} else {
-		p.logger.Debug("already up to date", "dest", destPath)
 	}
-	return changed, nil
+	return true, nil
 }
 
 // Prefixes for the directories a re-clone creates inside destPath. They live in
@@ -1151,6 +1170,7 @@ func pullFailureNeedsReclone(err error) bool {
 		return false
 	case errors.Is(err, errLocalRepoUnusable), // .git unopenable or HEAD unreadable
 		errors.Is(err, plumbing.ErrReferenceNotFound), // local refs unreadable
+		errors.Is(err, dotgit.ErrEmptyRefFile),        // a ref file cut to nothing
 		errors.Is(err, git.ErrRemoteNotFound),         // .git/config lost its remote
 		errors.Is(err, git.ErrRepositoryNotExists),    // .git no longer a repository
 		errors.Is(err, plumbing.ErrObjectNotFound):    // defensive; not observed on go-git 5.19.3
@@ -1863,33 +1883,4 @@ func isScaffoldingName(name string) bool {
 func hasRealDir(path string) bool {
 	info, err := os.Lstat(path)
 	return err == nil && info.IsDir()
-}
-
-// cleanNonSparsePaths removes top-level files and directories from destPath
-// that are not in the configured SparseDirs set. The .git directory is always
-// preserved. Nested sparse dirs (e.g. "posts/drafts") are handled by
-// extracting the top-level component for the allow-list.
-func (p *Puller) cleanNonSparsePaths(destPath string) error {
-	allowed := make(map[string]bool, len(p.SparseDirs))
-	for _, d := range p.SparseDirs {
-		// Extract top-level component so "posts/drafts" preserves "posts".
-		top := strings.SplitN(d, "/", 2)[0]
-		allowed[top] = true
-	}
-
-	entries, err := os.ReadDir(destPath)
-	if err != nil {
-		return fmt.Errorf("read dir %s: %w", destPath, err)
-	}
-
-	for _, e := range entries {
-		name := e.Name()
-		if name == ".git" || allowed[name] {
-			continue
-		}
-		if err := vfs.removeAll(filepath.Join(destPath, name)); err != nil {
-			return fmt.Errorf("remove %s: %w", name, err)
-		}
-	}
-	return nil
 }

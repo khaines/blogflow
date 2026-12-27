@@ -80,7 +80,9 @@ func bootstrapContent(cfg *config.Config, contentPath string, logger *slog.Logge
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	changed, err := p.CloneOrPull(ctx, repoURL, branch, dest)
+	// Read before the call: CloneOrPull reports a reset as a change, at every start.
+	_, noCheckout := os.Stat(filepath.Join(dest, ".git"))
+	_, err = p.CloneOrPull(ctx, repoURL, branch, dest)
 	if err != nil {
 		// The two outcomes this reports are opposite, so say which one happened:
 		// a failed pull keeps the previous checkout (and the site keeps serving
@@ -95,7 +97,7 @@ func bootstrapContent(cfg *config.Config, contentPath string, logger *slog.Logge
 		return p, branch, dest, nil
 	}
 
-	if changed {
+	if noCheckout != nil {
 		logger.Info("content bootstrap: repository cloned successfully", "repo", safeRepoURL(repoURL), "branch", branch)
 	} else {
 		logger.Info("content bootstrap: repository already up to date", "repo", safeRepoURL(repoURL), "branch", branch)

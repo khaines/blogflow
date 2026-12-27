@@ -125,7 +125,15 @@ with `sync.strategy: webhook`, and there, after startup, only the process that r
 **G17.** The strategy, the webhook settings, `sync.repo` and `sync.branch` are read at
 startup. A reload does not apply a change to them: the running value stays in force until
 a restart. [`configuration-system.md`](./configuration-system.md) §2.6 says which changes
-log a WARN.
+log a WARN. After a restart, a changed `sync.branch` takes effect with the first successful
+pull. Until then the old branch stays online.
+
+**G21.** At the first successful pull of each process, at the first one after BlogFlow failed
+to update the checkout, and at each new commit that it fetches, BlogFlow makes the checkout
+match the fetched commit of `sync.branch`, limited to `sync.sparse_dirs`. It undoes changes
+made by hand and deletes files that do not belong to that commit. A `.git` directory below the
+top level and `.blogflow-*` entries at the top level can stay; BlogFlow never serves them.
+Other pulls do not check the files, so BlogFlow does not notice changes to them.
 
 ## 3 · Functional Test Scenarios
 
@@ -148,6 +156,8 @@ part of one, that has no row here is not claimed to be tested;
 | G16: the webhook wiring only | `TestBuildSyncStrategy_WebhookWiring` |
 | G17: the strategy and webhook WARNs only | `TestReloadHandler_StartupScopedWebhookValues` |
 | G18: a connection with the right host key, and none with an unknown or a different one, before any login; not that no setting turns the check off | `TestCloneOrPull_SSHHostKey` |
+| G17: after a restart, a changed `sync.branch` takes effect with the first successful pull | `TestPull_FollowsBranch` |
+| G21: a new process repairs a cut-off checkout; when a quiet pull resets; a failed cleanup is retried; the files match the commit and `sync.sparse_dirs` | `TestPull_RepairsCheckoutAtStart`, `TestPull_TrustsOnlyACompleteSync`, `TestPull_FailedCleanupIsRetried`, `TestResetCheckout_SparseFuzz`, `TestCloneOrPull_SparseCloneHoldsOnlyTheSet`, `TestPull_MissingObjectsChangeNothing`, `TestCloneOrPull_CloneOverFiles`, `TestPull_TypeChanges`, `TestClone_SparseResetFails` |
 
 ## 4 · Performance
 
@@ -198,10 +208,9 @@ remote's host key. No setting turns this check off.
 |---|---|---|
 | Unpacking ignores the limit | A pull can take longer than the limit | [#397](https://github.com/khaines/blogflow/issues/397) |
 | `branch_filter` differs from `sync.branch` | 202 with the ref, and `outcome="branch_skipped"` | [#457](https://github.com/khaines/blogflow/issues/457) |
-| `sync.branch` changed on an existing checkout | The new branch is not checked out | [#379](https://github.com/khaines/blogflow/issues/379) |
-| A reset that failed, or that BlogFlow's exit during a shutdown cut off, is not retried | The checkout can stay partly updated, also after a restart, until a new commit. That usually repairs it. If a webhook or poll pull still runs at the exit, a WARN says so (`webhook_pull_abandoned`, `poll_pull_abandoned`) | [#375](https://github.com/khaines/blogflow/issues/375) |
+| After a kill or a crash during an update, the checkout stays half-updated while the fetch fails | `pull failed` in the log; the site can show removed posts | Accepted: see the guide, [BlogFlow overwrites the content directory](../../deployment-guide.md#blogflow-overwrites-the-content-directory) |
 | A failed poll rescan is not published | One ERROR, `poll content reload failed`, not repeated until another commit arrives | [#384](https://github.com/khaines/blogflow/issues/384) |
-| With the webhook strategy and a puller, a removed post stays online if the pull or the rescan fails, until a later rescan publishes the removal | `pull_failed` or `reload_failed`; the provider shows 200 | [#442](https://github.com/khaines/blogflow/issues/442) |
+| With the webhook strategy and a puller, a removed post stays online if the startup pull, a later pull or the rescan fails, until a later rescan publishes the removal | `content bootstrap: pull failed` at a start, otherwise `pull_failed` or `reload_failed`; the provider shows 200 | [#442](https://github.com/khaines/blogflow/issues/442) |
 | No freshness signal | Nothing reports how old the content is | [#458](https://github.com/khaines/blogflow/issues/458) |
 | Several webhook replicas: only the one that receives a delivery pulls | The other replicas serve stale content | [#381](https://github.com/khaines/blogflow/issues/381) |
 | The chart's webhook setup does not pull | 404 on the webhook path | [#383](https://github.com/khaines/blogflow/issues/383) |
@@ -214,6 +223,9 @@ The server's access log still records every request to the webhook path, with it
 IP, also past a budget; what the log holds and for how long is the guide's
 [Visitor data in logs and traces](../../deployment-guide.md#visitor-data-in-logs-and-traces).
 No line carries the secret or the signature.
+
+If a webhook or poll pull still runs when BlogFlow exits, a WARN says so
+(`webhook_pull_abandoned`, `poll_pull_abandoned`). The next successful pull completes it.
 
 ### 7.2 Metrics
 
