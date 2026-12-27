@@ -402,7 +402,7 @@ log:
 | `sidecar sync: cannot follow the link` with `reason="link does not lead to a git-sync checkout in the same place as at startup"` | Something other than git-sync changed the link, or the git-sync settings changed | Check where the link leads. If that is correct, restart BlogFlow: when it starts, it accepts the directory that the link leads to. If it is not correct, do not restart BlogFlow, because a restart accepts that directory too. Find out what changed the link first |
 | `sidecar sync: cannot follow the link` with `reason="permission denied"` | BlogFlow may not read the new directory | Give UID 65532 permission to read and to enter it |
 | `sidecar sync: content reload failed` | A file in the new commit stops the update, for example because two posts have the same slug | Correct the file that `err` names, and push again. If `err` contains `disappeared during the scan`, wait: BlogFlow tries again about every 30 seconds, and logs `sidecar sync: working again, content updated` when it succeeds. If it does not succeed, check the content volume |
-| `theme reload failed` | `templates/base.html` or a file in `templates/partials/` has an error, or a template cannot be read. The new posts are online with all the old templates | Correct the file that `error` names, and push again. Do not restart BlogFlow before that, because it does not start with this error |
+| `theme reload failed` | `templates/base.html` or a file in `templates/partials/` has an error, a template cannot be read, or BlogFlow cannot follow a link under `templates/`. The new posts are online with all the old templates | Correct the file that `error` names, and push again. Do not restart BlogFlow before that, because it does not start with this error |
 | `page template failed to parse` | Another template in the new commit, such as `post.html` or `list.html`, has an error. The new posts are online, but every page that uses this template answers 500 | Correct the file that `template` names, and push again |
 
 BlogFlow repeats the first four lines once an hour while the problem lasts. The last two
@@ -2635,8 +2635,9 @@ file is hidden if its name, or the name of a directory above it, starts with `.`
 Every refused request gets the same 404 as a missing file. A link to any other file in
 the same directory tree is followed, so that file is public. A link to a directory
 publishes every file below it that is not hidden and not a backup file, so `static/r -> ..`
-also publishes drafts, and `site.yaml` if it is there. Files mounted from a Kubernetes
-ConfigMap or Secret work as usual, although Kubernetes links them through hidden
+also publishes drafts, and `site.yaml` if it is there. BlogFlow follows these links on
+purpose, so that a link such as `static/media -> ../media` works. Files mounted from a
+Kubernetes ConfigMap or Secret work as usual, although Kubernetes links them through hidden
 directories.
 
 A backup file is a file whose name ends in `~`, `.sql`, `.bak`, `.dump`, `.old`, `.orig`,
@@ -2655,14 +2656,24 @@ refuses every other absolute link, a link into `.git`, and a link that leaves it
 directory, even if its target does not exist or is back inside, such as
 `static/logo.svg -> ../../content/images/logo.svg`. Under `static/`, a refused link and
 every address below it return 404, even if a directory that comes later in the order
-above has the file. If a template, `site.yaml`, or the `templates`, posts or pages
-directory is such a link, BlogFlow does not start. A post or page file that is such a
-link is left out of the site, and BlogFlow logs `skipping file` with its path.
+above has the file. BlogFlow does not start if such a link is anywhere under `templates/`
+(for exceptions, see [Template errors](theme-development.md#template-errors)), or if
+`site.yaml` or the `templates`, posts or pages directory is one. A post or page file that is
+such a link is left out of the site, and BlogFlow logs `skipping file` with its path.
+
+Templates, posts, pages and `site.yaml` may be links to a hidden file in the same directory
+tree. BlogFlow then uses that file and can publish its text. So keep no private file, not
+even a hidden one, in a theme, content or config directory.
 
 The user that runs BlogFlow, UID 65532 in the container image, needs permission to read
 and to enter (`r` and `x`) these directories and every directory in them that it uses.
 If one of these permissions is missing for the theme, content or config directory itself,
 or for a directory under `posts/`, `pages/` or `templates/`, BlogFlow does not start.
+
+If you add a file under `static/` that should replace one from later in the order above,
+such as a built-in file, BlogFlow can keep serving the old one until the next content reload
+or restart. A change in a theme or config directory outside the content directory starts no
+content reload, so restart BlogFlow after it.
 
 BlogFlow sends no `Cache-Control` for files under `/static/`, so each browser decides
 when to ask whether its copy is still current. BlogFlow then compares the `ETag` of a
@@ -2858,7 +2869,7 @@ Personal data includes the names and email addresses in the history in `.git`.
    |---|---|
    | A hidden file, a backup file, or any file that a link leads to, also below a linked directory, that contains a password, token or key, personal data or other private data | It was public. Remove the file or link now. Replace each password, token or key (step 3). For personal data, also start step 4 now: there can be a legal deadline |
    | A link into `.git`, or to a directory that contains `.git`, such as `static/r -> ..` | Remove it. If the repository URL ever contained a username, password or token, replace that credential (step 3). If the link was to the whole `.git` directory, or to a directory that contains it, and the repository is private, its history can have been public too, with removed files and the names and email addresses of authors. Check it as in steps 3 and 4 |
-   | A link that the rules for links above do not allow, in `static/` or elsewhere, that your site needs | Replace it with a relative link that stays inside the directory, or with a copy of the file or directory. Both also work in v0.5.0. Otherwise it stops working after the upgrade, or BlogFlow does not start, as described above |
+   | A link that the rules for links above do not allow, in `static/` or elsewhere, that your site needs | Replace it with a relative link that stays inside the directory, or with a copy of the file or directory. Both also work in v0.5.0, except a linked directory under `templates/`, `posts/` or `pages/`: use a copy instead. Otherwise it stops working after the upgrade, or BlogFlow does not start, as described above |
    | `static` itself, or something in it, is a link to a hidden file or directory, or leads through one, and your pages need it | Replace the link with a copy that has a public name, without any private files. Otherwise those files return 404 after the upgrade |
    | Another hidden file that a page, app or service uses by its URL, such as `.well-known/security.txt` | If it contains nothing private, save it under a public name and update the URL. If the URL must stay the same, have your proxy or CDN answer it from the new name. Save `.well-known/security.txt` as `static/security.txt`: after the upgrade, BlogFlow serves it at `/.well-known/security.txt`. If your proxy or CDN maps that address to `/static/.well-known/security.txt`, remove that rule together with the upgrade |
    | `index.html` | Rename it, for example to `guide.html`, and update links to it and to its directory |

@@ -223,9 +223,13 @@ func TestMainSidecarFollowsTheLink(t *testing.T) {
 			if status, _ := sidecarMainGet(t, port, "/posts/hello"); status != http.StatusOK {
 				t.Fatalf("the post answered %d after the switch", status)
 			}
-			update := sidecarMainLine(log, "sidecar sync: content updated")
+			// The line follows the reload, which publishes the posts before it returns.
+			var update string
+			for deadline := time.Now().Add(15 * time.Second); update == "" && time.Now().Before(deadline); time.Sleep(25 * time.Millisecond) {
+				update = sidecarMainLine(log, "sidecar sync: content updated")
+			}
 			if !strings.Contains(update, "dir="+content) || !strings.Contains(update, "revision="+sidecarMainCommitB) {
-				t.Fatalf("the update line = %q, want dir=%s and revision=%s", update, content, sidecarMainCommitB)
+				t.Fatalf("the update line = %q, want dir=%s and revision=%s; log:\n%s", update, content, sidecarMainCommitB, log.String())
 			}
 		})
 	}

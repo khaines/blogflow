@@ -458,12 +458,17 @@ than one page, so check those too. BlogFlow also reads backup copies whose names
 cannot read has the same effect as an error in `base.html`. This includes a link to a
 file that does not exist, such as the lock file `.#post.html` that Emacs creates while
 you edit. Only if a lower layer has a file with the same name does BlogFlow use that file
-instead. A template that is a link into `.git` or out of the theme directory always has
-this effect, even if the target does not exist or is back inside the theme. Use relative
-links to files inside the theme, such as `templates/partials/nav.html -> header.html`. Do
-not make a directory under `templates/` a link, not even to a directory in the theme:
-BlogFlow starts, but reads no file in it, also not the built-in files of that directory,
-and pages that need one return an error 500. See
+instead. A link under `templates/`, to a file or to a directory, has the same effect if
+BlogFlow cannot follow it, or cannot read the directory that it leads to, even if a
+lower layer has a file with the same name. Examples are a link that leads into `.git` or
+out of the theme directory, even if the target does not exist or is back inside the
+theme, and a loop, such as `templates/a -> ..`. If the name of a link does not end in
+`.html`, BlogFlow ignores the link when its name starts with `..`, or when it leads to a
+missing file or directory inside the theme. Use relative links that stay inside the
+theme, such as `templates/partials/nav.html -> header.html` or
+`templates/partials -> ../shared`. BlogFlow reads the files in a linked directory as if
+the directory were there. In BlogFlow 0.6.0 and older, pages that need one of these
+files can return an error 500. See
 [Static asset rules](deployment-guide.md#static-asset-rules).
 
 ### Safety Features

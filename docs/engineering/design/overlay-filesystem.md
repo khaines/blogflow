@@ -199,7 +199,7 @@ type OverlayFS struct {
 
     // Optional negative cache: tracks paths confirmed absent from
     // upper layers to avoid repeated stat calls on hot paths.
-    negCache sync.Map // map[string]negCacheEntry
+    negCacheShards [16]negCacheShard
 
     mu sync.RWMutex // protects layers slice during hot-reload
 
@@ -215,7 +215,6 @@ type negCacheEntry struct {
     // contain this path. Layers [0, firstCandidateLayer) are known
     // misses and skipped on subsequent lookups.
     firstCandidateLayer int
-    cachedAt            time.Time
 }
 ```
 
@@ -240,9 +239,14 @@ close at shutdown.
 Not every request looks in every layer. When a lower layer answers a name, the negative
 cache remembers it, and later lookups of that name skip the layers above. So a file that is
 added to a higher layer, also by replacing its directory, stays hidden behind the lower
-layer's file until a content reload, a relink or a restart. Other files under `/static/` follow a
-change at the next request. Posts, pages, the feed, the search and the templates change
-after a reload or a restart, and a CDN can keep its copy until it is purged.
+layer's file until a content reload, a relink or a restart. The entries have no expiry. This
+is a decision (#420): a lookup of a built-in file with three directories above it takes
+about 27 file system calls without the cache and none with it. That matters on a network
+volume, such as a ReadWriteMany claim for a theme that several replicas share. On a local
+disk the difference is about 13 µs. v0.5.0 behaves the same, and there even a content reload
+does not clear the entries. Other files under `/static/` follow a change at the next
+request. Posts, pages, the feed, the search and the templates change after a reload or a
+restart, and a CDN can keep its copy until it is purged.
 
 Before an operation uses the directory, it checks that the resolved path still leads to it
 without a link. If that path, or a parent of it, has become a link, the layer serves no name
@@ -549,6 +553,8 @@ for example with a hard link or by renaming `.git`. Apart from the backup names,
 do not restrict file types, and they do not stop a link to a public name elsewhere in
 the layer. What remains open is listed in §6.4.
 
+**Links to hidden files outside `/static/`.** `/static/` and a `static:` homepage refuse a path that resolves through a hidden element. Templates, posts, pages and `site.yaml` do not. They still refuse a link that leaves its layer or leads into `.git` or the reserved namespace. This is a decision (#419). Whoever can write to the volume can already give a file there a public name. Whoever can only commit, or wrote the theme, can already publish every file of that repository. For them, a link adds the files that are on the volume but not in the repository. `/static/` already follows a link to such a file if no element of its path is hidden (scenario 34). This decision adds the hidden ones, including a Kubernetes Secret that is mounted inside the directory. So private files do not belong in these directories, and the guide says so. The same rule for every read was rejected: a theme whose `templates` is a link through a git-sync checkout would not start, and with `posts_dir: current/posts` every post would be left out, because git-sync keeps its checkouts in a hidden directory.
+
 ---
 
 ## 3 · Functional Test Scenarios
@@ -616,6 +622,7 @@ the layer. What remains open is listed in §6.4.
 | 41 | Lookup during a relink | A lookup took the layer before the relink, and the old checkout is deleted before it opens the directory | A lower layer may answer this one lookup. The next lookup reads the new checkout. A file that was already open stays readable |
 | 42 | Backup name | `GET /static/backup.sql`, `/static/DUMP.SQL.GZ`, `/static/app.bak~` | The 404 of a missing file; no lower layer answers |
 | 43 | security.txt | `static/security.txt`; `GET /.well-known/security.txt` | The file, as `text/plain; charset=utf-8`; a link to a hidden file is 404 |
+| 44 | Linked directory under `templates/` | `templates/partials -> ../shared`, or `-> ..data/partials` in a ConfigMap mount | Its files are loaded and merged with the same directory of the other layers. A link that is refused or loops stops the start, and at a reload the previous templates stay. A link whose target is missing hides nothing of a lower layer. A link whose name starts with `..` is ignored unless the name ends in `.html`: Kubernetes replaces such links while a mount changes |
 
 ### 3.3 Integration Test Boundaries
 
@@ -870,6 +877,7 @@ graph LR
 | Symlink escape | The walk refuses the link; `os.Root` refuses to leave the directory it holds (§2.7) | **Low**: an operator can still mount a directory that itself holds private files |
 | In-root symlink to `.git` | VCS metadata exclusion on every directory layer (§5.3), checked at every element before it is opened | **Low**: the rule is about names. A hard link to a `.git` file, or a renamed `.git`, is not recognized. Both need write access to the volume |
 | In-root symlink to a hidden file under `/static/` | `PublicSub` refuses a resolved path with a dot-prefixed element, except one Kubernetes atomic-writer timestamp directory (§2.7) | **Low** — a dotfile, a `.git` file, an editor swap file and a listing are unreachable, but a *public-named* file that is not on the backup list is still served: `static/server.pem`, `static/id_rsa` and `static/site.zip` are one URL away from disclosure. A link to another public name in the layer is published on purpose (scenario 34) |
+| In-root symlink to a hidden file in `templates/`, posts, pages or `site.yaml` | Followed, by decision (§2.7) | **Low**: someone who can add a link can publish a hidden file that is on the volume but not in the repository. Keep private files out of the mounted directories. |
 | Tree changes during a read | After each open, the name must still lead directly to the opened object; four attempts, then an error | **Low**: see "What remains open" below |
 | git-sync compromise | While BlogFlow runs, the content layer follows git-sync's link only from one checkout to another in the same place (§5.4). Pod security and RBAC limit what else git-sync can reach | **Accepted**: git-sync decides what the site publishes. It can write any file into its checkout, and it can choose the first target of the link (item 13 below) |
 
@@ -971,7 +979,7 @@ The overlay FS is a foundational library component — it is not deployed indepe
 1. **Phase 1 — Library implementation**: Implement `OverlayFS` with full test coverage. Merge to `main` via PR.
 2. **Phase 2 — Integration**: Wire overlay FS into config loader, theme engine, and content pipeline. Each integration is a separate PR. Pre-condition: embed.FS defaults directory must contain at minimum one template and one config default before Phase 2 integration PRs are merged.
 3. **Phase 3 — Default theme**: Populate `defaults/` with the embedded default theme and config. Verify the binary works with zero external files.
-4. **Phase 4 — Hot-reload**: The content layer follows a git-sync link switch (§5.4). Still open: `InvalidateLayer` integration with fsnotify for in-place file edits.
+4. **Phase 4 — Hot-reload**: The content layer follows a git-sync link switch (§5.4). A file that is added in place to a theme or config directory needs a content reload or a restart, by decision (§2.4, #420).
 
 Since this is a library, there is no canary or blue-green deployment. Quality is ensured by test coverage, benchmarks, and integration testing in the CI pipeline.
 
@@ -988,7 +996,7 @@ Since this is a library, there is no canary or blue-green deployment. Quality is
 | Performance regression from stat storms (a failed lookup in each of 4 layers) | Medium | Medium | Negative cache for names that a lower layer answers; requests for posts and pages look up no file; benchmarks run by hand (§4.6) |
 | Symlink handling differences across OS (Linux vs. macOS vs. Windows) | Low | Medium | One walk on every platform (§2.7); CI tests on Linux, the production OS; macOS tested in dev |
 | Race condition during hot-reload (read during layer swap) | Low | High | `sync.RWMutex` protects layer slice; negative cache cleared atomically on invalidation |
-| Negative cache goes stale (file added to upper layer but cache says "not there") | Medium | Low | Invalidation signal from file watcher clears cache; cache bounded by maxNegCacheEntries (default 100K) |
+| Negative cache goes stale (file added to upper layer but cache says "not there") | Medium | Low | A content reload clears the cache. A file that is added to a theme or config volume outside the content directory starts no reload, so it needs one, or a restart (§2.4); cache bounded by maxNegCacheEntries (default 100K) |
 | `embed.FS` path prefix mismatch (e.g., `defaults/templates/` vs. `templates/`) | Low | High | Impact: High — all template rendering fails; blog is completely inoperable until binary is redeployed with corrected prefix. No graceful degradation possible. The `fs.Sub()` call is a critical correctness requirement covered by unit tests. |
 | ReadDir union merge is O(N×M) for N layers × M entries | Low | Low | Typical blogs have < 50 templates and < 1000 content files; merge is fast |
 | Disk full on content PVC | Medium | High | PVC capacity alert at 80%; alert on failed syncs in git-sync's own metrics (`git_sync_count_total{status="error"}`) |
@@ -1049,7 +1057,7 @@ graph LR
 | # | Question | Status | Resolution |
 |---|----------|--------|------------|
 | 1 | Should `ReadDir` return a merged view or only entries from the highest layer that has the directory? | ✅ Resolved | Merged (union) view — required for template partial discovery and content listing. Higher layer wins on name collisions. |
-| 2 | Should the negative cache have a TTL or only invalidate on explicit signal? | ✅ Resolved | Explicit invalidation only (no TTL). Cache is bounded by maxNegCacheEntries (default 100K). §2.6 dependency note updated: if watcher fails, cache may serve stale misses until process restart — bounded risk. |
+| 2 | Should the negative cache have a TTL or only invalidate on explicit signal? | ✅ Resolved | Explicit invalidation only (no TTL) (#420). Cache is bounded by maxNegCacheEntries (default 100K). §2.6 dependency note updated: if watcher fails, cache may serve stale misses until process restart — bounded risk. |
 | 3 | Should the overlay FS accept `context.Context` for cancellation and tracing? | ✅ Resolved | The core OverlayFS stays context-free (stdlib fs.FS compliant). A ContextOverlayFS wrapper accepts context.Context, checks ctx.Done() before each layer call, creates OTel spans, and extracts request_id/remote_addr for security logging. The wrapper is the public API surface for BlogFlow consumers; the raw OverlayFS is internal. |
 | 4 | Where should the overlay FS package live: `internal/theme/overlayfs` or `internal/overlayfs`? | ✅ Resolved | internal/overlayfs (top-level internal package). Used by theme, content, and config — nesting under theme would create a false ownership signal. |
 | 5 | Should `NewFromPaths` validate that base directories exist at construction time, or defer to first access? | ✅ Resolved | Validate at construction. Fail fast with a clear error message if a configured path does not exist. Omitted (empty string) paths are fine. |

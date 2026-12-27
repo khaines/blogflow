@@ -7,6 +7,7 @@ package theme
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"html/template"
 	"io"
@@ -128,12 +129,24 @@ func (e *Engine) loadTemplates() error {
 	base := template.New("").Funcs(e.funcs)
 	pageSources := make(map[string]string)
 
-	err := fs.WalkDir(e.fs, "templates", func(path string, d fs.DirEntry, err error) error {
+	var load fs.WalkDirFunc
+	load = func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() {
 			return nil
+		}
+		// WalkDir does not enter a linked directory, so it is walked here. Kubernetes
+		// replaces its ..data links while a mount changes; what they hold is read anyway.
+		if d.Type()&fs.ModeSymlink != 0 && !strings.HasPrefix(d.Name(), "..") {
+			info, statErr := fs.Stat(e.fs, path)
+			if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+				return fmt.Errorf("following link: %w", statErr)
+			}
+			if statErr == nil && info.IsDir() {
+				return fs.WalkDir(e.fs, path, load)
+			}
 		}
 		if !strings.HasSuffix(path, ".html") {
 			return nil
@@ -164,7 +177,8 @@ func (e *Engine) loadTemplates() error {
 		}
 
 		return nil
-	})
+	}
+	err := fs.WalkDir(e.fs, "templates", load)
 	if err != nil {
 		return fmt.Errorf("loading templates: %w", err)
 	}
@@ -182,8 +196,8 @@ func (e *Engine) loadTemplates() error {
 	// recorded with its error, logged once per load, and answers 500 on its own
 	// route. A stray or half-saved page template therefore cannot stop BlogFlow
 	// from starting or abort a reload; the pages that use it answer 500, as
-	// before. A broken file in partials/, or a file that cannot be read, still
-	// can.
+	// before. A broken file in partials/, a file that cannot be read, or a link
+	// that cannot be followed still can.
 	pages := make(map[string]pageTemplate, len(pageSources))
 	for path, src := range pageSources {
 		page, cloneErr := base.Clone()

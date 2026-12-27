@@ -47,6 +47,9 @@ var atomicWriterDir = regexp.MustCompile(`^\.\.\d{4}_\d{2}_\d{2}_\d{2}_\d{2}_\d{
 // The view offers Open and ReadFile only. It deliberately has no Stat, ReadDir or
 // other door: listing goes through the overlay itself, and the static scan (see
 // internal/server) does that on purpose.
+//
+// Templates, posts, pages and site.yaml are read without this view, by decision
+// (overlay-filesystem.md, §2.7).
 func (o *OverlayFS) PublicSub(dir string) (fs.FS, error) {
 	clean := path.Clean("/" + dir)[1:] // "static/", "./", "/" -> "static", ".", ""
 	if clean == "" {
