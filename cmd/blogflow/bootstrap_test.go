@@ -1,11 +1,13 @@
 package main
 
 import (
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/khaines/blogflow/internal/config"
+	"github.com/khaines/blogflow/internal/gitops"
 )
 
 // newLocalBareRepo creates a bare repo with one commit on "master" for testing.
@@ -422,6 +425,44 @@ func TestBootstrapContent_RefusesTokenOverPlaintextHTTP(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(destDir, ".git")); statErr == nil {
 		t.Error("did not expect a clone when a token would cross plaintext http")
+	}
+}
+
+// The refusal is gitops.ErrRepoURLRefused, and its log line says why.
+func TestBootstrapContent_RefusalSaysWhy(t *testing.T) {
+	// NOT parallel: configures process-wide environment variables.
+	t.Setenv("BLOGFLOW_GIT_SSH_KEY", "")
+	t.Setenv("BLOGFLOW_GIT_TOKEN", "test-token-value")
+	cfg := config.Default()
+	cfg.Sync.Repo = "http://127.0.0.1:1/org/content.git"
+	cfg.Sync.AllowInsecureRepo = true
+	logs := newLogBuffer()
+
+	_, _, _, err := bootstrapContent(cfg, filepath.Join(t.TempDir(), "content"), builderLogger(logs))
+	if !errors.Is(err, gitops.ErrRepoURLRefused) {
+		t.Fatalf("err = %v, want gitops.ErrRepoURLRefused", err)
+	}
+	const reason = "gitops: the content repository URL is refused: http:// is not encrypted"
+	want := `level=ERROR msg="content bootstrap refused; exiting" error=` + strconv.Quote(err.Error())
+	if !strings.HasPrefix(err.Error(), reason) || !strings.Contains(logs.String(), want) {
+		t.Errorf("want %s with the reason, got:\n%s", want, logs.String())
+	}
+}
+
+// A URL that only the parse check refuses degrades, as any failed clone does.
+func TestBootstrapContent_AmbiguousURLIsNotFatal(t *testing.T) {
+	// NOT parallel: configures process-wide environment variables.
+	t.Setenv("BLOGFLOW_GIT_SSH_KEY", "")
+	t.Setenv("BLOGFLOW_GIT_TOKEN", "")
+	cfg := config.Default()
+	cfg.Sync.Repo = "https://u:12/x@host/r.git"
+
+	puller, _, _, err := bootstrapContent(cfg, filepath.Join(t.TempDir(), "content"), slog.Default())
+	if err != nil {
+		t.Fatalf("err = %v, want none", err)
+	}
+	if puller == nil {
+		t.Error("expected the puller")
 	}
 }
 

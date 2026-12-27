@@ -150,6 +150,57 @@ func TestReloadHandler_StartupScopedWebhookValues(t *testing.T) {
 	}
 }
 
+// The interval is fixed at startup, so a reload that changes it says so, where
+// it has an effect.
+func TestReloadHandler_StartupScopedPollInterval(t *testing.T) {
+	const repo = "https://github.com/org/content.git"
+	const line = `level=WARN msg="sync.poll_interval change ignored until restart — the interval is fixed at startup"`
+	cfg := func(strategy, repo, interval string) *config.Config {
+		c := builderConfig(strategy, repo)
+		c.Sync.PollInterval = interval
+		return c
+	}
+	change := func(from, to string) string {
+		return line + " running_poll_interval=" + from + " config_poll_interval=" + to
+	}
+	for _, tc := range []struct {
+		name    string
+		running *config.Config
+		reloads []*config.Config
+		want    string // the one drift line, or none
+	}{
+		{"poll", cfg("poll", repo, "5m"), []*config.Config{cfg("poll", repo, "1m"), cfg("poll", repo, "1m"), cfg("poll", repo, "60s")}, change("5m0s", "1m0s")},
+		{"webhook", cfg("webhook", repo, "5m"), []*config.Config{cfg("webhook", repo, "1m")}, change("5m0s", "1m0s")},
+		{"webhook, added", cfg("webhook", repo, ""), []*config.Config{cfg("webhook", repo, "1m")}, change("none", "1m0s")},
+		{"webhook, removed", cfg("webhook", repo, "5m"), []*config.Config{cfg("webhook", repo, "")}, change("5m0s", "none")},
+		{"another spelling", cfg("poll", repo, "5m"), []*config.Config{cfg("poll", repo, "300s")}, ""},
+		{"watch", cfg("watch", repo, "5m"), []*config.Config{cfg("watch", repo, "1m")}, ""},
+		{"sidecar", cfg("sidecar", repo, "5m"), []*config.Config{cfg("sidecar", repo, "1m")}, ""},
+		{"webhook without a repo", cfg("webhook", "", "5m"), []*config.Config{cfg("webhook", "", "1m")}, ""},
+		{"the strategy changed too", cfg("poll", repo, "5m"), []*config.Config{cfg("webhook", repo, "1m")}, lineStrategy + " running_strategy=poll config_strategy=webhook"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs, logger := driftLogger()
+			handler := newReloadHandler(func(*config.Config) {}, tc.running.Sync.Repo, "main", "", "",
+				startupServerConfigFrom(tc.running), logger)
+			for _, reload := range tc.reloads {
+				handler(reload)
+			}
+
+			want := 0
+			if tc.want != "" {
+				want = 1
+				if countWholeLines(logs.String(), tc.want) != 1 {
+					t.Errorf("want the line %s, got:\n%s", tc.want, logs.String())
+				}
+			}
+			if got := strings.Count(logs.String(), "change ignored until restart"); got != want {
+				t.Errorf("drift lines = %d, want %d:\n%s", got, want, logs.String())
+			}
+		})
+	}
+}
+
 // siteFile is a webhook site.yaml for the loader tests.
 const siteFile = `sync:
   strategy: webhook

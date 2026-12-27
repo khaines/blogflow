@@ -190,8 +190,8 @@ func TestPuller_SerializesConcurrentPullsAgainstOneContentDir(t *testing.T) {
 	f.assertNoEngineScaffolding(t, dest, "after concurrent pulls")
 }
 
-// TestWebhookWorker_CoexistsWithDirectPull puts the webhook worker and a
-// poll-style pull on one content directory at the same time. They share one
+// TestWebhookWorker_CoexistsWithDirectPull puts the webhook worker and a second
+// caller of the same Puller on one content directory at the same time. They share one
 // Puller, so the serialiser covers both; a second Puller on the same dest would
 // overlap and this test fails.
 func TestWebhookWorker_CoexistsWithDirectPull(t *testing.T) {
@@ -214,7 +214,7 @@ func TestWebhookWorker_CoexistsWithDirectPull(t *testing.T) {
 	}
 
 	// Bootstrap hands the same *Puller to every path, and that is the only
-	// reason the worker and a poll-style puller cannot overlap.
+	// reason the worker and a second caller cannot overlap.
 	shared := p
 	directPuller := p
 
@@ -246,7 +246,7 @@ func TestWebhookWorker_CoexistsWithDirectPull(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		// The "poll tick": a direct pull on the same Puller and destination.
+		// A second caller of the same Puller, on the same destination.
 		_, directErr = directPuller.CloneOrPull(context.Background(), remote, "master", dest)
 	}()
 	go func() {

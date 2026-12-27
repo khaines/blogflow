@@ -39,32 +39,11 @@ type IPResolver interface {
 // which is what this strategy did before webhook pulls existed.
 type WebhookStrategy struct {
 	config     config.WebhookConfig
-	reloader   ContentReloader
-	logger     *slog.Logger
 	handler    http.HandlerFunc
 	ipResolver IPResolver
 
-	// Pull target. Written by SetPuller before Start and read afterwards; the
-	// handler reads puller to decide between enqueueing and reloading inline.
-	puller   PullExecutor
-	repoURL  string
-	branch   string
-	destPath string
-
-	trigger chan struct{} // capacity 1: coalesces, never queues
-	done    chan struct{} // closed when the worker returns
-
-	mu       sync.Mutex
-	started  bool
-	cancel   context.CancelFunc
-	stopErr  error
-	stopOnce sync.Once
-
-	// reloadPending means the disk may already be ahead of what is published: a
-	// rescan failed or panicked, or a pull failed after its hard reset had moved
-	// the working tree. The next run reloads even when the pull reports no change,
-	// and a successful rescan clears it. Owned by the worker goroutine.
-	reloadPending bool
+	// The handler reads puller to decide between enqueueing and reloading inline.
+	syncWorker
 }
 
 // SetIPResolver updates the IP resolver after construction. Since NewWebhookStrategy
@@ -88,13 +67,8 @@ func NewWebhookStrategy(cfg config.WebhookConfig, reloader ContentReloader, logg
 		return nil, fmt.Errorf("gitops: webhook.secret must be at least 32 bytes (got %d bytes)", len(cfg.Secret))
 	}
 
-	w := &WebhookStrategy{
-		config:   cfg,
-		reloader: reloader,
-		logger:   logger,
-		trigger:  make(chan struct{}, 1),
-		done:     make(chan struct{}),
-	}
+	w := &WebhookStrategy{config: cfg, syncWorker: newSyncWorker("webhook", reloader, logger, 0)}
+	w.deliveries = make(chan struct{}, 1)
 
 	// F3: IP resolver is mandatory — no fallback to blind X-Forwarded-For trust.
 	if resolver == nil {
@@ -105,16 +79,6 @@ func NewWebhookStrategy(cfg config.WebhookConfig, reloader ContentReloader, logg
 	w.handler = w.buildHandler(newWebhookLimits(cfg.RateLimit))
 
 	return w, nil
-}
-
-// SetPuller wires the git puller and the pull target. When a puller is set, a
-// delivery enqueues a pull instead of rescanning synchronously. Must be called
-// before Start.
-func (w *WebhookStrategy) SetPuller(puller PullExecutor, repoURL, branch, destPath string) {
-	w.puller = puller
-	w.repoURL = repoURL
-	w.branch = branch
-	w.destPath = destPath
 }
 
 // Handler returns the HTTP handler for registration with the server.
@@ -138,45 +102,14 @@ func (w *WebhookStrategy) Start(ctx context.Context) error {
 		return nil
 	}
 
-	ctx, w.cancel = context.WithCancel(ctx) //nolint:gosec // G118: cancel is stored and called in Stop()
-	w.logger.Info("webhook strategy active", "path", w.config.Path, "pull", true,
-		"repo", SanitizeURL(w.repoURL), "branch", w.branch)
-	go w.workerLoop(ctx)
+	args := []any{"path", w.config.Path, "pull", true, "repo", SanitizeURL(w.repoURL), "branch", w.branch}
+	if w.interval > 0 {
+		args = append(args, "poll_interval", w.interval)
+	}
+	w.logger.Info("webhook strategy active", args...)
+	w.start(ctx)
 
 	return nil
-}
-
-// Stop cancels the worker and waits for it, bounded by the caller's context —
-// main passes its existing 5s stop budget, so there is no second budget here.
-// Idempotent via sync.Once; a second call returns the first call's result.
-func (w *WebhookStrategy) Stop(ctx context.Context) error {
-	w.stopOnce.Do(func() {
-		w.mu.Lock()
-		started := w.started
-		cancel := w.cancel
-		w.mu.Unlock()
-
-		if cancel != nil {
-			cancel()
-		}
-
-		if started && cancel != nil {
-			select {
-			case <-w.done:
-			case <-ctx.Done():
-				w.stopErr = ctx.Err()
-				w.logger.Warn("webhook sync: the in-flight pull did not finish inside the stop budget",
-					"action", "webhook_pull_abandoned",
-					"repo", SanitizeURL(w.repoURL),
-					"error", ctx.Err(),
-				)
-			}
-		}
-
-		w.logger.Info("webhook strategy stopped")
-	})
-
-	return w.stopErr
 }
 
 // Name returns the strategy name.

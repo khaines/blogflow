@@ -60,6 +60,7 @@ type startupServerConfig struct {
 	pulls          bool   // a content repository is set, so a start builds a puller
 	cloneDepth     int
 	sparseDirs     string
+	pollInterval   string // parsed: 5m and 300s are one value
 }
 
 // startupServerConfigFrom takes those values out of a loaded config.
@@ -82,7 +83,18 @@ func startupServerConfigFrom(cfg *config.Config) startupServerConfig {
 		pulls:          cfg.Sync.Repo != "",
 		cloneDepth:     cfg.Sync.CloneDepth,
 		sparseDirs:     canonicalSparseDirs(cfg.Sync.SparseDirs),
+		pollInterval:   canonicalInterval(cfg.Sync.PollInterval),
 	}
+}
+
+// canonicalInterval renders sync.poll_interval in one form, "none" when it is not
+// set. Validation refuses a value that does not parse.
+func canonicalInterval(value string) string {
+	d, err := time.ParseDuration(value)
+	if err != nil {
+		return "none"
+	}
+	return d.String()
 }
 
 // canonicalSparseDirs renders sync.sparse_dirs cleaned, without "." entries,
@@ -173,6 +185,12 @@ func warnStartupServerDrift(running startupServerConfig, logger *slog.Logger) fu
 		if !running.pulls {
 			next.cloneDepth, next.sparseDirs = running.cloneDepth, running.sparseDirs
 		}
+		// Only poll, and webhook with a repository, run on an interval. A changed
+		// strategy has its own line.
+		if next.syncStrategy != running.syncStrategy ||
+			running.syncStrategy != "poll" && (running.syncStrategy != "webhook" || !running.pulls) {
+			next.pollInterval = running.pollInterval
+		}
 
 		for _, f := range []struct {
 			name                string
@@ -194,6 +212,7 @@ func warnStartupServerDrift(running startupServerConfig, logger *slog.Logger) fu
 			// three server.csp lists, site.base_url and server.tls_terminated.
 			{"csp", cspDriftMessage, running.csp, next.csp},
 			{"strategy", "sync.strategy change ignored until restart — the sync strategy is fixed at startup", running.syncStrategy, next.syncStrategy},
+			{"poll_interval", "sync.poll_interval change ignored until restart — the interval is fixed at startup", running.pollInterval, next.pollInterval},
 			{"clone_depth", "sync.clone_depth change ignored until restart — the git puller is fixed at startup", running.cloneDepth, next.cloneDepth},
 			{"sparse_dirs", "sync.sparse_dirs change ignored until restart — the git puller is fixed at startup", running.sparseDirs, next.sparseDirs},
 			{"webhook_path", "sync.webhook.path change ignored until restart — webhook settings are fixed at startup", running.webhook.path, next.webhook.path},

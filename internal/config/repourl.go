@@ -314,15 +314,10 @@ func ValidateRepoURL(field, raw string, allowInsecure bool) error {
 // query or fragment, and any value that cannot be classified (blank-surrounded,
 // malformed or an unsupported scheme).
 //
-// It is the shared decision for callers that hand a URL to go-git outside config
-// validation: the bootstrap clone, and the pull path's check of the URL a checkout
-// was cloned from. Those callers pass what they know about the credential
-// (bootstrap passes whether a token is configured) rather than re-deriving the rule.
-//
-// The fetch path never refuses the configured URL; internal/gitops uses this check
-// on it only to decide about the saved origin. Every shipped caller validates the
-// configured URL first — ValidateRepoURL at config load, and again for
-// --content-repo in cmd/blogflow — so no unvalidated URL reaches go-git.
+// internal/gitops refuses the configured URL with it in one place,
+// CloneOrPull, and passes whether it would send a token. planSavedRemote also
+// uses it to classify the saved and the configured URL; a refusal there stops
+// nothing. An empty value is not refused here.
 func CheckRepoURLCredentials(raw string, tokenConfigured bool) error {
 	info := decideRepoURL(raw, tokenConfigured)
 	if info.refusal == refuseNothing {

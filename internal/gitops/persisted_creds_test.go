@@ -229,8 +229,7 @@ func TestCloneOrPull_PersistedCredentialOverrideHoldsWhenScrubFails(t *testing.T
 	}
 }
 
-// withCredsHTTPS inserts the test credentials into an https URL. withCreds in
-// redact_test.go only rewrites the plain-HTTP form.
+// withCredsHTTPS inserts the test credentials into an https URL.
 func withCredsHTTPS(u string) string {
 	return strings.Replace(u, "https://", "https://u:"+testSecret+"@", 1)
 }
@@ -251,10 +250,11 @@ func installTLSHTTPTransport(t *testing.T) {
 	})
 }
 
-// authGitTLSServer is authGitServer over TLS, for the case that must keep
-// working: persisted credentials on an encrypted transport.
+// authGitTLSServer serves bare over HTTPS and refuses a request without the
+// test credentials; it counts the refusals.
 func authGitTLSServer(t *testing.T, bare string) (string, func() int) {
 	t.Helper()
+	installTLSHTTPTransport(t)
 	backend, ok := lookupHTTPBackend()
 	if !ok {
 		t.Skip("git-http-backend not available")

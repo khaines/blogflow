@@ -70,8 +70,6 @@ type pullEvent struct {
 type fakeWorkerPuller struct {
 	mu       sync.Mutex
 	events   []pullEvent
-	deadline time.Time
-	hasDL    bool
 	ctxErr   error
 	changed  bool
 	err      error
@@ -123,10 +121,6 @@ func (f *fakeWorkerPuller) CloneOrPull(ctx context.Context, repoURL, branch, des
 	f.repos = append(f.repos, repoURL)
 	f.branches = append(f.branches, branch)
 	f.dests = append(f.dests, destPath)
-	if dl, ok := ctx.Deadline(); ok {
-		f.deadline = dl
-		f.hasDL = true
-	}
 	f.mu.Unlock()
 
 	f.entered <- struct{}{}
@@ -398,14 +392,6 @@ func setWebhookGap(t *testing.T, d time.Duration) {
 	orig := webhookMinPullGap
 	webhookMinPullGap = d
 	t.Cleanup(func() { webhookMinPullGap = orig })
-}
-
-func setWebhookTimeout(t *testing.T, d time.Duration) {
-	t.Helper()
-
-	orig := webhookPullTimeout
-	webhookPullTimeout = d
-	t.Cleanup(func() { webhookPullTimeout = orig })
 }
 
 // TestWebhookWorker_HandlerEnqueuesOnly pins I1 and I6: with a puller wired the
@@ -926,15 +912,15 @@ func TestWebhook_VerifiedBudget429EnqueuesNothing(t *testing.T) {
 	// first, exactly as the worker would, so the 429 is the only thing that can
 	// put one back.
 	serve()
-	if got := len(ws.trigger); got != 1 {
+	if got := len(ws.deliveries); got != 1 {
 		t.Fatalf("queued triggers after an accepted delivery = %d, want 1", got)
 	}
-	<-ws.trigger
+	<-ws.deliveries
 
 	if code := serve(); code != http.StatusTooManyRequests {
 		t.Fatalf("second delivery status = %d, want 429", code)
 	}
-	if got := len(ws.trigger); got != 0 {
+	if got := len(ws.deliveries); got != 0 {
 		t.Fatalf("queued triggers after a 429 = %d, want 0 (a rejected delivery must not enqueue a pull)", got)
 	}
 	if got := puller.callCount(); got != 0 {
@@ -943,52 +929,6 @@ func TestWebhook_VerifiedBudget429EnqueuesNothing(t *testing.T) {
 	if got := reloads.count(); got != 0 {
 		t.Fatalf("reloads = %d, want 0", got)
 	}
-}
-
-// TestWebhookWorker_PullBudget pins F14: the pull carries a deadline derived from
-// webhookPullTimeout, and a pull that outlives it is reported as pull_failed.
-func TestWebhookWorker_PullBudget(t *testing.T) {
-	t.Run("deadline is the budget", func(t *testing.T) {
-		setWebhookGap(t, 0)
-		budget := 750 * time.Millisecond
-		setWebhookTimeout(t, budget)
-
-		h := newWorkerHarness(t)
-		h.start(t)
-
-		h.deliver(t, "192.0.2.90")
-		h.waitFinished(t, 1)
-
-		h.puller.mu.Lock()
-		defer h.puller.mu.Unlock()
-		if !h.puller.hasDL {
-			t.Fatal("the pull context carried no deadline")
-		}
-		if remaining := time.Until(h.puller.deadline); remaining > budget || remaining < budget/2 {
-			t.Fatalf("deadline is %s away, want about %s", remaining, budget)
-		}
-	})
-
-	t.Run("an over-budget pull fails without hanging", func(t *testing.T) {
-		setWebhookGap(t, 0)
-		setWebhookTimeout(t, 60*time.Millisecond)
-
-		h := newWorkerHarness(t, func(p *fakeWorkerPuller) { p.blockOnCtx = true })
-		h.start(t)
-
-		h.deliver(t, "192.0.2.91")
-		h.waitFinished(t, 1)
-
-		h.puller.mu.Lock()
-		ctxErr := h.puller.ctxErr
-		h.puller.mu.Unlock()
-		if !errors.Is(ctxErr, context.DeadlineExceeded) {
-			t.Fatalf("pull ctx error = %v, want DeadlineExceeded", ctxErr)
-		}
-		if got := h.reloads.count(); got != 0 {
-			t.Fatalf("reloads = %d after an abandoned pull, want 0", got)
-		}
-	})
 }
 
 // TestWebhookWorker_CancelStopsRun pins I5's cancellation arm with the real

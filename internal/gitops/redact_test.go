@@ -21,14 +21,15 @@ import (
 
 const testSecret = "SUPERSECRET-token-123"
 
-// failingGitServer returns 500 for every request and records the basic-auth
+// failingGitTLSServer answers every request with 500, and reports the
 // credentials of the first request it saw.
-func failingGitServer(t *testing.T) (*httptest.Server, func() (string, string, bool)) {
+func failingGitTLSServer(t *testing.T) (*httptest.Server, func() (string, string, bool)) {
 	t.Helper()
+	installTLSHTTPTransport(t)
 	var mu sync.Mutex
 	var user, pass string
 	var sawAuth, sawRequest bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		// Record only the first request: a failed pull falls back to a
 		// re-clone, which must not mask a fetch that sent no auth.
@@ -48,8 +49,8 @@ func failingGitServer(t *testing.T) (*httptest.Server, func() (string, string, b
 }
 
 func TestCloneOrPull_EmbeddedCredentialsNotInError(t *testing.T) {
-	srv, seen := failingGitServer(t)
-	repoURL := strings.Replace(srv.URL, "http://", "http://x-access-token:"+testSecret+"@", 1) + "/o/r.git"
+	srv, seen := failingGitTLSServer(t)
+	repoURL := strings.Replace(srv.URL, "https://", "https://x-access-token:"+testSecret+"@", 1) + "/o/r.git"
 
 	p, err := NewPuller(nil, nil)
 	if err != nil {
@@ -89,8 +90,8 @@ func TestCloneOrPull_ScrubsPersistedRemoteCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, _ := failingGitServer(t)
-	leaky := strings.Replace(srv.URL, "http://", "http://u:"+testSecret+"@", 1) + "/o/r.git"
+	srv, _ := failingGitTLSServer(t)
+	leaky := withCredsHTTPS(srv.URL) + "/o/r.git"
 	cfg.Remotes["origin"] = &gitconfig.RemoteConfig{Name: "origin", URLs: []string{leaky}, Fetch: cfg.Remotes["origin"].Fetch}
 	if err := repo.SetConfig(cfg); err != nil {
 		t.Fatal(err)
@@ -303,7 +304,7 @@ func TestCloneOrPull_PullFetchUsesURLCredentials(t *testing.T) {
 		t.Fatalf("clone: %v", err)
 	}
 
-	srv, seen := failingGitServer(t)
+	srv, seen := failingGitTLSServer(t)
 	repo, err := git.PlainOpen(dest)
 	if err != nil {
 		t.Fatal(err)
@@ -317,7 +318,7 @@ func TestCloneOrPull_PullFetchUsesURLCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	repoURL := strings.Replace(srv.URL, "http://", "http://x-access-token:"+testSecret+"@", 1) + "/o/r.git"
+	repoURL := strings.Replace(srv.URL, "https://", "https://x-access-token:"+testSecret+"@", 1) + "/o/r.git"
 	_, err = p.CloneOrPull(context.Background(), repoURL, "master", dest)
 	if err == nil {
 		t.Fatal("expected fetch error from failing server")
@@ -516,48 +517,12 @@ func httpBackendHandler(backend, bare string) *cgi.Handler {
 	}
 }
 
-// authGitServer serves the bare repo at bare over smart HTTP (via
-// git-http-backend) and requires basic auth u/testSecret. It returns the
-// repo URL without credentials and a func counting unauthenticated requests.
-func authGitServer(t *testing.T, bare string) (string, func() int) {
-	t.Helper()
-	backend, ok := lookupHTTPBackend()
-	if !ok {
-		t.Skip("git-http-backend not available")
-	}
-	var mu sync.Mutex
-	rejected := 0
-	h := httpBackendHandler(backend, bare)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if u, p, ok := r.BasicAuth(); !ok || u != "u" || p != testSecret {
-			mu.Lock()
-			rejected++
-			mu.Unlock()
-			w.Header().Set("WWW-Authenticate", `Basic realm="git"`)
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		h.ServeHTTP(w, r)
-	}))
-	t.Cleanup(srv.Close)
-	return srv.URL + "/" + filepath.Base(bare), func() int {
-		mu.Lock()
-		defer mu.Unlock()
-		return rejected
-	}
-}
-
-func withCreds(u string) string {
-	return strings.Replace(u, "http://", "http://u:"+testSecret+"@", 1)
-}
-
 // A clone whose .git/config holds the only credentials (made by another process
 // or an older version) must keep syncing over an encrypted transport: they are
 // not scrubbed when nothing else is configured, and the checkout survives
 // repeated pulls. Moved to TLS by the S1 fix — over plain HTTP the same shape is
 // now refused, see TestCloneOrPull_IgnoresPersistedPlaintextCredentials.
 func TestCloneOrPull_KeepsOnlyPersistedCredentials(t *testing.T) {
-	installTLSHTTPTransport(t)
 	repoURL, rejected := authGitTLSServer(t, newBareRepoWithCommit(t))
 	dest := filepath.Join(t.TempDir(), "dst")
 	if _, err := git.PlainClone(dest, false, &git.CloneOptions{URL: withCredsHTTPS(repoURL)}); err != nil {
@@ -595,9 +560,9 @@ func TestCloneOrPull_KeepsOnlyPersistedCredentials(t *testing.T) {
 // With credentials configured (here, in the repo URL), credentials persisted
 // in any remote are scrubbed, and pulls keep working.
 func TestCloneOrPull_PullScrubsPersistedCredentials(t *testing.T) {
-	repoURL, rejected := authGitServer(t, newBareRepoWithCommit(t))
+	repoURL, rejected := authGitTLSServer(t, newBareRepoWithCommit(t))
 	dest := filepath.Join(t.TempDir(), "dst")
-	if _, err := git.PlainClone(dest, false, &git.CloneOptions{URL: withCreds(repoURL)}); err != nil {
+	if _, err := git.PlainClone(dest, false, &git.CloneOptions{URL: withCredsHTTPS(repoURL)}); err != nil {
 		t.Fatalf("seed clone: %v", err)
 	}
 
@@ -606,7 +571,7 @@ func TestCloneOrPull_PullScrubsPersistedCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ {
-		if _, err := p.CloneOrPull(context.Background(), withCreds(repoURL), "master", dest); err != nil {
+		if _, err := p.CloneOrPull(context.Background(), withCredsHTTPS(repoURL), "master", dest); err != nil {
 			t.Fatalf("pull %d: %v", i, err)
 		}
 	}
@@ -634,7 +599,7 @@ func TestCloneOrPull_ScrubFailureIsNotFatal(t *testing.T) {
 	}
 	t.Cleanup(func() { updateSavedRemotesFn = orig })
 
-	repoURL, _ := authGitServer(t, newBareRepoWithCommit(t))
+	repoURL, _ := authGitTLSServer(t, newBareRepoWithCommit(t))
 	dest := filepath.Join(t.TempDir(), "dst")
 	var logs strings.Builder
 	p, err := NewPuller(nil, slog.New(slog.NewTextHandler(&logs, nil)))
@@ -642,7 +607,7 @@ func TestCloneOrPull_ScrubFailureIsNotFatal(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 4; i++ {
-		if _, err := p.CloneOrPull(context.Background(), withCreds(repoURL), "master", dest); err != nil {
+		if _, err := p.CloneOrPull(context.Background(), withCredsHTTPS(repoURL), "master", dest); err != nil {
 			t.Fatalf("sync %d: %v", i, err)
 		}
 	}
@@ -671,8 +636,8 @@ func TestCloneOrPull_KeptCredentialsNotInError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, _ := failingGitServer(t)
-	cfg.Remotes["origin"].URLs = []string{withCreds(srv.URL) + "/o/r.git"}
+	srv, seen := failingGitTLSServer(t)
+	cfg.Remotes["origin"].URLs = []string{withCredsHTTPS(srv.URL) + "/o/r.git"}
 	if err := repo.SetConfig(cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -683,5 +648,8 @@ func TestCloneOrPull_KeptCredentialsNotInError(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), testSecret) {
 		t.Fatalf("error leaks credential: %v", err)
+	}
+	if _, pw, ok := seen(); !ok || pw != testSecret {
+		t.Fatalf("the saved credential was not sent: ok=%v", ok)
 	}
 }

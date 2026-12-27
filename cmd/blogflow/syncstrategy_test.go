@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/khaines/blogflow/internal/config"
@@ -314,38 +315,92 @@ func TestBuildSyncStrategy_ArmsTable(t *testing.T) {
 	}
 }
 
-// TestBuildSyncStrategy_PollIntervalWarn pins the F08 arm.
-func TestBuildSyncStrategy_PollIntervalWarn(t *testing.T) {
-	cfg := builderConfig("webhook", "https://example.com/repo.git")
-	cfg.Sync.PollInterval = "5m"
-	logs := newLogBuffer()
+// A set sync.poll_interval that starts no pull gets one WARN that says why.
+func TestBuildSyncStrategy_PollIntervalIgnored(t *testing.T) {
+	const repo = "https://github.com/org/content.git"
+	const noPull = `effect="BlogFlow does not pull from git: sync.repo or --content is not set, or the git credentials could not be loaded"`
+	for _, tc := range []struct {
+		name, strategy, repo, content, interval string
+		puller                                  bool
+		effect                                  string // empty: no WARN
+	}{
+		{"watch", "watch", "", "/data/content", "5m", false, `effect="after the start, BlogFlow does not pull; it reacts to file changes in the content directory"`},
+		{"watch without the key", "watch", "", "/data/content", "", false, ""},
+		{"sidecar", "sidecar", "", "/data/content", "5m", false, `effect="git-sync decides when to pull; set its --period instead"`},
+		{"webhook without a repo", "webhook", "", "/data/content", "5m", true, noPull},
+		{"webhook without a puller", "webhook", repo, "/data/content", "5m", false, noPull},
+		{"webhook without --content", "webhook", repo, "", "5m", true, noPull},
+		{"webhook that pulls", "webhook", repo, "/data/content", "5m", true, ""},
+		{"poll", "poll", repo, "/data/content", "5m", true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := builderConfig(tc.strategy, tc.repo)
+			cfg.Sync.PollInterval = tc.interval
+			var puller gitops.PullExecutor
+			if tc.puller {
+				puller = newBuilderPuller()
+			}
+			logs := newLogBuffer()
 
-	if _, err := buildSyncStrategy(cfg, func() error { return nil }, nil, "", nil, "main", "/data/content", "/data/content", builderIP{}, builderLogger(logs)); err != nil {
-		t.Fatalf("buildSyncStrategy: %v", err)
-	}
+			if _, err := buildSyncStrategy(cfg, func() error { return nil }, nil, "", puller, "main", "/data/content", tc.content, builderIP{}, builderLogger(logs)); err != nil {
+				t.Fatalf("buildSyncStrategy: %v", err)
+			}
 
-	out := logs.String()
-	if !strings.Contains(out, "sync.poll_interval is ignored with this sync strategy") {
-		t.Fatalf("expected the poll_interval warning, got:\n%s", out)
-	}
-	if !strings.Contains(out, "poll_interval=5m") {
-		t.Errorf("expected the poll_interval field, got:\n%s", out)
+			var lines []string
+			for line := range strings.Lines(logs.String()) {
+				if strings.Contains(line, "sync.poll_interval is ignored") {
+					lines = append(lines, line)
+				}
+			}
+			if tc.effect == "" {
+				if len(lines) != 0 {
+					t.Errorf("unexpected WARN:\n%s", logs.String())
+				}
+				return
+			}
+			want := `level=WARN msg="sync.poll_interval is ignored" strategy=` + tc.strategy + ` poll_interval=5m ` + tc.effect
+			if len(lines) != 1 || !strings.Contains(lines[0], want) {
+				t.Errorf("lines = %q, want one with %q", lines, want)
+			}
+		})
 	}
 }
 
-// TestBuildSyncStrategy_PollIntervalForPollIsSilent pins the other half: the
-// warning must not fire for the strategy that honours the field.
-func TestBuildSyncStrategy_PollIntervalForPollIsSilent(t *testing.T) {
-	cfg := builderConfig("poll", "https://example.com/repo.git")
-	cfg.Sync.PollInterval = "5m"
-	logs := newLogBuffer()
+// With sync.poll_interval, the wired webhook strategy pulls without a delivery,
+// and its start line says how often.
+func TestBuildSyncStrategy_WebhookPullsOnInterval(t *testing.T) {
+	for _, interval := range []string{"30s", ""} {
+		synctest.Test(t, func(t *testing.T) {
+			cfg := builderConfig("webhook", "https://github.com/org/content.git")
+			cfg.Sync.PollInterval = interval
+			puller, logs := newBuilderPuller(), newLogBuffer()
+			strategy, err := buildSyncStrategy(cfg, func() error { return nil }, nil, "", puller, "main", "/data/content", "/data/content", builderIP{}, builderLogger(logs))
+			if err != nil {
+				t.Fatalf("buildSyncStrategy: %v", err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer func() {
+				cancel()
+				_ = strategy.Stop(context.Background())
+			}()
+			if err := strategy.Start(ctx); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
 
-	if _, err := buildSyncStrategy(cfg, func() error { return nil }, nil, "", newBuilderPuller(), "main", "/data/content", "/data/content", builderIP{}, builderLogger(logs)); err != nil {
-		t.Fatalf("buildSyncStrategy: %v", err)
-	}
+			time.Sleep(31 * time.Second)
+			synctest.Wait()
 
-	if strings.Contains(logs.String(), "sync.poll_interval is ignored") {
-		t.Fatalf("the poll strategy honours poll_interval; no warning expected, got:\n%s", logs.String())
+			want, field := 0, false
+			if interval != "" {
+				want, field = 1, true
+			}
+			if got := puller.callCount(); got != want {
+				t.Errorf("interval %q: pulls = %d, want %d", interval, got, want)
+			}
+			if got := strings.Contains(logs.String(), "branch=main poll_interval=30s"); got != field || strings.Contains(logs.String(), "poll_interval=0s") {
+				t.Errorf("interval %q: start line:\n%s", interval, logs.String())
+			}
+		})
 	}
 }
 

@@ -464,8 +464,8 @@ func TestCloneOrPull_EndedContextErrors(t *testing.T) {
 				if err != nil || !changed {
 					t.Fatalf("changed=%v err=%v", changed, err)
 				}
-				if tt.name == "no deadline gets one" && (left > pollPullTimeout || left < pollPullTimeout-time.Minute) {
-					t.Fatalf("time left = %s, want about %s", left, pollPullTimeout)
+				if tt.name == "no deadline gets one" && (left > syncPullTimeout || left < syncPullTimeout-time.Minute) {
+					t.Fatalf("time left = %s, want about %s", left, syncPullTimeout)
 				}
 				return
 			}

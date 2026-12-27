@@ -21,11 +21,30 @@ import (
 
 const (
 	leftoverLine = `msg="content sync: the content directory is updated, but`
-	repeatLine   = `msg="poll tick: nothing new, reloading because an earlier run failed"`
 )
 
 // longPanic is a panic value whose credential crosses the cut of panicText.
 var longPanic = "boom in the run " + strings.Repeat("y", maxEchoedRefLen-36) + " https://user:secret@host/x TAIL"
+
+// startPoll must run inside a synctest bubble: the interval and the limit then use
+// the fake clock.
+func startPoll(t *testing.T, pull pullFunc, rescan ContentReloader) (*PollStrategy, *funcPuller, *syncBuffer) {
+	t.Helper()
+	logs := &syncBuffer{}
+	if rescan == nil {
+		rescan = func() error { return nil }
+	}
+	s, err := NewPollStrategy(30*time.Second, rescan, slogTo(logs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	puller := &funcPuller{pull: pull}
+	s.SetPuller(puller, "https://user:s3cretT0ken@host/x.git", "main", "content")
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return s, puller, logs
+}
 
 // stick makes the removal of the named entries fail until they are freed.
 func stick(t *testing.T, names ...string) (free func(name string)) {
@@ -52,7 +71,7 @@ func directPoll(t *testing.T, p *Puller, url, dest string, rescan ContentReloade
 	s, err := NewPollStrategy(30*time.Second, rescan, slogTo(logs))
 	must(t, err)
 	s.SetPuller(p, url, "main", dest)
-	return func() { s.tick(context.Background()) }, logs
+	return func() { s.runOnce(context.Background(), triggerPoll) }, logs
 }
 
 func TestPollStrategy_RetriesAFailedRescan(t *testing.T) {
@@ -78,9 +97,6 @@ func TestPollStrategy_RetriesAFailedRescan(t *testing.T) {
 			if got := rescans.Load(); got != want {
 				t.Fatalf("tick %d: rescans = %d, want %d:\n%s", tick+1, got, want, logs.String())
 			}
-		}
-		if n := strings.Count(logs.String(), repeatLine); n != 2 {
-			t.Errorf("%d lines for a repeat, want 2:\n%s", n, logs.String())
 		}
 	})
 }
@@ -142,7 +158,7 @@ func TestSync_RemovedPostGoesOffline(t *testing.T) {
 					h := newWorkerHarness(t)
 					h.ws.SetPuller(p, url, "main", dest)
 					h.ws.reloader = rescan
-					run = func() { h.ws.runOnce(context.Background()) }
+					run = func() { h.ws.runOnce(context.Background(), triggerWebhook) }
 				}
 				commitTree(t, up, "main", versionB)
 				restore := func() {}
@@ -300,7 +316,7 @@ func TestPull_BlindCleanupFails(t *testing.T) {
 			}
 
 			tick()
-			if rescans != 0 || !strings.Contains(logs.String(), `msg="poll pull failed"`) {
+			if rescans != 0 || !strings.Contains(logs.String(), `msg="poll sync: pull failed`) {
 				t.Errorf("rescans = %d, want a failed pull:\n%s", rescans, logs.String())
 			}
 			if strings.Contains(logs.String(), leftoverLine) {
