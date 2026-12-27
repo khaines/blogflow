@@ -11,8 +11,12 @@
 ### Changes
 
 * [ENHANCEMENT] Server: the built-in files under `/static/`, such as `mermaid.min.js` (3.6 MB), now have an `ETag`, so after one download from this version, a browser downloads a file again only when the file has changed. You do not need to do anything. #451
+* [CHANGE] Config: with `sync.strategy: webhook` and `server.private_health: true`, BlogFlow no longer starts when `sync.webhook.path` is `/healthz`, `/readyz` or `/readyz/content`, also with a slash at the end or percent-encoding. v0.5.0 and 0.6.0 start, but answer a delivery to that path with `404`, so a push does not update the site. (One case did work: a path with a slash at the end, such as `/healthz/`, when the URL at the Git provider was longer, such as `/healthz/push`.) Change the path together with the upgrade, for example to `/api/webhook`, and change the URL at your Git provider too. Until you do, a Kubernetes rolling update keeps the old version running, and with Docker Compose or without a container the site is down. #424
+* [ENHANCEMENT] Config: BlogFlow now also logs a WARN when a reload cannot apply a changed `server.port`, `server.ops_port`, `server.tls_terminated`, `server.hsts_max_age`, `sync.clone_depth` or `sync.sparse_dirs`. It logs nothing for `server.hsts_max_age` without `server.tls_terminated`, or for `server.port` when `--port` is set. #413
 
 ### Security
+
+* [ENHANCEMENT] Config: the sync settings, logged on their own with `slog`, no longer show the webhook secret or the repository URL. v0.5.0 and 0.6.0 do not log them that way, so you do not need to replace a secret because of this. #408
 
 ## 0.6.0 / 2026-12-26
 

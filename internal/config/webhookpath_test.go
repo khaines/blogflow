@@ -105,6 +105,22 @@ func TestValidate_WebhookPathMetricsErrorWording(t *testing.T) {
 	}
 }
 
+// With private health the public listener answers the health paths with 404, so
+// each is refused as a webhook path, in the form of the /metrics message. #424
+func TestValidate_WebhookPathHealthErrorWording(t *testing.T) {
+	for _, path := range []string{"/healthz", "/readyz", "/readyz/content"} {
+		cfg := webhookConfig(path + "/")
+		cfg.Server.PrivateHealth, cfg.Server.OpsPort = true, 9090
+		got := pathErrors(Validate(cfg))
+		want := "sync.webhook.path: must not be " + path + " while server.private_health is true, " +
+			"because the public port answers that path with 404; use another path, for example /api/webhook, " +
+			"and change the webhook URL at your Git provider too"
+		if len(got) != 1 || got[0].Error() != want {
+			t.Errorf("%s: errors = %v, want %s", path, got, want)
+		}
+	}
+}
+
 // A path without a leading slash is one error, not two: the reserved-path rule is
 // an else-if on the shape check.
 func TestValidate_WebhookPathWithoutLeadingSlashIsOneError(t *testing.T) {

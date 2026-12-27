@@ -243,16 +243,16 @@ type ThemeConfig struct {
 }
 
 type ServerConfig struct {
-    Port              int           `yaml:"port"               validate:"required,min=1,max=65535"`
-    OpsPort           int           `yaml:"ops_port"           validate:"omitempty,min=0,max=65535"`   // 0 = no separate ops listener: health and readiness stay on the main port, and /metrics is not served unless metrics_public is true; 1-65535 = separate ops listener
+    Port              int           `yaml:"port"               validate:"required,min=1,max=65535"`  // restart-scoped
+    OpsPort           int           `yaml:"ops_port"           validate:"omitempty,min=0,max=65535"`   // restart-scoped; 0 = no separate ops listener: health and readiness stay on the main port, and /metrics is not served unless metrics_public is true; 1-65535 = separate ops listener
     MetricsPort       int           `yaml:"metrics_port"       validate:"omitempty,min=0,max=65535"`   // DEPRECATED alias for ops_port (backward compatibility)
     PrivateHealth     bool          `yaml:"private_health"     validate:"omitempty"`                   // restart-scoped; serve health/readiness only on the ops port
     MetricsPublic     bool          `yaml:"metrics_public"     validate:"omitempty"`                   // restart-scoped; serve /metrics on the public port (default false; use ops_port)
     ReadTimeout       time.Duration `yaml:"read_timeout"       validate:"required,min=1s"`
     WriteTimeout      time.Duration `yaml:"write_timeout"      validate:"required,min=1s"`
     IdleTimeout       time.Duration `yaml:"idle_timeout"       validate:"required,min=1s"`
-    TLSTerminated     bool          `yaml:"tls_terminated"     validate:"omitempty"`                   // true when behind a TLS-terminating LB/proxy
-    HSTSMaxAge        int           `yaml:"hsts_max_age"       validate:"omitempty,min=0,max=63072000"` // 0 disables HSTS; max 63072000 = 2 years
+    TLSTerminated     bool          `yaml:"tls_terminated"     validate:"omitempty"`                   // restart-scoped; true when behind a TLS-terminating LB/proxy
+    HSTSMaxAge        int           `yaml:"hsts_max_age"       validate:"omitempty,min=0,max=63072000"` // restart-scoped; sent only with tls_terminated; 0 sends max-age=0, which tells browsers to forget HSTS; max 63072000 = 2 years
     TrustedProxyCIDRs []string      `yaml:"trusted_proxy_cidrs" validate:"omitempty,dive,ip_or_cidr"`  // restart-scoped; site.yaml only, no environment variable. The reverse proxies whose request headers are believed: the client IP (X-Forwarded-For / X-Real-IP), the request ID (X-Request-Id) and the trace context (traceparent, tracestate, baggage). Rules in deployment-guide.md "Client IP resolution"
     CSP               CSPConfig     `yaml:"csp"`                                                      // startup-scoped; the three Content-Security-Policy source lists
 }
@@ -276,9 +276,9 @@ type SyncConfig struct {
     // AllowInsecureRepo is set, and credentials are never sent unencrypted.
     Repo        string   `yaml:"repo"`
     Branch      string   `yaml:"branch"`
-    CloneDepth  int      `yaml:"clone_depth"`
+    CloneDepth  int      `yaml:"clone_depth"`  // restart-scoped
     PollInterval string  `yaml:"poll_interval"`
-    SparseDirs  []string `yaml:"sparse_dirs"`
+    SparseDirs  []string `yaml:"sparse_dirs"`  // restart-scoped
     // AllowInsecureRepo permits http://, git://, file:// and local paths for
     // local development only. It does not permit a credential on http:// or
     // git://.
@@ -314,7 +314,7 @@ type FeedConfig struct {
 
 > **Immutability convention**: The `Config` struct returned by `Get()` is treated as immutable by convention. Fields are exported for read access but consumers MUST NOT modify the returned struct. The `atomic.Pointer` swap ensures each `Get()` returns a consistent snapshot.
 
-> **Logging redaction**: The `Config` struct implements `slog.LogValuer` to redact sensitive fields (webhook secret, any field matching secret patterns). When logged via structured logging, secret values appear as `[REDACTED]`.
+> **Logging redaction**: `Config`, `SyncConfig` and `WebhookConfig` implement `slog.LogValuer`. Logged as the value of a `slog` attribute, they show a webhook secret and a repository URL as `[REDACTED]`. `fmt`, `encoding/json`, and a value inside a slice, a map or another struct are not covered (`Config` masks its own `Sync`).
 
 > **Path validation**: Directory path fields (`PostsDir`, `PagesDir`, `MediaDir`) and `ThemeConfig.Path` use a custom `relpath` validator that rejects absolute paths (no leading `/`) and paths containing `..` components. The overlay FS provides ultimate containment, but schema-level validation provides defense in depth.
 
@@ -592,6 +592,8 @@ An empty variable is in one of three classes. **Unset** (`site.yaml` or the defa
 
 > **Restart-scoped sync fields.** `sync.repo`, `sync.branch` and `sync.allow_insecure_repo` are validated through the ordinary reload path, and the handlers do pick up new values, but the sync path captures the target at startup: the bootstrap clone in `cmd/blogflow/bootstrap.go` and the strategy's pull target are fixed for the life of the process. A reload that changes `sync.repo` or `sync.branch` logs `sync.repo change ignored until restart` (or the `sync.branch` twin) once per distinct configured value, and only when a restart would actually apply the change — a value supplied by `--content-repo` or `--content-branch` still wins after a restart, so a differing file value is not reported. While the process is still pulling an unencrypted or local repository, every successful reload also logs the `insecure content repository` WARN, keyed on the running target and not on the reloaded opt-in, because the opt-in cannot take effect until a restart either. Dropping the opt-in while `site.yaml` still names an unencrypted repository makes the reload fail validation: the old configuration stays active and `config reload failed` is logged. Treat all three as restart-scoped, like `search.enabled` (`001-full-text-search.md`), and never document a restart as optional for them. Tracking: #379.
 
+> **Listeners, HSTS and the git puller.** A reload that changes `server.port`, `server.ops_port`, `sync.clone_depth` or `sync.sparse_dirs` logs `<setting> change ignored until restart`, and one that would change the `Strict-Transport-Security` header (from `server.tls_terminated` and `server.hsts_max_age`) logs `Strict-Transport-Security change ignored until restart`. Not reported: `server.port` when `--port` is set, `server.hsts_max_age` without `server.tls_terminated`, `metrics_port` renamed to `ops_port` with the same number, the same `sparse_dirs` entries in another order or spelling, and the two `sync` values when the process started without a repository.
+
 > **Reload rate contract**: the active sync strategy decides when the configuration is read again, and the loader adds no interval of its own. The watch strategy waits for 500 ms without a further change; the poll strategy reloads at most once per `sync.poll_interval`, and only when the content changed; the webhook strategy reloads on its worker when a pull changed content or an earlier attempt failed, with pull starts at least 10 s apart, and without a puller once per accepted delivery, bounded by `sync.webhook.rate_limit` per client address; the sidecar strategy has its own contract (`overlay-filesystem.md`). The loader serialises reloads, so two callers cannot parse and swap at once, but it does not merge them: each call that arrives is served in turn.
 
 ### 2.7 Content Integrity & Isolation
@@ -675,13 +677,14 @@ If any pattern is detected, config loading fails with a `SecretInYAMLError` dire
 | 30 | Server timeout below the floor | `read_timeout: "200ms"` | `server.read_timeout: must be at least 1s (got 200ms)`; startup exits 1, or a reload keeps the running config |
 | 31 | Server timeouts changed on reload | `site.yaml` changes `idle_timeout` | Reload succeeds and `Get()` returns the new value, but both listeners keep the startup value. One WARN per changed field: `server.idle_timeout change ignored until restart` |
 | 32 | Empty env var for a CSP list | `BLOGFLOW_SERVER_CSP_IMG_SRC=` | Error `env var BLOGFLOW_SERVER_CSP_IMG_SRC is set but lists no sources`; startup exits 1 |
-| 33 | Webhook path that the public listener answers with 404 | `sync.webhook.path: /metrics` (or `/metrics/`, `//metrics`, `/%6Detrics`) with `sync.strategy: webhook` | Refused whatever `metrics_public` is: `sync.webhook.path: must not be /metrics, which is reserved for metrics; use another path, for example /api/webhook, and change the webhook URL at your Git provider too`. `/metrics-hook`, `/metrics/hook` and `/api/metrics` load; so does `/metrics` with `sync.strategy: watch` |
+| 33 | Webhook path that the public listener answers with 404 | `sync.webhook.path: /metrics` (or `/metrics/`, `//metrics`, `/%6Detrics`), `/healthz`, `/readyz` or `/readyz/content`, with `sync.strategy: webhook` | `/metrics` is refused whatever `metrics_public` is: `sync.webhook.path: must not be /metrics, which is reserved for metrics; use another path, for example /api/webhook, and change the webhook URL at your Git provider too`. The three health paths are refused only with `server.private_health: true`: startup exits 1, and a reload keeps the running configuration. With `false` they load. `/metrics-hook`, `/metrics/hook` and `/api/metrics` load; so does `/metrics` with `sync.strategy: watch` |
 | 34 | Request ID and trace headers from an unlisted peer | A peer outside server.trusted_proxy_cidrs sends X-Request-Id, traceparent, tracestate and baggage | None of the sent values reaches a handler. The response, the access log and the request header carry one new UUID v4. The span is a new root with no parent and no link, and the request context holds no baggage |
 | 35 | Trusted proxies changed on reload | site.yaml changes server.trusted_proxy_cidrs | Reload succeeds and Get() returns the new list, but the process keeps trusting the startup list, including a proxy that was removed. One WARN: server.trusted_proxy_cidrs change ignored until restart. A different spelling of the same list (10.0.0.1 and 10.0.0.1/32, order, duplicates) does not warn |
 | 36 | Webhook settings changed on reload | `site.yaml` changes `sync.strategy` or, with the webhook strategy running, any value under `sync.webhook` (path, allowed_events, allowed_ips, branch_filter, rate_limit, max_body_size) | Reload succeeds and Get() returns the new values, but the running webhook handler keeps the ones it was built from. One WARN per changed value, once until the value changes again, and again after a value returns to the running one and changes away again: `sync.strategy change ignored until restart`, `sync.webhook.allowed_ips change ignored until restart` with no fields, and the twins for the other keys with `running_webhook_…` and `config_webhook_…`. The webhook rows appear only while both the running and the reloaded strategy are webhook; a reloaded configuration that names another strategy gives only the sync.strategy line, and the old webhook settings stay in force. Another spelling of the same address list, another order of the same events, a repeated event and `max_body_size: 0` against 1048576 do not warn |
 | 37 | Secret file rotated while running | `BLOGFLOW_WEBHOOK_SECRET_FILE` names a file whose contents were replaced | Reload succeeds and Get() returns the new secret, but the running handler keeps the old one: deliveries signed with the old secret are still `200` and deliveries signed with the new one are `401` until the process restarts. One WARN: `sync.webhook.secret change ignored until restart`, with no value, length or digest. A file that is missing, unreadable or shorter than 32 bytes after trimming fails the whole reload (`config reload failed`), the running configuration and secret stay, and no drift row fires |
 | 38 | Webhook allowlist variable without an address | `sync.strategy: webhook` and `BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS=` (or only commas and spaces) | Refused: startup exits 1, and a reload keeps the running configuration |
 | 39 | Costly or unsafe structure | A key that is a list or a mapping, an alias, or too many keys | Return an error, exit code 1; a reload keeps the running configuration |
+| 40 | Port, HSTS or puller setting changed on reload | `site.yaml` changes `server.port`, `server.ops_port`, `server.tls_terminated`, `server.hsts_max_age`, `sync.clone_depth` or `sync.sparse_dirs` | Reload succeeds, the process keeps the startup value and logs a WARN as described in the note "Listeners, HSTS and the git puller" in [2.6 Dependencies](#26-dependencies) |
 
 ### 3.3 Integration Test Boundaries
 
@@ -973,7 +976,7 @@ graph LR
 
 ### 7.1 Logging Strategy
 
-All log entries include `component="config"` for filtering. Secret values are **never** logged — the `WebhookConfig.Secret` field is redacted in all log output.
+All log entries include `component="config"` for filtering. Secret values are **never** logged — BlogFlow logs the `WebhookConfig.Secret` field only in redacted form (see "Logging redaction" in section 2.4).
 
 > **Secret redaction in env override logs**: WARN logs for env var overrides redact values for secret-pattern fields. The log shows the field path and `value=REDACTED`, never the actual value. Secret-only env vars (`BLOGFLOW_WEBHOOK_SECRET`, `BLOGFLOW_GIT_TOKEN`, `BLOGFLOW_GIT_SSH_KEY`) are logged as: `"env var applied" var="BLOGFLOW_WEBHOOK_SECRET" field="sync.webhook.secret" value=REDACTED`.
 

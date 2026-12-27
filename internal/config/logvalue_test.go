@@ -73,3 +73,28 @@ func TestLogValueRedactsRepoURL(t *testing.T) {
 		t.Errorf("an empty Repo should stay empty, got: %s", buf.String())
 	}
 }
+
+// A SyncConfig or WebhookConfig that is logged on its own is masked like the one
+// inside a Config, and the logged value itself is not changed. #408
+func TestSyncConfig_LogValueRedacts(t *testing.T) {
+	const repo, secret = "repo-marker-value", "secret-marker-value"
+	cfg := Default()
+	cfg.Sync.Repo = "https://user:" + repo + "@host/org/content.git"
+	cfg.Sync.Webhook.Secret = secret
+
+	for name, value := range map[string]any{
+		"SyncConfig": cfg.Sync, "*SyncConfig": &cfg.Sync,
+		"WebhookConfig": cfg.Sync.Webhook, "Config": cfg,
+	} {
+		var buf bytes.Buffer
+		slog.New(slog.NewTextHandler(&buf, nil)).Info("x", "v", value)
+		slog.New(slog.NewJSONHandler(&buf, nil)).Info("x", "v", value)
+		out := buf.String()
+		if strings.Contains(out, repo) || strings.Contains(out, secret) || !strings.Contains(out, "[REDACTED]") {
+			t.Errorf("%s is not masked: %s", name, out)
+		}
+	}
+	if !strings.Contains(cfg.Sync.Repo, repo) || cfg.Sync.Webhook.Secret != secret {
+		t.Error("logging changed the configuration")
+	}
+}

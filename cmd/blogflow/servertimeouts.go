@@ -1,9 +1,11 @@
 package main
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"log/slog"
+	"path"
 	"slices"
 	"sort"
 	"strings"
@@ -30,18 +32,15 @@ type startupWebhookConfig struct {
 	secret        unlogged
 }
 
-// startupServerConfig is the set of startup-scoped values the running process
-// read once, at startup, and bound into its listeners and its route table: the
-// three timeouts (bound by server.New), which ports serve what (MetricsPublic),
-// whether the health endpoints are private (PrivateHealth), the trusted proxies,
-// and the sync strategy with its webhook settings. No reload can change them.
+// startupServerConfig is the set of values that the running process read once,
+// at startup, and that no reload can change: what server.New binds into its
+// listeners, route table and headers, and what the git puller and the sync
+// strategy were built from.
 //
-// csp is the strict policy the process sends, composed once from the startup
-// configuration; server.csp.*, site.base_url and server.tls_terminated all feed
-// it, so it is compared as a whole rather than field by field.
+// csp and hsts are header values, composed once from several settings, so each
+// is compared as a whole rather than field by field.
 //
-// Adding a field here is what makes a reload warn about it: see
-// warnStartupServerDrift. #413 tracks the remaining server.* fields.
+// A field here is compared only if warnStartupServerDrift has a row for it.
 type startupServerConfig struct {
 	read           time.Duration
 	write          time.Duration
@@ -52,6 +51,13 @@ type startupServerConfig struct {
 	trustedProxies string
 	syncStrategy   string
 	webhook        startupWebhookConfig
+	port           int
+	portFromFlag   bool // --port: a restart ignores server.port
+	opsPort        int
+	hsts           string
+	pulls          bool // a content repository is set, so a start builds a puller
+	cloneDepth     int
+	sparseDirs     string
 }
 
 // startupServerConfigFrom takes those values out of a loaded config.
@@ -66,7 +72,27 @@ func startupServerConfigFrom(cfg *config.Config) startupServerConfig {
 		trustedProxies: canonicalNetworks(cfg.Server.TrustedProxyCIDRs),
 		syncStrategy:   cfg.Sync.Strategy,
 		webhook:        startupWebhookConfigFrom(cfg),
+		port:           cfg.Server.Port,
+		opsPort:        cfg.Server.EffectiveOpsPort(),
+		hsts:           cmp.Or(server.HSTSHeader(cfg), "none"),
+		pulls:          cfg.Sync.Repo != "",
+		cloneDepth:     cfg.Sync.CloneDepth,
+		sparseDirs:     canonicalSparseDirs(cfg.Sync.SparseDirs),
 	}
+}
+
+// canonicalSparseDirs renders sync.sparse_dirs cleaned, without "." entries,
+// sorted and without duplicates, so another spelling of the same entries is not a
+// change.
+func canonicalSparseDirs(dirs []string) string {
+	var out []string
+	for _, d := range dirs {
+		if d = path.Clean(d); d != "." {
+			out = append(out, d)
+		}
+	}
+	slices.Sort(out)
+	return strings.Join(slices.Compact(out), ",")
 }
 
 // startupWebhookConfigFrom takes those values out of a loaded config.
@@ -134,6 +160,12 @@ func warnStartupServerDrift(running startupServerConfig, logger *slog.Logger) fu
 		if running.syncStrategy != "webhook" || next.syncStrategy != "webhook" {
 			next.webhook = running.webhook
 		}
+		if running.portFromFlag {
+			next.port = running.port
+		}
+		if !running.pulls {
+			next.cloneDepth, next.sparseDirs = running.cloneDepth, running.sparseDirs
+		}
 
 		for _, f := range []struct {
 			name                string
@@ -143,13 +175,18 @@ func warnStartupServerDrift(running startupServerConfig, logger *slog.Logger) fu
 			{"read_timeout", "server.read_timeout change ignored until restart — server timeouts are fixed at startup", running.read, next.read},
 			{"write_timeout", "server.write_timeout change ignored until restart — server timeouts are fixed at startup", running.write, next.write},
 			{"idle_timeout", "server.idle_timeout change ignored until restart — server timeouts are fixed at startup", running.idle, next.idle},
+			{"port", "server.port change ignored until restart — the listeners are fixed at startup", running.port, next.port},
+			{"ops_port", "server.ops_port change ignored until restart — the listeners are fixed at startup", running.opsPort, next.opsPort},
 			{"metrics_public", "server.metrics_public change ignored until restart — /metrics exposure is fixed at startup", running.metricsPublic, next.metricsPublic},
 			{"private_health", "server.private_health change ignored until restart — health endpoint exposure is fixed at startup", running.privateHealth, next.privateHealth},
 			{"trusted_proxy_cidrs", "server.trusted_proxy_cidrs change ignored until restart — a proxy that you removed stays trusted until then", running.trustedProxies, next.trustedProxies},
+			{"hsts", "Strict-Transport-Security change ignored until restart — it is fixed at startup from server.tls_terminated and server.hsts_max_age", running.hsts, next.hsts},
 			// The policy has no server.* name of its own: it is composed from
 			// three server.csp lists, site.base_url and server.tls_terminated.
 			{"csp", cspDriftMessage, running.csp, next.csp},
 			{"strategy", "sync.strategy change ignored until restart — the sync strategy is fixed at startup", running.syncStrategy, next.syncStrategy},
+			{"clone_depth", "sync.clone_depth change ignored until restart — the git puller is fixed at startup", running.cloneDepth, next.cloneDepth},
+			{"sparse_dirs", "sync.sparse_dirs change ignored until restart — the git puller is fixed at startup", running.sparseDirs, next.sparseDirs},
 			{"webhook_path", "sync.webhook.path change ignored until restart — webhook settings are fixed at startup", running.webhook.path, next.webhook.path},
 			{"webhook_allowed_ips", "sync.webhook.allowed_ips change ignored until restart — the old list stays in force until then", running.webhook.allowedIPs, next.webhook.allowedIPs},
 			{"webhook_allowed_events", "sync.webhook.allowed_events change ignored until restart — webhook settings are fixed at startup", running.webhook.allowedEvents, next.webhook.allowedEvents},

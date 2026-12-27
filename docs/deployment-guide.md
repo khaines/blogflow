@@ -1987,6 +1987,8 @@ Set `server.private_health: true` (requires `server.ops_port`) to **remove** `/h
 
 This protects against denial-of-service floods and readiness-state probing on the public listener while keeping lifecycle management intact: Kubernetes and Azure Container Apps execute probes against the container port **directly** — that traffic never traverses public ingress — so simply point your probes at the ops port.
 
+With `sync.strategy: webhook`, do not use one of these three paths as `sync.webhook.path`, not even with extra slashes or percent-encoding. BlogFlow does not start with such a path, because the main port answers these paths with `404`.
+
 | Port | `/healthz` | `/readyz` | `/readyz/content` | `/metrics` |
 |------|-----------|-----------|-------------------|------------|
 | Main (8080) | ❌ 404 | ❌ 404 | ❌ 404 | ❌ 404, unless `metrics_public: true` |
@@ -3089,12 +3091,9 @@ settings in this section do not change that.
 
 BlogFlow reads `metrics_public`, `private_health` and `ops_port` only at startup. Restart
 it after a change, and check the `metrics exposure` line in the log. A content sync also
-reloads the config, but it does not change which port serves what:
-
-- A changed `metrics_public` or `private_health` logs a WARN,
-  `server.<name> change ignored until restart`, with the running and the configured value.
-- A changed `ops_port` logs nothing yet
-  ([#413](https://github.com/khaines/blogflow/issues/413)).
+reloads the config, but it does not change which port serves what. A changed
+`metrics_public`, `private_health` or `ops_port` logs a WARN,
+`server.<name> change ignored until restart`, with the running and the configured value.
 
 **If your scraper gets no data**
 
@@ -3125,6 +3124,7 @@ every row here that fits:
 | Helm, with one of them set, and a `LoadBalancer` or `NodePort` Service | Change this first, as described under "Helm chart" above. Until you do, the new chart does not render. Argo CD and Flux then keep the old version running, with `/metrics` public |
 | Helm, and the port in `service.opsPort` or `service.metricsPort` is 8080, is the same as `service.port`, or differs from the port that `env` sets | Change it before the upgrade or together with it. If `env` sets a port, use that number. Otherwise choose another free port. Until you do, the new chart does not render. Argo CD and Flux then keep the old version running, with `/metrics` public unless `env` sets an ops port |
 | `sync.webhook.path` is `/metrics`, also with extra slashes | Change it together with the upgrade, for example to `/api/webhook`, and change the URL in your Git provider's webhook settings too. The new version does not start with this path. In Kubernetes, the old version then keeps running. With Docker Compose or without a container, the site is down. If you roll back, keep the new path: v0.5.0 accepts it too. If old settings bring `/metrics` back, change the URL at your Git provider back as well. Otherwise pushes get a 404, and new content does not appear |
+| `sync.webhook.path` is `/healthz`, `/readyz` or `/readyz/content`, also with a slash at the end, and `server.private_health` is on | Change it together with the upgrade, for example to `/api/webhook`, and change the URL in your Git provider's webhook settings too. Versions after 0.6.0 do not start with this path. In Kubernetes, the old version then keeps running. With Docker Compose or without a container, the site is down. If you roll back, keep the new path: older versions accept it too |
 | You must keep scraping the main port | Set `BLOGFLOW_SERVER_METRICS_PUBLIC=true`, and block `/metrics` for the internet at your proxy or ingress. Do not put `metrics_public` in `site.yaml` before the upgrade: v0.5.0 does not start with it |
 
 1. Choose a port that is free where BlogFlow runs. The examples use 9090, which is also
@@ -3833,7 +3833,7 @@ an empty `BLOGFLOW_SERVER_CSP_*` variable or, with `sync.strategy: webhook`, an 
 | `BLOGFLOW_SERVER_OPS_PORT` | Separate port for `/metrics` and health checks. See [Metrics exposure rules](#metrics-exposure-rules) | *(not set)* | All patterns |
 | `BLOGFLOW_SERVER_METRICS_PUBLIC` | Serve `/metrics` on the main port, to everyone who can reach the site | `false` | All patterns |
 | `BLOGFLOW_SERVER_TLS_TERMINATED` | Enable the HSTS header and `upgrade-insecure-requests` (an `https://` `site.base_url` also turns on the second) | `false` | Production patterns |
-| `BLOGFLOW_SERVER_HSTS_MAX_AGE` | HSTS max-age in seconds | `63072000` | Production patterns |
+| `BLOGFLOW_SERVER_HSTS_MAX_AGE` | HSTS max-age in seconds. To turn HSTS off, see below the table | `63072000` | Production patterns |
 | `BLOGFLOW_SERVER_CSP_IMG_SRC` | Hosts that images may come from. See [Content-Security-Policy rules](#content-security-policy-rules) | `'self',https:,data:` | All patterns |
 | `BLOGFLOW_SERVER_CSP_FONT_SRC` | Hosts that fonts may come from. See [Content-Security-Policy rules](#content-security-policy-rules) | `'self',https:` | All patterns |
 | `BLOGFLOW_SERVER_CSP_STYLE_SRC` | Hosts that stylesheets may come from. See [Content-Security-Policy rules](#content-security-policy-rules) | `'self'` | All patterns |
@@ -3848,3 +3848,12 @@ an empty `BLOGFLOW_SERVER_CSP_*` variable or, with `sync.strategy: webhook`, an 
 | `OTEL_METRICS_EXPORTER` | Enable OTel metrics bridge (set to `otlp`) | *(disabled)* | All patterns |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP collector/backend URL | — | All patterns |
 | `OTEL_SERVICE_NAME` | Service name in traces/metrics | `blogflow` | All patterns |
+
+**Turning HSTS off.** `server.tls_terminated: false` stops BlogFlow from sending
+`Strict-Transport-Security`, but a browser that has received it keeps using only HTTPS for
+your host and its subdomains until the `max-age` has passed, by default two years. To make
+browsers forget it, keep HTTPS working, keep `server.tls_terminated: true`, set
+`server.hsts_max_age: 0` and restart BlogFlow. Each browser forgets it only on its next
+visit over HTTPS, and one that does not come back keeps the rule until its `max-age` has
+passed. `BLOGFLOW_SERVER_TLS_TERMINATED` and `BLOGFLOW_SERVER_HSTS_MAX_AGE` override
+`site.yaml`: if one of them is set, give it the value named here.
