@@ -932,7 +932,7 @@ procedure that is safe in every state:
 | `.blogflow-*` directories keep coming back | Re-clone fails repeatedly (remote down, auth, `ENOSPC`) | Fix the underlying sync failure; check the `gitops.reclone` span and the log lines named above |
 | The repo itself contains `.blogflow-*` paths | Content repos must not commit reserved paths; they are hidden and left alone, and the sync continues | Remove them upstream if they are unexpected. Nothing is served from them |
 | Sync errors mention `check sync.branch` | The configured branch is not in the fetched repository | Correct `sync.branch`, then let the next sync pull; no volume work needed |
-| Auth failures after changing `sync.repo` | Credentials stored only in `.git/config` are not forwarded to the new URL (the "sync.repo no longer matches" warning says so) | Configure `BLOGFLOW_GIT_TOKEN` for the new remote or, outside Kubernetes, an SSH key; deleting the content directory is the last resort |
+| Auth failures after changing `sync.repo` | Credentials stored only in `.git/config` are not forwarded to the new URL (the "sync.repo no longer matches" warning says so) | Configure `BLOGFLOW_GIT_TOKEN` for an `https://` URL, or an [SSH key](#ssh-key-requirements) for an SSH address; deleting the content directory is the last resort |
 | Webhook pod shows no new content after a push | Either the pull failed (the delivery was still acked) or `--content` is unset so pulled content is not served | Check the `webhook sync:` log lines and `blogflow_sync_pull_total{trigger="webhook"}`; if the log says `--content is not set`, add `--content` to the args |
 | Poll deployment never picks up changes | `--content` is unset, so the poll strategy logs an ERROR and does not pull at all (the checkout would land outside the served overlay) | Add `--content` to the container args; the startup log says which arm was taken |
 | Updates stopped, or the site shows only the built-in pages after a start, and a log line contains `did not finish within its time limit` | The Git server did not answer, or the download took too long. BlogFlow stops waiting after 2 minutes at startup and for a webhook pull, and after 10 minutes for a poll pull | Check the Git server and the network. With `poll`, BlogFlow then tries again by itself. With `webhook`, push again or redeliver. With `watch` or `sidecar`, restart BlogFlow: it pulls only when it starts. If the download always takes too long, use `poll` (limit: 10 minutes), or use [git-sync](#pattern-2-kubernetes--git-sync-sidecar) with a higher `--sync-timeout` in both its containers (default: 2 minutes) |
@@ -1029,14 +1029,56 @@ go-git uses this as `x-access-token` basic auth (GitHub convention).
 
 **Option B: SSH deploy key**
 
-Do not use an SSH key with this pattern. Use a token (Option A), or use
-[Pattern 2](#pattern-2-kubernetes--git-sync-sidecar), where git-sync pulls over SSH.
+This needs a BlogFlow version after v0.5.0. It also needs two files, the
+deploy key and a `known_hosts` file. [SSH key requirements](#ssh-key-requirements) says what
+they must contain, and why the volume needs `defaultMode` and `fsGroup`.
+Register the deploy key as read-only at your Git provider.
 
-This pattern sets `fsGroup`, and Kubernetes then lets the group read every file in a Secret
-volume, even with `defaultMode: 0400`. BlogFlow refuses such a key: it logs
-`content bootstrap: failed to load git auth` and does not pull
-([#459](https://github.com/khaines/blogflow/issues/459)). Without
-`fsGroup`, BlogFlow cannot read the key.
+```bash
+kubectl create secret generic blogflow-git-ssh \
+  --from-file=ssh-key=/path/to/deploy_key \
+  --from-file=known_hosts=/path/to/known_hosts \
+  -n blogflow
+```
+
+Set `sync.repo` to the SSH address, for example `git@github.com:your-org/your-content.git`.
+In the Deployment, remove `BLOGFLOW_GIT_TOKEN` if it is there. Add these lines, and keep all
+the others:
+
+```yaml
+spec:
+  template:
+    spec:
+      securityContext:
+        fsGroup: 65532          # already set in examples/k8s/webhook
+      containers:
+        - name: blogflow
+          env:
+            - name: BLOGFLOW_GIT_SSH_KEY
+              value: /etc/blogflow/ssh/ssh-key
+            - name: SSH_KNOWN_HOSTS
+              value: /etc/blogflow/ssh/known_hosts
+          volumeMounts:
+            - name: git-ssh
+              mountPath: /etc/blogflow/ssh
+              readOnly: true
+      volumes:
+        - name: git-ssh
+          secret:
+            secretName: blogflow-git-ssh
+            defaultMode: 0400
+```
+
+If a NetworkPolicy limits egress, allow TCP 22 too: see [Security notes](#security-notes-2).
+
+Apply the changed ConfigMap and Deployment in the same way as you deployed them. If that also
+applies `secret.yaml`, the file must contain your real webhook secret: see [Secrets](#secrets).
+The changed Deployment starts a new pod. Check its log, because the pod can become ready although
+BlogFlow cannot pull. The log must contain `repository cloned successfully` or `repository
+already up to date`. If it contains an error, look for it in the table under [SSH key
+requirements](#ssh-key-requirements). If the pod restarts and its log contains `cloning
+repository` but neither of these lines, or if the error contains `did not finish within its time
+limit`, the Git server has probably not answered: check that egress to TCP 22 is allowed.
 
 **Option C: No auth (public repos)**
 
@@ -1229,9 +1271,10 @@ Do not rely on `poll_interval` alongside `strategy: webhook`; it is inert.
 #### Kubernetes considerations for multi-replica deployments
 
 - **Egress** — Each pod needs egress to the git remote. Ensure your
-  NetworkPolicy allows HTTPS (TCP 443) outbound.
-- **Auth** — Pass git credentials via `BLOGFLOW_GIT_TOKEN` environment variable
-  sourced from a Kubernetes Secret.
+  NetworkPolicy allows HTTPS (TCP 443) outbound, or TCP 22 for an SSH address.
+- **Auth** — Pass git credentials from a Kubernetes Secret: a token in `BLOGFLOW_GIT_TOKEN`, as in
+  the [Key Webhook Excerpt](#key-webhook-excerpt), or an SSH key as a mounted file, as in
+  [Authentication setup](#authentication-setup-1), Option B.
 - **Storage** — For webhook multi-replica, use a StatefulSet so each replica
   gets its own PVC, or switch to `emptyDir` volumes (content is re-cloned on
   restart). The sidecar pattern already uses `emptyDir` by default.
@@ -3065,15 +3108,11 @@ BlogFlow loads git authentication from environment variables at startup via
 
 ### SSH key requirements
 
-On Kubernetes, a key from a Secret volume does not work
-([#459](https://github.com/khaines/blogflow/issues/459)): use a token, or
-[Pattern 2](#pattern-2-kubernetes--git-sync-sidecar) with an SSH key.
-
-To pull over SSH (`ssh://` or `user@host:path`) elsewhere, give BlogFlow two files:
+To pull over SSH (`ssh://` or `user@host:path`), give BlogFlow two files:
 
 | File | Variable with its path | What it must be |
 |---|---|---|
-| Private key | `BLOGFLOW_GIT_SSH_KEY` | The deploy key, with permissions `0600` or `0400`. BlogFlow logs in as the user `git` |
+| Private key | `BLOGFLOW_GIT_SSH_KEY` | The deploy key, with permissions `0600` or `0400`. If the file belongs to a different user than the one that runs BlogFlow, versions after v0.5.0 also accept `0640` and `0440`. BlogFlow logs in as the user `git` |
 | Known hosts | `SSH_KNOWN_HOSTS` | The public host keys of your Git server, in the `known_hosts` format |
 
 The container image has no `known_hosts` file, so the second file is always needed there.
@@ -3081,6 +3120,21 @@ Copy the host keys from your Git provider's documentation, for example
 [GitHub's SSH keys](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints).
 Copy the lines of every key type: with only one, the connection can fail although the key is correct.
 Do not rely on `ssh-keyscan` alone: it prints the key of whatever server answers.
+
+With `0640` or `0440`, every member of the file's group can read the key, so use a group that has
+no other members.
+
+**On Kubernetes,** both files can come from a Secret volume, with a BlogFlow version after
+v0.5.0. Mount the Secret only in the BlogFlow container. Set `defaultMode: 0400` on the volume
+and `fsGroup: 65532` in the pod's `securityContext`. The key then belongs to root, and
+BlogFlow's group can read it. Without `defaultMode`, every user can read the key, and BlogFlow
+refuses it. Without `fsGroup`, user 65532 cannot read it. Do not run BlogFlow as root: it then
+refuses a key that the group can read. [Pattern 3](#authentication-setup-1) shows all the
+settings.
+
+BlogFlow reads the private key only when it starts. To replace it, add the new key at your Git
+provider, change the file or the Secret, and restart BlogFlow. Delete the old key at the
+provider after BlogFlow has pulled with the new one.
 
 If a file is missing or wrong, BlogFlow starts but cannot pull. A site that already has a
 checkout keeps its old content. A new site shows only the built-in pages. Look for these
@@ -3091,9 +3145,11 @@ errors in the log:
 | `unable to find any valid known_hosts file` | Set `SSH_KNOWN_HOSTS` to the path of the file inside the container, and check that the file is mounted |
 | `knownhosts: key mismatch` | The server sent a key that is not in your file. Compare your file with all the keys that your provider publishes, and correct the lines that are missing or different. If your file already has all of them, somebody may be intercepting the connection: do not add the key that the server sent |
 | `knownhosts: key is unknown` | Your file has no line for this host and port. Add the lines that your provider publishes. For a port other than 22, the name in the line is `[host]:port` |
-| `permission denied` | Make both files readable for the user that runs BlogFlow. In the container image, that is user 65532 |
+| `permission denied` | Make both files readable for the user that runs BlogFlow. In the container image, that is user 65532. On Kubernetes, check `fsGroup`, as described above |
 | `SSH key not accessible` | Set `BLOGFLOW_GIT_SSH_KEY` to the path of the key inside the container, and check that the file is mounted |
-| `unsafe permissions` | Set the permissions of the key file to `0400`. This does not help for a key from a Kubernetes Secret volume: see the start of this section |
+| `unsafe permissions` | Set the permissions of the key file to `0400`. For a Kubernetes Secret volume, set `defaultMode: 0400`. If the message then shows `440`, BlogFlow is v0.5.0 or older, or it runs as root: see the Kubernetes paragraph above |
+| `unable to authenticate` | The Git server did not accept the key. Add its public half as a deploy key to the repository in `sync.repo`, then restart BlogFlow |
+| `loading SSH key`, without `permission denied` | The file is not a private key that BlogFlow can use. `BLOGFLOW_GIT_SSH_KEY` must be the path of the private key, not of the `.pub` file, and the key must not have a passphrase |
 
 ### Token auth
 
@@ -3295,6 +3351,18 @@ deployment, change settings in Git, because it can undo a change made by hand:
   v0.5.0 may delete the checkout when a fetch fails, and the site then has only the
   embedded defaults until a clone succeeds. Only the `poll` strategy tries again by itself.
   Otherwise, restart BlogFlow when the repository can be reached.
+
+  **If BlogFlow reads an SSH key that the file's group can read,** v0.5.0 and older refuse the
+  key and do not pull. With an `emptyDir`, the site then shows only the built-in pages. The group
+  can read a key from a Kubernetes Secret volume with `fsGroup`, and every key file with mode
+  `0640` or `0440`. A key that only git-sync reads is not affected.
+
+  Outside Kubernetes, first make BlogFlow's user the owner of the file and set its mode to `0400`.
+  On Kubernetes, change to a token first: while the new version still runs, set an `https://`
+  repository URL and `BLOGFLOW_GIT_TOKEN`, and remove `BLOGFLOW_GIT_SSH_KEY`, because it wins over
+  the token. Restart BlogFlow. The log must contain `repository cloned successfully` or
+  `repository already up to date`. Your repository URL has then changed, so do not skip "Remove the
+  old checkout" in the numbered steps after this list.
 
 - **Check your proxy.** Those versions accept `X-Request-Id`, `traceparent`, `tracestate` and
   `baggage` from everyone, so keep the proxy settings that remove or replace them, also when you
@@ -3634,8 +3702,8 @@ an empty `BLOGFLOW_SERVER_CSP_*` variable or, with `sync.strategy: webhook`, an 
 | `BLOGFLOW_WEBHOOK_SECRET_FILE` | Path to a file holding the webhook secret, for mounted secrets (v0.2.0 and later). Used instead of `BLOGFLOW_WEBHOOK_SECRET` if both are set | — | Webhook patterns (3, 4) |
 | `BLOGFLOW_GIT_TOKEN` | Git PAT or GitHub App token | — | Webhook patterns (3, 4) |
 | `BLOGFLOW_GIT_TOKEN_FILE` | Path to a file holding the git token, for mounted secrets. Used instead of `BLOGFLOW_GIT_TOKEN` if both are set | — | Webhook patterns (3, 4) |
-| `BLOGFLOW_GIT_SSH_KEY` | Path to SSH private key file. See [SSH key requirements](#ssh-key-requirements) | — | Pattern 4 and `sync.strategy: poll`; not from a Kubernetes Secret |
-| `SSH_KNOWN_HOSTS` | Path to a `known_hosts` file with the host keys of your Git server. Needed to pull over SSH. See [SSH key requirements](#ssh-key-requirements) | — | Pattern 4 and `sync.strategy: poll`, with an SSH repository URL |
+| `BLOGFLOW_GIT_SSH_KEY` | Path to SSH private key file. See [SSH key requirements](#ssh-key-requirements) | — | Webhook patterns (3, 4) and `sync.strategy: poll`, with an SSH repository URL |
+| `SSH_KNOWN_HOSTS` | Path to a `known_hosts` file with the host keys of your Git server. Needed to pull over SSH. See [SSH key requirements](#ssh-key-requirements) | — | Webhook patterns (3, 4) and `sync.strategy: poll`, with an SSH repository URL |
 | `BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS` | Addresses or CIDR ranges that may send webhook deliveries, separated by commas. Replaces `sync.webhook.allowed_ips`. With `sync.strategy: webhook`, BlogFlow does not start if the variable is set but lists no address. If the variable is not set and BlogFlow finds no list in `site.yaml` either, it accepts correctly signed deliveries from every address; [some deployments](#server-timeout-rules) do not read `site.yaml` | — | Webhook patterns (3, 4) |
 | `BLOGFLOW_SERVER_PORT` | HTTP listen port | `8080` | All patterns |
 | `BLOGFLOW_SERVER_OPS_PORT` | Separate port for `/metrics` and health checks. See [Metrics exposure rules](#metrics-exposure-rules) | *(not set)* | All patterns |

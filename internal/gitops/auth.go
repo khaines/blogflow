@@ -3,6 +3,7 @@ package gitops
 
 import (
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"strings"
@@ -126,9 +127,7 @@ func (a *AuthConfig) Validate() error {
 		if err != nil {
 			return fmt.Errorf("gitops: SSH key not accessible: %w", err)
 		}
-		if info.Mode().Perm()&0o077 != 0 {
-			return fmt.Errorf("gitops: SSH key %s has unsafe permissions %o; must be 0600 or 0400", a.SSHKeyPath, info.Mode().Perm())
-		}
+		return checkKeyMode(a.SSHKeyPath, info, os.Geteuid())
 	case AuthToken:
 		if a.Token == "" {
 			return fmt.Errorf("gitops: token auth configured but token is empty")
@@ -137,6 +136,23 @@ func (a *AuthConfig) Validate() error {
 		// valid
 	default:
 		return fmt.Errorf("gitops: unknown auth method: %d", a.Method)
+	}
+	return nil
+}
+
+// checkKeyMode refuses a key file that gives its group or other users any
+// access, with one exception: the group may read a file that another user than
+// euid owns. Kubernetes delivers a Secret volume with fsGroup and defaultMode
+// 0400 like that (owner root, mode 0440). A process that runs as root gets no
+// exception for a file that root owns: that file is its own, and it can read it
+// without the group bit. If the owner is unknown, there is no exception either.
+func checkKeyMode(path string, info fs.FileInfo, euid int) error {
+	forbidden := fs.FileMode(0o077)
+	if uid, ok := fileOwner(info); ok && uid != euid {
+		forbidden = 0o037
+	}
+	if info.Mode().Perm()&forbidden != 0 {
+		return fmt.Errorf("gitops: SSH key %s has unsafe permissions %o; must be 0600 or 0400 (group read is allowed only if another user owns the file)", path, info.Mode().Perm())
 	}
 	return nil
 }
