@@ -540,8 +540,9 @@ func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
 		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 		// The strict policy is the floor for every response. Handlers may raise
-		// it for the two shapes that need more (pages that render Mermaid, and
-		// operator-authored static HTML homepages); they never remove it.
+		// it for the two shapes that need more (pages that show a Mermaid diagram
+		// from a post or page, and operator-authored static HTML homepages); they
+		// never remove it.
 		w.Header().Set("Content-Security-Policy", s.strictCSP)
 		w.Header().Set("Permissions-Policy",
 			"camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=(), interest-cohort=()")

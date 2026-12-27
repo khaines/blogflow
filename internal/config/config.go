@@ -153,9 +153,9 @@ func (s ServerConfig) StaticResourcePolicy() string {
 // An empty list is a validation error: omit the key to use the default, or list
 // only 'none' (images and fonts) to allow nothing. style_src exists so a theme
 // that ships inline <style> blocks can opt back into 'unsafe-inline' or list the
-// hash of a block (the default theme needs neither; pages that render Mermaid
-// diagrams get 'unsafe-inline' automatically). A list can hold 32 sources of up
-// to 256 bytes each, and the three lists together at most 1536 bytes.
+// hash of a block (the default theme needs neither; pages that show a Mermaid
+// diagram from a post or page get 'unsafe-inline'). A list can hold 32 sources of
+// up to 256 bytes each, and the three lists together at most 1536 bytes.
 //
 // The lists are read when the server is constructed — like tls_terminated and
 // hsts_max_age — so a change takes effect on restart. A reload that would

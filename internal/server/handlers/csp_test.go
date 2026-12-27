@@ -1,6 +1,7 @@
 // Content-Security-Policy behavior of the content handlers: the two response
 // shapes that are allowed to differ from the strict default policy are pages
-// that render Mermaid diagrams, and an operator-authored static homepage.
+// that show a Mermaid diagram from a post or page, and an operator-authored
+// static homepage.
 package handlers_test
 
 import (
@@ -19,8 +20,7 @@ import (
 	"github.com/khaines/blogflow/internal/theme"
 )
 
-// cspDeps builds Deps whose post/page templates render the post body verbatim,
-// which is what the Mermaid detection looks at.
+// cspDeps builds Deps whose post/page templates render the post body verbatim.
 func cspDeps(t *testing.T, posts, pages []*content.Post, cfg *config.Config, homepage string) *handlers.Deps {
 	t.Helper()
 
@@ -210,10 +210,10 @@ func TestStaticHomeHonoursConfiguredHosts(t *testing.T) {
 	}
 }
 
-// The widening is recognized from the rendered HTML, so text that merely looks
-// like Mermaid markup must not widen anything: a post whose title, paragraph,
-// code span or code block contains the literal attribute is still plain text,
-// and html/template escapes it into &#34; on the way out.
+// Text that merely looks like Mermaid markup must not widen anything: a post
+// whose title, paragraph, code span or code block contains the literal attribute
+// is still plain text. The policy follows the code blocks of the rendered body,
+// and the renderer escapes that text.
 func TestMermaidTextDoesNotWidenThePolicy(t *testing.T) {
 	t.Parallel()
 
@@ -254,8 +254,7 @@ func TestSearchPageNeverWidens(t *testing.T) {
 	cfg := config.Default()
 	cfg.Search.Enabled = true
 	deps := cspDeps(t, nil, nil, cfg, "post_list")
-	// A theme whose search template renders a diagram, which is the shape that
-	// would widen a post.
+	// A theme whose search template writes a diagram itself.
 	deps.Theme = cspThemeWithSearch(t)
 
 	req := httptest.NewRequest(http.MethodGet, "/search?q=class%3D%22mermaid%22", nil)

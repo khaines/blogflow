@@ -1,19 +1,19 @@
 // Package csp builds the Content-Security-Policy header value BlogFlow sends.
 //
 // The policy is composed in one place so every response variant — pages a theme
-// renders, pages that render Mermaid client-side, and the operator-authored
-// static homepage — is assembled from the same directives and the same
-// operator-configurable source lists (server.csp.*).
+// renders, pages that show a Mermaid diagram from a post or page, and the
+// operator-authored static homepage — is assembled from the same directives and
+// the same operator-configurable source lists (server.csp.*).
 //
 // The default theme ships all of its CSS in /static/css/main.css and the
 // Markdown renderer marks aligned table cells with a class, so a themed page
 // needs no style-src 'unsafe-inline'. Two shapes are different.
 //
-// A page that renders a Mermaid diagram gets Variant InlineStyles: mermaid.js
-// writes the diagram's CSS into a <style> element while it draws, in the browser,
-// so the rule text does not exist when the header is sent and its hash cannot be
-// known in advance. BlogFlow also sends no per-response nonce, which a nonce
-// would have to match.
+// A page that shows a Mermaid diagram from a post or page gets Variant
+// InlineStyles: mermaid.js writes the diagram's CSS into a <style> element while
+// it draws, in the browser, so the rule text does not exist when the header is
+// sent and its hash cannot be known in advance. BlogFlow also sends no
+// per-response nonce, which a nonce would have to match.
 //
 // A static: homepage gets Variant StaticPage. It is not wrapped by a theme and
 // manages its own markup, so it may run its own scripts, load its own files and
@@ -37,8 +37,9 @@ const (
 	Strict Variant = iota
 
 	// InlineStyles is Strict with 'unsafe-inline' in style-src and without its
-	// hashes. It is used for responses that run Mermaid, which injects a <style>
-	// element into its SVG at runtime. Every other directive is unchanged.
+	// hashes. It is used for responses that show a Mermaid diagram from a post or
+	// page, because Mermaid injects a <style> element into its SVG at runtime.
+	// Every other directive is unchanged.
 	InlineStyles
 
 	// StaticPage is the relaxed policy for an operator-authored static homepage

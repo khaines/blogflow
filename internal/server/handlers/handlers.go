@@ -78,12 +78,12 @@ type Deps struct {
 	staticHomeWarned atomic.Pointer[xmlKey]
 
 	// inlineCSP and staticCSP are the two policies that replace the middleware's
-	// strict one: pages with a Mermaid diagram, and a static: homepage. They are
-	// built once, from the startup configuration, because the policy is fixed at
-	// startup (server.csp.*, site.base_url, server.tls_terminated). SetConfig
-	// does not touch them: a reload that would change the policy logs a warning
-	// in cmd/blogflow and a restart applies it. Both are plain strings, so a
-	// request never rebuilds or joins a policy.
+	// strict one: pages that show a Mermaid diagram from a post or page, and a
+	// static: homepage. They are built once, from the startup configuration,
+	// because the policy is fixed at startup (server.csp.*, site.base_url,
+	// server.tls_terminated). SetConfig does not touch them: a reload that would
+	// change the policy logs a warning in cmd/blogflow and a restart applies it.
+	// Both are plain strings, so a request never rebuilds or joins a policy.
 	inlineCSP string
 	staticCSP string
 }
@@ -681,13 +681,14 @@ func renderTemplate(w http.ResponseWriter, r *http.Request, deps *Deps, name str
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
-	// Only pages that actually contain a Mermaid diagram need inline styles:
+	// Only a page that shows a Mermaid diagram needs inline styles:
 	// mermaid.js writes the diagram's CSS into a <style> element while it draws,
 	// in the browser, so the rule text does not exist when the header is sent and
 	// its hash cannot be known in advance. A nonce would have to match a value
 	// that changes with every response, and BlogFlow sends none. Every other page
-	// keeps the strict policy from securityHeadersMiddleware.
-	if hasMermaidDiagram(buf.Bytes()) {
+	// keeps the strict policy from securityHeadersMiddleware. showsDiagram
+	// decides from the posts, not from markup in the page.
+	if showsDiagram(buf.Bytes(), data) {
 		w.Header().Set("Content-Security-Policy", deps.inlineCSP)
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -695,14 +696,23 @@ func renderTemplate(w http.ResponseWriter, r *http.Request, deps *Deps, name str
 	_, _ = buf.WriteTo(w)
 }
 
-// hasMermaidDiagram reports whether rendered HTML contains a Mermaid diagram
-// that the default theme's mermaid-init.js will turn into an SVG. The shipped
-// content pipeline emits <pre><code class="language-mermaid">; the plain
-// "mermaid" class is also matched so a theme or a raw-HTML post that emits the
-// pre-converted markup keeps working.
-func hasMermaidDiagram(html []byte) bool {
-	return bytes.Contains(html, []byte(`class="language-mermaid"`)) ||
-		bytes.Contains(html, []byte(`class="mermaid"`))
+// showsDiagram reports whether the response shows a Mermaid diagram of a post or
+// page. The route's post or page counts by its body. A listed post counts if the
+// template printed its body.
+func showsDiagram(page []byte, data *PageData) bool {
+	for _, p := range []*content.Post{data.Post, data.Page} {
+		if p != nil && p.HasMermaid() {
+			return true
+		}
+	}
+	for _, p := range data.Posts {
+		// A body longer than the page was not printed. This test comes first because
+		// the other two read, and the last one copies, the whole body.
+		if len(p.Content) <= len(page) && p.HasMermaid() && bytes.Contains(page, []byte(p.Content)) {
+			return true
+		}
+	}
+	return false
 }
 
 // queryInt reads an integer query parameter with a default value.

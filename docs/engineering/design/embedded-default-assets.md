@@ -536,9 +536,9 @@ Embedded assets are **outputs**, not inputs — they are authored by the BlogFlo
 1. **The response header is the only policy BlogFlow sends.** `base.html` has no `<meta>` policy. A second copy would be enforced together with the header and could not follow the configured source lists.
 2. **`internal/csp` composes every policy.** No other package builds or edits a policy string.
 3. **The middleware sets the strict policy** on every response that passes through it, on the public and the ops listener. The exception is the minimal 404 that `publicPathGuard` writes before the middleware, for `/metrics` when it is not public and for the health paths when `private_health` is on. It carries no policy.
-4. **A handler may replace the strict policy with another `internal/csp` variant, and never removes the header.** There are two: pages with a Mermaid diagram, which add `'unsafe-inline'` to `style-src`, and the `static:` homepage, which gets a relaxed policy for hand-written HTML and `Cross-Origin-Opener-Policy: same-origin-allow-popups`. Both leave out the hashes of `server.csp.style_src`, because browsers ignore `'unsafe-inline'` next to a hash. The search page always keeps the strict policy, because it shows visitor input.
+4. **A handler may replace the strict policy with another `internal/csp` variant, and never removes the header.** There are two. The response for a post or page with a Mermaid code block, and a list that prints the whole body of such a post, add `'unsafe-inline'` to `style-src`. The `static:` homepage gets a relaxed policy for hand-written HTML and `Cross-Origin-Opener-Policy: same-origin-allow-popups`. Both variants leave out the hashes of `server.csp.style_src`, because browsers ignore `'unsafe-inline'` next to a hash. The search page always keeps the strict policy, because it shows visitor input.
 5. **The policy is fixed at startup.** All variants come from the same startup configuration. A reload that would change the policy logs a warning, and a restart applies it.
-6. **A theme cannot remove the policy or allow other scripts or hosts.** It can allow inline styles on a page, because any page whose HTML contains Mermaid markup gets `'unsafe-inline'` in `style-src`. For the same reason, `style-src` does not protect against HTML that is injected into a rendered page. An operator can change the image, font and style sources with `server.csp`.
+6. **A theme cannot remove the policy or allow other scripts or hosts.** Mermaid markup in a template does not allow inline styles either, because BlogFlow looks for the diagram in the post or page, not in the template's markup. Where a response allows inline styles, `style-src` does not protect against injected styles. An operator can change the image, font and style sources with `server.csp`.
 
 The strict policy with the default configuration:
 
@@ -618,7 +618,7 @@ graph LR
 | **R**epudiation | ❌ | All changes to `defaults/` are tracked in git history | Git history provides full audit trail |
 | **I**nformation Disclosure | ❌ | Embedded defaults contain no secrets, credentials, or internal paths | Defaults are public by design |
 | **D**enial of Service | ✅ | Extremely large file embedded in `defaults/` bloats binary and memory usage | CI check: total embedded size must be < 100 KB; PR review for any new file in `defaults/` |
-| **E**levation of Privilege | ✅ | User overrides `base.html` to try to weaken the policy, enabling XSS in user-controlled content | Server sets the CSP response header — a theme cannot remove it or allow other scripts; it can only allow inline styles, with Mermaid markup; layer priority is explicit; operators control which volumes are mounted; monitoring alerts on template changes in theme layer |
+| **E**levation of Privilege | ✅ | User overrides `base.html` to try to weaken the policy, enabling XSS in user-controlled content | Server sets the CSP response header — a theme cannot remove it or allow other scripts; layer priority is explicit; operators control which volumes are mounted; monitoring alerts on template changes in theme layer |
 
 ### 6.4 Mitigations & Residual Risks
 
