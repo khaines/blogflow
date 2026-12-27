@@ -66,12 +66,9 @@ siteConfig:
   content:
     posts_dir: posts
     pages_dir: pages
-    media_dir: media
     posts_per_page: 10
-    date_format: "January 2, 2006"
+    date_format: "January 2, 2006"  # no effect yet
     summary_length: 200
-  theme:
-    name: default
   server:
     port: 8080
     # -- Do not set the ops port here: it has no effect (#383). Set service.opsPort
@@ -109,10 +106,6 @@ siteConfig:
     # -- address here. See docs/deployment-guide.md#client-ip-resolution.
     # trusted_proxy_cidrs:
     #   - 10.244.3.7/32
-  cache:
-    enabled: true
-    ttl: 1h
-    max_entries: 1000
   sync:
     strategy: watch
     webhook:

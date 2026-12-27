@@ -33,20 +33,9 @@ site:
 content:
   posts_dir: "posts"          # Directory for blog posts (relative to content root)
   pages_dir: "pages"          # Directory for static pages (about, contact, etc.)
-  media_dir: "media"          # Directory for images and other media
   posts_per_page: 10          # Number of posts on the index page (1–100)
-  date_format: "January 2, 2006"  # Go time format for displayed dates
-                                   # See: https://pkg.go.dev/time#pkg-constants
+  date_format: "January 2, 2006"  # no effect yet
   summary_length: 200         # Characters to extract for post summaries (50–1000)
-
-# ---------------------------------------------------------------------------
-# Theme — select and configure the visual theme
-# ---------------------------------------------------------------------------
-theme:
-  name: "default"             # Theme name (matches a theme directory or "default")
-  path: ""                    # Path to custom theme directory (leave empty for default)
-                              # When set, templates and static files from this path
-                              # overlay the embedded defaults
 
 # ---------------------------------------------------------------------------
 # Server — HTTP server tuning
@@ -103,15 +92,6 @@ server:
   # hsts_max_age: 63072000   # HSTS max-age in seconds (default: 63072000 = 2 years).
                               # Only used when tls_terminated is true.
                               # Override: BLOGFLOW_SERVER_HSTS_MAX_AGE
-
-# ---------------------------------------------------------------------------
-# Cache — in-memory rendered content cache
-# ---------------------------------------------------------------------------
-cache:
-  enabled: true               # Enable/disable the render cache
-                              # Override: BLOGFLOW_CACHE_ENABLED
-  ttl: "1h"                   # Time-to-live for cached entries (max 24h)
-  max_entries: 1000           # Maximum number of cached pages (0–100000)
 
 # ---------------------------------------------------------------------------
 # Sync — how BlogFlow detects content changes

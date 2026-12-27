@@ -172,7 +172,7 @@ classDef muted     fill:#6b7280,stroke:#4b5563,color:#fff
 | Class       | Use for                          | Examples                                      |
 | ----------- | -------------------------------- | --------------------------------------------- |
 | `primary`   | BlogFlow core components         | Server, OverlayFS, Theme Engine               |
-| `secondary` | Supporting / internal components | Config, Scanner, Cache                        |
+| `secondary` | Supporting / internal components | Config, Scanner                               |
 | `external`  | External systems                 | GitHub, git-sync, Browser, Prometheus         |
 | `storage`   | Data, files, volumes             | Content dir, PVC, embed.FS, ConfigMap         |
 | `danger`    | Errors, anti-patterns            | Stale pods, failures, rejected paths          |

@@ -60,13 +60,8 @@ BlogFlow ships with a clean default theme. To customize it:
 
 1. Create a theme directory (e.g. `themes/custom/`)
 2. Add template overrides — only the files you include will replace the defaults
-3. Point to it in `site.yaml`:
-
-   ```yaml
-   theme:
-     name: "custom"
-     path: "themes/custom"
-   ```
+3. Start BlogFlow with the directory:
+   `blogflow --content . --config config --theme themes/custom`
 
 ### Environment variables
 

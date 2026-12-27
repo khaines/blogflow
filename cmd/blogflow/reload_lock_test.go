@@ -106,7 +106,7 @@ func reloadTest(t *testing.T, fsys fs.FS, logger *slog.Logger) (func() error, *h
 	deps.SetSearchEnabled(false)
 	scanner := content.NewScanner(content.NewRenderer(), "posts", "pages", 200, slog.Default())
 
-	return newContentReloader(scanner, fsys, deps, nil, loader, nil, logger), deps
+	return newContentReloader(scanner, fsys, deps, loader, nil, logger), deps
 }
 
 // postsDisk is one disk state: post "a" with a title, and "removed" on request.

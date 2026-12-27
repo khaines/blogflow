@@ -23,16 +23,12 @@ data:
     content:
       posts_dir: posts
       pages_dir: pages
-      media_dir: media
       posts_per_page: 10
-      date_format: "January 2, 2006"
+      date_format: "January 2, 2006"  # no effect yet
       summary_length: 200
 
-    # Theme. A custom theme directory is passed with --theme (for example
-    # --theme=/data/theme); theme.path must stay a relative path and is not how
-    # the theme directory is chosen, so it is left out here.
-    theme:
-      name: default
+    # A custom theme directory is passed with --theme (for example
+    # --theme=/data/theme).
 
     # HTTP server
     # Timeouts are Go durations of at least 1s, such as "5s" or "2m". BlogFlow does
@@ -43,12 +39,6 @@ data:
       read_timeout: 5s
       write_timeout: 10s
       idle_timeout: 120s
-
-    # Rendered page cache
-    cache:
-      enabled: true
-      ttl: 1h
-      max_entries: 1000
 
     # Sync — webhook pattern (BlogFlow pulls on push events).
     #

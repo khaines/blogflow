@@ -144,7 +144,7 @@ func main() {
 		os.Exit(1)
 	}
 	cfg = overridden
-	logger.Info("configuration loaded", "port", cfg.Server.Port, "theme", cfg.Theme.Name)
+	logger.Info("configuration loaded", "port", cfg.Server.Port)
 
 	// 1b. The theme and content directories, now that the strategy is known.
 	sidecar := cfg.Sync.Strategy == "sidecar"
@@ -198,13 +198,6 @@ func main() {
 		os.Exit(1)
 	}
 	logger.Info("theme engine initialized")
-
-	// 5. Initialize render cache (if enabled)
-	var renderCache *content.Cache
-	if cfg.Cache.Enabled {
-		renderCache = content.NewCache(cfg.Cache)
-		logger.Info("render cache initialized", "max_entries", cfg.Cache.MaxEntries, "ttl", cfg.Cache.TTL)
-	}
 
 	// 6. Create and configure HTTP server
 	srv := server.New(cfg, logger)
@@ -264,7 +257,7 @@ func main() {
 	// 8. Content reloader for sync strategies. A pull, when the strategy has one,
 	// runs on the strategy's own worker (gitops.WebhookStrategy / PollStrategy),
 	// never on the request path.
-	reloader := newContentReloader(scanner, contentOverlay, deps, renderCache, cfgLoader, themeEngine, logger)
+	reloader := newContentReloader(scanner, contentOverlay, deps, cfgLoader, themeEngine, logger)
 	if staticScanner != nil {
 		// The static check runs after a reload that succeeded, never before it.
 		reloader = withStaticScan(reloader, staticScanner.Trigger)

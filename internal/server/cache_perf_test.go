@@ -11,7 +11,6 @@ import (
 
 func BenchmarkCacheReadSteadyState(b *testing.B) {
 	cfg := defaultTestConfig()
-	cfg.Cache.Enabled = true
 	srv := New(cfg, nil)
 	srv.RegisterRoutes(testRouteOptions())
 

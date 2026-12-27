@@ -38,9 +38,6 @@ func TestDefault(t *testing.T) {
 	if cfg.Sync.Strategy != "watch" {
 		t.Errorf("expected default sync strategy 'watch', got %q", cfg.Sync.Strategy)
 	}
-	if cfg.Cache.Enabled != true {
-		t.Error("expected cache enabled by default")
-	}
 	if cfg.Content.PostsPerPage != 10 {
 		t.Errorf("expected default posts_per_page 10, got %d", cfg.Content.PostsPerPage)
 	}
@@ -473,22 +470,6 @@ func TestValidate_WebhookValidSecret(t *testing.T) {
 	}
 }
 
-// --- Load: bool env var override ---
-
-func TestLoad_BoolEnvOverride(t *testing.T) {
-	fsys := fstest.MapFS{}
-	t.Setenv("BLOGFLOW_CACHE_ENABLED", "false")
-
-	loader := NewLoader(fsys)
-	cfg, err := loader.Load()
-	if err != nil {
-		t.Fatalf("Load() failed: %v", err)
-	}
-	if cfg.Cache.Enabled != false {
-		t.Error("expected cache disabled via env var")
-	}
-}
-
 // --- Load: duration parsing from YAML ---
 
 func TestLoad_DurationParsing(t *testing.T) {
@@ -579,9 +560,6 @@ site:
 	// Other fields should be defaults.
 	if cfg.Server.Port != 8080 {
 		t.Errorf("expected default port 8080, got %d", cfg.Server.Port)
-	}
-	if cfg.Cache.TTL != 1*time.Hour {
-		t.Errorf("expected default cache TTL 1h, got %v", cfg.Cache.TTL)
 	}
 }
 
@@ -834,8 +812,6 @@ func TestValidate_FieldBounds(t *testing.T) {
 		{"posts_per_page too high", func(c *Config) { c.Content.PostsPerPage = 101 }, "content.posts_per_page"},
 		{"summary_length too low", func(c *Config) { c.Content.SummaryLength = 49 }, "content.summary_length"},
 		{"summary_length too high", func(c *Config) { c.Content.SummaryLength = 1001 }, "content.summary_length"},
-		{"cache max_entries negative", func(c *Config) { c.Cache.MaxEntries = -1 }, "cache.max_entries"},
-		{"cache max_entries too high", func(c *Config) { c.Cache.MaxEntries = 100001 }, "cache.max_entries"},
 		{"feed items too low", func(c *Config) { c.Feed.Items = 0 }, "feed.items"},
 		{"feed items too high", func(c *Config) { c.Feed.Items = 101 }, "feed.items"},
 		{"hsts_max_age negative", func(c *Config) { c.Server.HSTSMaxAge = -1 }, "server.hsts_max_age"},
@@ -978,52 +954,6 @@ func TestConfig_LogValue(t *testing.T) {
 	s := val.String()
 	if strings.Contains(s, "super-secret-value") {
 		t.Error("LogValue() should redact webhook secret")
-	}
-}
-
-// --- H-NEW-2: Cache.TTL bounds ---
-
-func TestValidate_CacheTTL(t *testing.T) {
-	tests := []struct {
-		name    string
-		setup   func(*Config)
-		wantErr bool
-	}{
-		{"zero TTL", func(c *Config) { c.Cache.Enabled = true; c.Cache.TTL = 0 }, true},
-		{"negative TTL", func(c *Config) { c.Cache.Enabled = true; c.Cache.TTL = -1 * time.Second }, true},
-		{"over 24h", func(c *Config) { c.Cache.Enabled = true; c.Cache.TTL = 25 * time.Hour }, true},
-		{"exactly 24h", func(c *Config) { c.Cache.Enabled = true; c.Cache.TTL = 24 * time.Hour }, false},
-		{"valid 1h", func(c *Config) { c.Cache.Enabled = true; c.Cache.TTL = 1 * time.Hour }, false},
-		{"disabled cache skips check", func(c *Config) { c.Cache.Enabled = false; c.Cache.TTL = 0 }, false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := Default()
-			tt.setup(cfg)
-			err := Validate(cfg)
-			if tt.wantErr {
-				if err == nil {
-					t.Fatal("expected validation error")
-				}
-				cfgErr, ok := err.(*ConfigError)
-				if !ok {
-					t.Fatalf("expected *ConfigError, got %T", err)
-				}
-				found := false
-				for _, fe := range cfgErr.Errors {
-					if fe.Field == "cache.ttl" {
-						found = true
-					}
-				}
-				if !found {
-					t.Errorf("expected cache.ttl field error, got: %v", cfgErr.Errors)
-				}
-			} else {
-				if err != nil {
-					t.Fatalf("expected no error, got: %v", err)
-				}
-			}
-		})
 	}
 }
 

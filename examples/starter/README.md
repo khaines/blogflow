@@ -45,7 +45,7 @@ docker compose up
 ```
 starter/
 ├── config/
-│   └── site.yaml          # Site configuration (title, author, theme, etc.)
+│   └── site.yaml          # Site configuration (title, author, etc.)
 ├── posts/                  # Blog posts (Markdown with YAML front matter)
 │   ├── welcome.md
 │   └── getting-started.md
@@ -87,7 +87,7 @@ Your content here in Markdown…
 ## Customization
 
 - **Site settings** — edit `config/site.yaml` (title, author, base URL, etc.)
-- **Theme overrides** — set `theme.path` in site.yaml to a custom theme directory
+- **Theme overrides** — put them in a directory and start BlogFlow with `--theme <directory>`
 - **Static files** — drop images, CSS, or JS into `static/`
 
 ## CI / Deployment

@@ -191,6 +191,11 @@ func (l *Loader) Load() (*Config, error) {
 			"hint", "site.yaml or the default applies; write the value if you meant one, for example false or 0, or remove the variable")
 	}
 
+	if keys := retiredSettings(cfg); len(keys) > 0 {
+		l.logger.Warn("settings without effect ignored", "count", len(keys), "settings", keys,
+			"hint", "remove them; to use a theme directory, start BlogFlow with --theme; see \"Settings without effect\" in docs/content-authoring.md")
+	}
+
 	// Warn only when the deprecated alias is the effective source (ops_port
 	// unset). If ops_port is set, metrics_port is either redundant (same value)
 	// or a conflict caught by Validate — no deprecation nudge is needed.
@@ -353,14 +358,7 @@ var envMap = map[string]func(*Config, string) error{
 		c.Server.IdleTimeout = d
 		return nil
 	},
-	"BLOGFLOW_CACHE_ENABLED": func(c *Config, v string) error {
-		b, err := strconv.ParseBool(v)
-		if err != nil {
-			return fmt.Errorf("cannot parse env var BLOGFLOW_CACHE_ENABLED as bool: %w", err)
-		}
-		c.Cache.Enabled = b
-		return nil
-	},
+	"BLOGFLOW_CACHE_ENABLED": func(*Config, string) error { return nil }, // retired; see retiredSettings
 	"BLOGFLOW_SYNC_STRATEGY": func(c *Config, v string) error {
 		c.Sync.Strategy = v
 		return nil
@@ -806,7 +804,6 @@ func Validate(cfg *Config) error {
 	}{
 		{"content.posts_dir", cfg.Content.PostsDir},
 		{"content.pages_dir", cfg.Content.PagesDir},
-		{"content.media_dir", cfg.Content.MediaDir},
 	} {
 		if filepath.IsAbs(pc.value) {
 			errs = append(errs, FieldError{
@@ -849,44 +846,6 @@ func Validate(cfg *Config) error {
 			Value:   cfg.Content.SummaryLength,
 			Message: "must be between 50 and 1000",
 		})
-	}
-
-	// ThemeConfig.Path: if non-empty, no absolute paths, no ".."
-	if cfg.Theme.Path != "" {
-		if filepath.IsAbs(cfg.Theme.Path) {
-			errs = append(errs, FieldError{
-				Field:   "theme.path",
-				Value:   cfg.Theme.Path,
-				Message: "must be a relative path (no leading /)",
-			})
-		}
-		if strings.Contains(cfg.Theme.Path, "..") {
-			errs = append(errs, FieldError{
-				Field:   "theme.path",
-				Value:   cfg.Theme.Path,
-				Message: "must not contain '..' (path traversal)",
-			})
-		}
-	}
-
-	// Cache.MaxEntries: 0-100000
-	if cfg.Cache.MaxEntries < 0 || cfg.Cache.MaxEntries > 100000 {
-		errs = append(errs, FieldError{
-			Field:   "cache.max_entries",
-			Value:   cfg.Cache.MaxEntries,
-			Message: "must be between 0 and 100000",
-		})
-	}
-
-	// Cache.TTL: must be > 0 and <= 24h when cache is enabled
-	if cfg.Cache.Enabled {
-		if cfg.Cache.TTL <= 0 || cfg.Cache.TTL > 24*time.Hour {
-			errs = append(errs, FieldError{
-				Field:   "cache.ttl",
-				Value:   cfg.Cache.TTL,
-				Message: "must be > 0 and <= 24h when cache is enabled",
-			})
-		}
 	}
 
 	// Sync.Strategy: must be watch, webhook, sidecar, or poll

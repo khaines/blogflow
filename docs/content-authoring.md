@@ -77,12 +77,15 @@ Dates in front matter accept:
 - **Full RFC 3339**: `2026-03-20T14:30:00Z`
 - **With timezone**: `2026-03-20T14:30:00-07:00`
 
-Display format is controlled by `content.date_format` in `site.yaml` (default:
-`"January 2, 2006"`, following Go time layout conventions).
-
-> **Note:** The default `post-meta.html` partial currently uses a hardcoded
-> format (`January 2, 2006`). Custom themes should read this config value via a
-> template function.
+The built-in templates show dates as `January 2, 2006`. The setting
+`content.date_format` has no effect yet (#509). To change the format, copy
+`post-meta.html` and `search-result.html` from
+[`defaults/templates/partials/`](../defaults/templates/partials/) to
+`templates/partials/` in your [theme](theme-development.md). In both files,
+replace `"January 2, 2006"` by the same date in your format, for example
+`"2 January 2006"`. Do not change `"2006-01-02"`, which is for browsers.
+BlogFlow v0.5.0 and older do not start with these copies: see
+[Links to Posts, Pages and Tags](theme-development.md#links-to-posts-pages-and-tags).
 
 ### Tags and Categories
 
@@ -286,8 +289,7 @@ content/
 ```
 
 **Directory names** (`posts`, `pages`) are configurable in `site.yaml`; the
-defaults above are conventional. `content.media_dir` has no effect yet (#418):
-put images under `static/`.
+defaults above are conventional. Put images under `static/`.
 
 **Content scanning**:
 
@@ -479,107 +481,14 @@ triggers a content reload. It includes request body size limits, per-IP rate
 limiting, and branch filtering so only pushes to the configured branch trigger
 a reload. Configure it in `site.yaml` under `sync.webhook`.
 
-### Cache Invalidation on Content Reload
+### Content Reload
 
-When a sync strategy (watch, webhook, or sidecar) triggers a content reload,
-BlogFlow re-scans the content directory and rebuilds the in-memory content index
-(posts, pages, tags). The **render cache**, however, is managed separately from
-the content index. Understanding how these two layers interact is important for
-operators who need to reason about stale content.
-
-#### How the Render Cache Works
-
-BlogFlow maintains an in-memory render cache (`internal/content/cache.go`) that
-stores rendered HTML fragments keyed by content path. Each entry has:
-
-- **TTL** — entries expire after `cache.ttl` (default `1h`). Expired entries are
-  lazily evicted on the next read or when the cache reaches capacity.
-- **Max entries** — the cache holds at most `cache.max_entries` (default `1000`).
-  When full, an expired entry is preferred for eviction; otherwise a random entry
-  is removed.
-- **Thread safety** — all reads and writes are protected by a read-write mutex.
-  In-flight HTTP requests that already hold a cache reference will complete
-  normally; they are not interrupted by a flush.
-
-The cache exposes two invalidation methods:
-
-| Method           | Effect                              |
-|------------------|-------------------------------------|
-| `Invalidate(key)`| Removes a single entry by key.      |
-| `InvalidateAll()`| Drops every entry from the cache.   |
-
-#### Current Behavior: Cache Is Flushed on Reload
-
-When a sync strategy triggers a content reload, `InvalidateAll()` is called automatically
-after the content index is rebuilt, so later requests get the new content. If a reload fails,
-the previous content stays online, including posts that you deleted. To check that a deleted
-post is offline, see
-[Removing a post](deployment-guide.md#removing-a-post).
-
-This means that after a content reload:
-
-1. **Updated posts** are re-rendered on the next request with fresh content.
-2. **New posts** are immediately available (cache miss → rendered on demand).
-3. **Deleted posts** return 404 immediately because the cache entry is removed
-   and the content index no longer contains the post.
-
-#### TTL Expiry vs Reload-Triggered Flush
-
-| Scenario                     | Cache behavior                                    |
-|------------------------------|---------------------------------------------------|
-| Post edited, reload triggers | Cache flushed → fresh render on next request       |
-| New post added               | Cache miss → rendered and cached immediately       |
-| Post deleted                 | Cache flushed → 404 on next request                |
-| `cache.enabled` set to `false` | Every request re-renders (no caching)           |
-
-#### In-Flight Requests During a Flush
-
-When `InvalidateAll()` is called during a content reload:
-
-- Requests that already retrieved a cache entry **before** the flush will
-  complete normally with the (now-stale) data. The cache returns a defensive
-  copy, so the caller's slice is unaffected by the flush.
-- Requests arriving **after** the flush will see a cache miss and trigger a
-  fresh render.
-- There is no request queuing or blocking — the flush is instantaneous (swap the
-  internal map under a write lock) and non-disruptive.
-
-#### Operator Guidance
-
-**Cache behavior after content changes:**
-
-- Content changes delivered via watch, webhook, or sidecar trigger an automatic
-  cache flush. No manual intervention is required.
-
-**Additional cache management options:**
-
-1. **Lower the TTL.** Set `cache.ttl` to a shorter duration (e.g., `"5m"`) if
-   you want cache entries to expire sooner between reloads:
-   ```yaml
-   cache:
-     ttl: "5m"
-   ```
-2. **Disable the cache entirely.** Set `cache.enabled: false` or
-   `BLOGFLOW_CACHE_ENABLED=false`. Every request will re-render from the
-   content index.
-3. **Restart the process.** A full restart rebuilds the content index and starts
-   with an empty cache.
-
-**Forcing a manual cache flush:**
-
-If you need to force a cache flush outside of the normal reload path, restart
-the BlogFlow process:
-
-```bash
-# Docker
-docker compose restart blogflow
-
-# Kubernetes
-kubectl rollout restart deployment/blogflow
-
-# Systemd
-sudo systemctl restart blogflow
-```
+When a sync strategy triggers a reload, BlogFlow reads `site.yaml`, the theme
+templates and the content again. It converts the Markdown of all posts and pages
+at that time and keeps the result in memory, so a request for a post or page
+does not read its file. If BlogFlow cannot read the content, the previous
+content stays online, including posts that you deleted. To check that a deleted
+post is offline, see [Removing a post](deployment-guide.md#removing-a-post).
 
 ---
 
@@ -623,8 +532,7 @@ Images are resolved through the overlay filesystem. The resolution order
 
 A file at `content/static/media/images/hero.png` is served at
 `/static/media/images/hero.png`. Files in a top-level `content/media/`
-directory are not served: move them to `content/static/media/`. The
-`content.media_dir` setting has no effect yet (#418).
+directory are not served: move them to `content/static/media/`.
 
 ---
 
@@ -655,15 +563,9 @@ site:
 content:
   posts_dir: "posts"                 # string — relative path to posts directory
   pages_dir: "pages"                 # string — relative path to pages directory
-  media_dir: "media"                 # string — not used yet; put images in static/media/ (#418)
   posts_per_page: 10                 # int    — posts per listing page (1–100)
-  date_format: "January 2, 2006"    # string — Go time layout for display
+  date_format: "January 2, 2006"    # string — no effect yet (#509)
   summary_length: 200               # int    — auto-summary character count (50–1000)
-
-# ─── Theme ────────────────────────────────────────────────────
-theme:
-  name: "default"                    # string — theme name
-  path: ""                           # string — path to custom theme (empty = embedded)
 
 # ─── Server ───────────────────────────────────────────────────
 server:
@@ -682,12 +584,6 @@ server:
                                      # BlogFlow v0.5.0 and older do not start with this key.
                                      # Override: BLOGFLOW_SERVER_CSP_IMG_SRC, _FONT_SRC and
                                      # _STYLE_SRC (preferred, comma-separated)
-
-# ─── Cache ────────────────────────────────────────────────────
-cache:
-  enabled: true                      # bool     — enable render cache
-  ttl: "1h"                          # duration — cache entry lifetime (max 24h)
-  max_entries: 1000                  # int      — max cached entries (0–100000)
 
 # ─── Sync ─────────────────────────────────────────────────────
 sync:
@@ -715,15 +611,33 @@ feed:
 | `server.port`        | 1–65535                                       |
 | `server.*_timeout`   | Go duration, at least 1s; 0/negative rejected |
 | `site.base_url`      | Valid HTTP/HTTPS URL with non-empty host       |
-| `content.*_dir`      | Relative paths only; no `..` or absolute paths |
+| `content.posts_dir`, `content.pages_dir` | Relative paths only; no `..` or absolute paths |
 | `content.posts_per_page` | 1–100                                     |
 | `content.summary_length` | 50–1000                                   |
-| `cache.max_entries`  | 0–100,000                                     |
 | `sync.strategy`      | `watch`, `webhook`, or `sidecar`              |
 | `sync.webhook.secret`| ≥32 bytes (required when strategy is `webhook`) |
 | `feed.type`          | `atom` or `rss` (when `feed.enabled` is `true`) |
 | `feed.items`         | 1–100 (when `feed.enabled` is `true`)          |
 | `server.csp.*`       | see [Allowing other hosts](theme-development.md#allowing-other-hosts) |
+
+### Settings without effect
+
+BlogFlow accepts these settings with any value and does nothing with them. It
+names them in the log line `settings without effect ignored`.
+
+| Setting | What to do |
+|---|---|
+| `cache` in `site.yaml`, `BLOGFLOW_CACHE_ENABLED` | Remove it. |
+| `content.media_dir` | Remove it. Put images in `static/media/`. |
+| `theme.name` | Remove it. |
+| `theme.path` | Remove it. To use your own theme, start BlogFlow with `--theme <directory>`. |
+
+`content.date_format` has no effect yet either, but you can keep it: see
+[Date Format](#date-format).
+
+BlogFlow 0.6.0 and older check the values and do not start with one that they
+refuse, such as an absolute `theme.path`. Remove the settings before you go back
+to such a version.
 
 ### Environment Variable Overrides
 
@@ -741,7 +655,6 @@ All environment variables use the `BLOGFLOW_` prefix:
 | `BLOGFLOW_SERVER_CSP_IMG_SRC`      | `server.csp.img_src`         | comma-separated sources |
 | `BLOGFLOW_SERVER_CSP_FONT_SRC`     | `server.csp.font_src`        | comma-separated sources |
 | `BLOGFLOW_SERVER_CSP_STYLE_SRC`    | `server.csp.style_src`       | comma-separated sources |
-| `BLOGFLOW_CACHE_ENABLED`           | `cache.enabled`              | bool     |
 | `BLOGFLOW_SYNC_STRATEGY`           | `sync.strategy`              | string   |
 | `BLOGFLOW_SYNC_REPO`               | `sync.repo`                  | string   |
 | `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO`| `sync.allow_insecure_repo`   | bool     |

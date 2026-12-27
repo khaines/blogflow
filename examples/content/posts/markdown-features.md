@@ -201,6 +201,6 @@ The content pipeline is straightforward:
 1. Write `.md` files with YAML front matter
 2. BlogFlow parses front matter and renders Markdown via goldmark
 3. Templates wrap the rendered HTML
-4. The result is cached and served
+4. BlogFlow serves the page
 
 That's it — simple by design.

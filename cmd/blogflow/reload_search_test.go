@@ -40,7 +40,7 @@ func TestContentReloader_ScanFailureRetainsSnapshot(t *testing.T) {
 			}}
 			scanner := content.NewScanner(content.NewRenderer(), "posts", "pages", 200, nil)
 			deps := handlers.NewDeps(config.Default(), &content.Index{}, nil)
-			reloader := newContentReloader(scanner, files, deps, nil, nil, nil, discardLogger())
+			reloader := newContentReloader(scanner, files, deps, nil, nil, discardLogger())
 			if err := reloader(); err != nil {
 				t.Fatalf("first reload: %v", err)
 			}

@@ -89,11 +89,11 @@ The overlay filesystem has a distinct 64 MiB per-file read bound via `internal/o
 
 ### 17\. Environment variable override validation completeness ✅ [✓] Closed
 
-**Resolved**: `internal/config/env_override_test.go` covers invalid override values (`TestEnvOverrideInvalidPort`, `TestEnvOverrideInvalidMetricsPort`, `TestEnvOverrideInvalidBool`) and successful server port override (`TestEnvOverrideValidServerPort`). `internal/config/config_test.go:584-595` (`TestLoad_EnvOverrideError`) also verifies invalid `BLOGFLOW_SERVER_PORT` values return an environment override error instead of silently falling back to YAML/default values.
+**Resolved**: `internal/config/env_override_test.go` covers invalid override values (`TestEnvOverrideInvalidPort`, `TestEnvOverrideInvalidMetricsPort`) and successful server port override (`TestEnvOverrideValidServerPort`). `internal/config/config_test.go` (`TestLoad_EnvOverrideError`) also verifies invalid `BLOGFLOW_SERVER_PORT` values return an environment override error instead of silently falling back to YAML/default values.
 
-### 18\. Cache reload performance regression detection 🔴 Open (no coverage)
+### 18\. Cache reload performance regression detection (obsolete)
 
-**Status**: Each time cache hits/misses occur metrics are collected, but no benchmark verifies per-request latency stays within budget even under high request rates after several thousand entries have filled `maxEntries` counter for eviction. A stress test with concurrent GET requests to feed.xml while cache grows beyond configured limits is needed.
+**Status**: Obsolete: the render cache is removed (#434).
 
 ---
 
@@ -137,4 +137,4 @@ Historical note: these follow-up issues were subsequently filed, including #216 
 **Review Checklist Per Persona**:
 - Security SME: Re-check closed security coverage (#1 CSP, #2/#14 symlink escape, #3 webhook IP allowlist, #5 secret length) only if those areas change again. #2 and #14 were re-checked when the layers moved to a per-operation `os.Root`: every shape in `TestDiskLayer_LinkTable` and the swap rows in `disklayer_race_test.go` were re-run, each with a mutation that must fail it, and the limits that remain are those in `overlay-filesystem.md` §6.4.
 - Systems Engineer: Verify remaining open implementation/test gaps for theme/template behavior (#7, #8, #10) and targeted hot-reload invalidation (#12).
-- Cloud-Native SRE: Confirm remaining open cache reload performance regression benchmark coverage (#18).
+- Cloud-Native SRE: item #18 is obsolete: the render cache is removed (#434).
