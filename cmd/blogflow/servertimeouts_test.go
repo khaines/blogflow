@@ -565,6 +565,11 @@ func TestMainLogsServerTimeoutsOnceAcrossAReload(t *testing.T) {
 			t.Errorf("%s must not drift: the env override still supplies read_timeout=7s and write_timeout is unchanged\nlog:\n%s", field, out)
 		}
 	}
+	// site.yaml has no server.port and --port is not 8080: a restart would still
+	// use the flag, so there is nothing to report. #413
+	if strings.Contains(out, "server.port change ignored") {
+		t.Errorf("the --port value is reported as drift\nlog:\n%s", out)
+	}
 	if waiter.exited() {
 		t.Errorf("the process exited during the reloads (err=%v)\nlog:\n%s", waiter.err, out)
 	}

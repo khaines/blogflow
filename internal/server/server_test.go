@@ -1031,54 +1031,57 @@ func TestMetricsNotOnMainPort_DefaultIsCheap404(t *testing.T) {
 	}
 }
 
-// A webhook path that the guard blocks can never receive a delivery: the guard
-// answers before the route runs. The validator refuses those paths at startup
-// (#355); this test holds the other side of that contract — for every path the
-// validator refuses, the running server really does answer the cheap 404, and for
-// every path it accepts the delivery reaches the handler. If the two ever drift
-// apart, a site starts and silently stops syncing.
-func TestWebhookPath_GuardBlocksExactlyTheRefusedPaths(t *testing.T) {
-	tests := []struct {
-		name    string
-		path    string
-		refused bool
-	}{
-		{name: "metrics", path: "/metrics", refused: true},
-		{name: "metrics trailing slash", path: "/metrics/", refused: true},
-		{name: "metrics double slash", path: "//metrics", refused: true},
-		{name: "metrics encoded", path: "/%6Detrics", refused: true},
-		{name: "ordinary", path: "/api/webhook"},
-		{name: "prefix", path: "/metrics-hook"},
-		{name: "nested", path: "/metrics/hook"},
-		{name: "suffix", path: "/api/metrics"},
+// A webhook path that the guard blocks can never receive a delivery, so the
+// validator refuses it. One list of paths drives both: Validate, and a request
+// to the running guard. /metrics is refused even when it is published. #355 #424
+func TestWebhookPath_GuardAndValidatorShareOneList(t *testing.T) {
+	const metrics, health, free = "metrics", "health", "free"
+	paths := map[string]string{
+		"/metrics": metrics, "/metrics/": metrics, "//metrics": metrics, "/%6Detrics": metrics,
+		"/healthz": health, "/healthz/": health, "//healthz": health, "/%68ealthz": health,
+		"/readyz": health, "/readyz/content": health, "/readyz%2Fcontent": health,
+		"/api/webhook": free, "/metrics-hook": free, "/metrics/hook": free, "/api/metrics": free,
+		"/healthz-hook": free, "/healthz/hook": free,
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var logs bytes.Buffer
-			cfg := defaultTestConfig() // strategy webhook, default flags
-			if !tt.refused {
-				// A refused form is never registered: the validator stops the
-				// process first. The guard is what answers it, so the route table
-				// holds an ordinary path and the request uses the refused form.
-				cfg.Sync.Webhook.Path = tt.path
-			}
-			s := New(cfg, slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
-			s.RegisterRoutes(testRouteOptions())
+	for _, flags := range []struct{ private, public bool }{{false, false}, {false, true}, {true, false}, {true, true}} {
+		for target, kind := range paths {
+			t.Run(fmt.Sprintf("private=%t public=%t %s", flags.private, flags.public, target), func(t *testing.T) {
+				refused := kind == metrics || kind == health && flags.private
+				blocked := kind == metrics && !flags.public || kind == health && flags.private
 
-			if tt.refused {
-				assertCheap404(t, s, &logs, http.MethodPost, tt.path)
-				return
-			}
-			logs.Reset()
-			rec := httptest.NewRecorder()
-			s.httpServer.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, tt.path, nil))
-			if rec.Code != http.StatusOK {
-				t.Fatalf("%s: status = %d, want 200", tt.path, rec.Code)
-			}
-			if body := rec.Body.String(); body != "webhook" {
-				t.Errorf("%s: body = %q, want %q (the delivery did not reach the webhook handler)", tt.path, body, "webhook")
-			}
-		})
+				cfg := defaultTestConfig()
+				cfg.Sync.Webhook.Secret = strings.Repeat("k", 32)
+				cfg.Sync.Webhook.Path = target
+				cfg.Server.PrivateHealth, cfg.Server.MetricsPublic = flags.private, flags.public
+				cfg.Server.OpsPort = 19120
+				if err := config.Validate(cfg); (err != nil) != refused {
+					t.Errorf("Validate: %v, want refused=%t", err, refused)
+				}
+
+				// A refused path is never registered, because the process stops
+				// first. net/http cannot register an unclean one at all.
+				registered := !refused && !strings.HasPrefix(target, "//")
+				if !registered {
+					cfg.Sync.Webhook.Path = "/api/webhook"
+				}
+				var logs bytes.Buffer
+				s := New(cfg, slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+				s.RegisterRoutes(testRouteOptions())
+
+				if blocked {
+					assertCheap404(t, s, &logs, http.MethodPost, target)
+					return
+				}
+				rec := httptest.NewRecorder()
+				s.httpServer.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, target, nil))
+				if rec.Body.String() == "not found\n" {
+					t.Error("the guard blocks the path")
+				}
+				if registered && rec.Body.String() != "webhook" {
+					t.Errorf("status %d, body %q: the delivery did not reach the webhook handler", rec.Code, rec.Body.String())
+				}
+			})
+		}
 	}
 }
 

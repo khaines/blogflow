@@ -40,6 +40,7 @@ type Server struct {
 	readyOnce      sync.Once
 	ipResolver     *ClientIPResolver
 	strictCSP      string // Content-Security-Policy sent by securityHeadersMiddleware
+	hsts           string // Strict-Transport-Security sent by it; "" sends none
 	contentChecker atomic.Pointer[ContentChecker]
 	// unlistedProxyNoted latches the one "inbound correlation headers removed"
 	// line the process may write (see noteUnlistedProxy).
@@ -75,6 +76,7 @@ func New(cfg *config.Config, logger *slog.Logger) *Server {
 		// built from the startup config), so build it once instead of joining
 		// ten directives on every request.
 		strictCSP: csp.Policy(cfg, csp.Strict),
+		hsts:      HSTSHeader(cfg),
 	}
 
 	s.httpServer = &http.Server{
@@ -405,6 +407,15 @@ func (s *Server) IPResolver() *ClientIPResolver {
 	return s.ipResolver
 }
 
+// HSTSHeader is the Strict-Transport-Security value that a server built from cfg
+// sends, or "" if it sends none.
+func HSTSHeader(cfg *config.Config) string {
+	if !cfg.Server.TLSTerminated {
+		return ""
+	}
+	return fmt.Sprintf("max-age=%d; includeSubDomains", cfg.Server.HSTSMaxAge)
+}
+
 // publicPathGuard intercepts paths that must not be reachable on the public
 // listener, returning a minimal 404 before any tracing, logging or other
 // middleware runs:
@@ -415,6 +426,8 @@ func (s *Server) IPResolver() *ClientIPResolver {
 //     scrapes from the internet cost no span or access-log line.
 //
 // Orchestrator probes and scrapers must target the ops-port listener instead.
+// config.BlockedPublicPath holds the list, which Validate shares for the webhook
+// path.
 //
 // /metrics has two independent layers on the public listener: RegisterRoutes
 // does not register it unless MetricsPublic is set, and this guard answers it
@@ -433,17 +446,7 @@ func (s *Server) publicPathGuard(next http.Handler) http.Handler {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		cleaned := path.Clean(r.URL.Path)
-		if !metricsPublic && cleaned == "/metrics" {
-			writeCheapNotFound(w)
-			return
-		}
-		if !privateHealth {
-			next.ServeHTTP(w, r)
-			return
-		}
-		switch cleaned {
-		case "/healthz", "/readyz", "/readyz/content":
+		if config.BlockedPublicPath(path.Clean(r.URL.Path), privateHealth, metricsPublic) {
 			writeCheapNotFound(w)
 			return
 		}
@@ -523,9 +526,8 @@ func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Content-Security-Policy", s.strictCSP)
 		w.Header().Set("Permissions-Policy",
 			"camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=(), interest-cohort=()")
-		if s.config.Server.TLSTerminated {
-			w.Header().Set("Strict-Transport-Security",
-				fmt.Sprintf("max-age=%d; includeSubDomains", s.config.Server.HSTSMaxAge))
+		if s.hsts != "" {
+			w.Header().Set("Strict-Transport-Security", s.hsts)
 		}
 		next.ServeHTTP(w, r)
 	})

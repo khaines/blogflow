@@ -949,24 +949,30 @@ func Validate(cfg *Config) error {
 				})
 			}
 		}
+		// The path as the public listener's 404 rule sees it. metricsPublic is
+		// false here on purpose, see below.
+		routed := webhookPathAsGuardSees(cfg.Sync.Webhook.Path)
 		if !strings.HasPrefix(cfg.Sync.Webhook.Path, "/") {
 			errs = append(errs, FieldError{
 				Field:   "sync.webhook.path",
 				Value:   cfg.Sync.Webhook.Path,
 				Message: "must start with /",
 			})
-		} else if webhookPathAsGuardSees(cfg.Sync.Webhook.Path) == "/metrics" {
-			// The public listener answers /metrics with a 404 before any handler
-			// runs unless the operator publishes metrics. Refusing it at startup
-			// turns a silent loss of sync into an error that names the setting.
-			// The rule ignores metrics_public on purpose: publishing metrics is
-			// not a reason to route deliveries there, and turning it off later,
+		} else if BlockedPublicPath(routed, cfg.Server.PrivateHealth, false) {
+			// The public listener answers such a path with a 404 before any
+			// handler runs, so deliveries would be lost without an error.
+			// /metrics is refused whatever metrics_public is: publishing metrics
+			// is not a reason to route deliveries there, and turning it off later,
 			// the safe direction, would otherwise stop the next start on a path
-			// that used to work. #310 #355
+			// that used to work. #310 #355 #424
+			msg := "must not be " + routed + " while server.private_health is true, because the public port answers that path with 404"
+			if routed == "/metrics" {
+				msg = "must not be /metrics, which is reserved for metrics"
+			}
 			errs = append(errs, FieldError{
 				Field:   "sync.webhook.path",
 				Value:   cfg.Sync.Webhook.Path,
-				Message: "must not be /metrics, which is reserved for metrics; use another path, for example /api/webhook, and change the webhook URL at your Git provider too",
+				Message: msg + "; use another path, for example /api/webhook, and change the webhook URL at your Git provider too",
 			})
 		}
 		if cfg.Sync.Webhook.RateLimit < 1 || cfg.Sync.Webhook.RateLimit > 100 {

@@ -215,8 +215,9 @@ type WebhookConfig struct {
 	// metrics_public on purpose: publishing metrics is not a reason to send
 	// deliveries through that endpoint, and turning metrics_public off later —
 	// the safe direction — would otherwise stop the next start on a path that
-	// worked before. Slash variants and percent-encoded forms are refused too,
-	// because they reach the same route.
+	// worked before. With private_health it must not be /healthz, /readyz or
+	// /readyz/content either. Slash variants and percent-encoded forms are refused
+	// too, because they reach the same route.
 	Path          string   `yaml:"path"`
 	Secret        string   `yaml:"-"` // never from YAML — env var or its _FILE variant
 	AllowedEvents []string `yaml:"allowed_events"`
@@ -226,16 +227,43 @@ type WebhookConfig struct {
 	MaxBodySize   int64    `yaml:"max_body_size"` // max POST body in bytes; 0 = default (1 MB)
 }
 
-// LogValue implements log/slog.LogValuer to mask the Secret field when a
-// WebhookConfig is logged directly (e.g. as an slog field). This prevents
-// raw secret values from appearing in structured logs.
+// redacted returns a copy with the secret masked. A new secret field of a
+// webhook is masked here, and only here.
+func (w WebhookConfig) redacted() WebhookConfig {
+	if w.Secret != "" {
+		w.Secret = "[REDACTED]"
+	}
+	return w
+}
+
+// LogValue implements log/slog.LogValuer. slog calls it only for a
+// WebhookConfig or a *WebhookConfig that is itself the logged value; see
+// SyncConfig.LogValue.
 func (w WebhookConfig) LogValue() slog.Value {
 	type noMethods WebhookConfig // break slog.LogValuer recursion
-	r := noMethods(w)
-	if r.Secret != "" {
-		r.Secret = "[REDACTED]"
+	return slog.AnyValue(noMethods(w.redacted()))
+}
+
+// redacted returns a copy with the repository URL and the webhook secret
+// masked. The URL is masked whenever it is set: an accepted value may carry a
+// username and password. An empty value stays empty, because "no content
+// repository" is worth seeing.
+func (s SyncConfig) redacted() SyncConfig {
+	if s.Repo != "" {
+		s.Repo = "[REDACTED]"
 	}
-	return slog.AnyValue(r)
+	s.Webhook = s.Webhook.redacted() // slog does not call LogValue on a field
+	return s
+}
+
+// LogValue implements slog.LogValuer. It masks the webhook secret and the
+// repository URL; webhook.allowed_ips stays readable. It covers a SyncConfig or
+// *SyncConfig that is itself the value of a slog attribute, also in a group. It
+// does not cover fmt, encoding/json, or a SyncConfig held by a slice, a map or
+// another struct (Config masks its own). Do not print those.
+func (s SyncConfig) LogValue() slog.Value {
+	type noMethods SyncConfig
+	return slog.AnyValue(noMethods(s.redacted()))
 }
 
 // FeedConfig holds RSS/Atom feed settings.
@@ -336,21 +364,27 @@ func Default() *Config {
 	}
 }
 
-// LogValue implements slog.LogValuer, redacting sensitive fields. The repository
-// URL is redacted whenever it is set: an accepted value may carry a username and
-// password (https://user:token@host/...), so logging the config must not be a way
-// to print one. An empty value stays empty, because "no content repository" is
-// worth seeing in a log line.
+// LogValue implements slog.LogValuer, redacting sensitive fields as
+// SyncConfig.LogValue does, with the same limits.
 func (c Config) LogValue() slog.Value {
 	type noMethods Config // break recursion
 	r := noMethods(c)
-	if r.Sync.Webhook.Secret != "" {
-		r.Sync.Webhook.Secret = "[REDACTED]"
-	}
-	if r.Sync.Repo != "" {
-		r.Sync.Repo = "[REDACTED]"
-	}
+	r.Sync = r.Sync.redacted()
 	return slog.AnyValue(r)
+}
+
+// BlockedPublicPath reports whether the public listener answers a path with a
+// 404 before any handler runs. cleaned is a decoded path after path.Clean. It is
+// the one list behind that 404 and behind the paths that Validate refuses for
+// sync.webhook.path.
+func BlockedPublicPath(cleaned string, privateHealth, metricsPublic bool) bool {
+	switch cleaned {
+	case "/metrics":
+		return !metricsPublic
+	case "/healthz", "/readyz", "/readyz/content":
+		return privateHealth
+	}
+	return false
 }
 
 // validateCIDROrIP checks that s is a valid IPv4 address, IPv6 address, or CIDR.
