@@ -1352,6 +1352,8 @@ services:
       - BLOGFLOW_WEBHOOK_SECRET=${BLOGFLOW_WEBHOOK_SECRET}
       - BLOGFLOW_GIT_TOKEN=${BLOGFLOW_GIT_TOKEN}
       - BLOGFLOW_SERVER_PORT=8080
+      # 90 % of the memory limit below (see "Memory limit")
+      - GOMEMLIMIT=460MiB
     restart: unless-stopped
     read_only: true
     cap_drop:
@@ -1363,7 +1365,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 256M
+          memory: 512M
           cpus: "1.0"
     logging:
       driver: json-file
@@ -1911,33 +1913,53 @@ Which probe to use depends on whether the pod fills itself:
   its own, so holding traffic until content exists costs only the first sync.
 
 ```yaml
+startupProbe:
+  httpGet:
+    path: /healthz
+    port: 8080
+  failureThreshold: 120    # 120 x 2 s = 4 minutes
+  periodSeconds: 2
 readinessProbe:
   httpGet:
     path: /readyz            # /readyz?strict=true for poll and sidecar
     port: 8080
-  initialDelaySeconds: 5
   periodSeconds: 5
 livenessProbe:
   httpGet:
     path: /healthz
     port: 8080
-  initialDelaySeconds: 10
   periodSeconds: 10
 ```
+
+The startup probe gives BlogFlow 4 minutes: up to 2 minutes to download the repository,
+and the rest to unpack it and read all posts. If your site needs longer, raise `failureThreshold` or the CPU
+limit; otherwise Kubernetes restarts the pod again and again.
+
+If the pull fails and there is no earlier copy, BlogFlow starts with only its built-in
+pages. With plain `/readyz`, the new pod then counts as ready and replaces the old one,
+even if the old one shows your posts. After each rollout with the webhook strategy, look
+for a `content bootstrap` line with `level=ERROR` in the log. If you find one, fix the cause
+and restart the pod.
 
 #### Kubernetes — Multi-Replica (HA)
 
 Use `/readyz?strict=true` with the **sidecar** or **poll** strategy — each pod independently syncs content and only receives traffic once ready. Do not use strict readiness with the webhook strategy: only the pod that receives a delivery pulls, so an unready webhook pod cannot fill itself:
 
 ```yaml
+startupProbe:
+  httpGet:
+    path: /healthz
+    port: 8080
+  failureThreshold: 120    # 4 minutes, as above
+  periodSeconds: 2
 readinessProbe:
   httpGet:
     path: /readyz?strict=true
     port: 8080
-  initialDelaySeconds: 10
   periodSeconds: 5
-  failureThreshold: 12  # allow 60s for initial clone
 ```
+
+If the first pull fails, the new pod stays unready and the old pods keep serving.
 
 ### Ops Port
 
@@ -2119,17 +2141,61 @@ directory is counted if it is over the file cap or cannot be read. The skip
 reasons, the per-file caps and the cause-and-fix table are in
 [Size Limits and Skipped Files](content-authoring.md#size-limits-and-skipped-files).
 
-**Memory.** The caps are per file. They do not guarantee that a scan fits in a
-memory limit: peak use grows with the number of posts, and a reload briefly holds
-the old and new indexes side by side. Measured in review, the **peak RSS of a
-scan-only process** reading **one** post at the 10 MiB body cap was about
-**137 MiB** (10.5 MB file on disk, through the overlay; the same process on an
-empty content directory peaked at about **18 MiB**). A running server needs more
-than that: it holds templates, the search index when search is enabled, and
-in-flight responses on top of the content index. 137 MiB is already above the Helm chart's default
-`resources.limits.memory: 128Mi`, so a site with large posts needs a higher
-limit; size it from the largest expected scan, not from one post. Bounding scan
-memory itself is tracked in [#403](https://github.com/khaines/blogflow/issues/403).
+#### Memory limit
+
+BlogFlow keeps all posts in memory. During a reload, it holds the old and the new
+version at the same time. If the memory limit is too low, Kubernetes or Docker kills it.
+
+**Is the default enough?** The Helm chart, `examples/k8s` and `docker-compose.yml` set a
+limit of 512 MiB. Run this in your content repository:
+
+```bash
+git ls-files -z '*.md' | xargs -0 cat | wc -c   # Markdown files, in bytes
+git ls-files -z | xargs -0 cat | wc -c          # all files, in bytes
+```
+
+If the first number is below 10,000,000 (about 1,000 posts of 1,000 words), the second is
+below 100,000,000, and at least two thirds of the text is ordinary paragraphs, keep the
+default. Otherwise, add up:
+
+| For | Memory |
+|-----|--------|
+| BlogFlow itself | 128Mi |
+| Markdown files | 8 times their size, or 16 times if up to a third of the text is code blocks |
+| All files in the repository, only if BlogFlow pulls it (`sync.repo` or `--content-repo` is set) | 2 times their size. If `sync.clone_depth` is higher than 1 (the default), it can be more |
+
+Example: 30 MB of Markdown with many code blocks, in a repository of 200 MB, needs
+128 + 480 + 400 = 1008, so set the limit to `1Gi`.
+
+**Set the limit**
+
+- Helm chart: set `resources.limits.memory`. The chart sets `GOMEMLIMIT` to 90 % of it,
+  unless you set `GOMEMLIMIT` in `env`.
+- Your own manifest or Compose file: set the limit, and set `GOMEMLIMIT` to 90 % of it.
+  `GOMEMLIMIT` tells BlogFlow when to free memory more often. Write `MiB`, not `Mi`:
+  BlogFlow does not start with `460Mi`. For a limit of `1Gi`, use `921MiB`; for `2Gi`, use
+  `1843MiB`. In a Compose file, write the limit as `512M`, `1G` or `2G`: Docker does not
+  accept `Mi` or `Gi`.
+
+For a large site, also raise `requests.memory` to what the pod uses after a reload. When a
+node runs out of memory, Kubernetes first evicts pods that use more than they request.
+
+**If the limit is too low**, the container stops with exit code 137, and
+`kubectl describe pod` shows `OOMKilled`. If this happens at every start, the site stays
+down, because BlogFlow reads all posts before it answers requests. Raise the limit.
+
+**What the sum does not cover**
+
+- Content that is mostly code, tables, links, lists, headings, quotes, emphasis or very short
+  lines instead of ordinary paragraphs. One such file of several megabytes can need from 50 to
+  more than 200 times its size. Start with a high limit, and check the memory use after a
+  reload.
+- Visitors who open very large pages at the same time.
+
+We tested up to 41 MiB of text, 28 MiB with code blocks, and a repository with 128 MiB of
+media, but not the largest sizes together. Do not use
+`blogflow_search_index_memory_bytes` to choose the limit: the search index needs more
+than it shows.
 
 #### Blocked link and image destinations
 

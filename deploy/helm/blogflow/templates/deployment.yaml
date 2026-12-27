@@ -56,7 +56,8 @@ spec:
                nothing reads it in this setup (#327). The variable can be read in
                /proc/<pid>/environ, so this moves to the file when the image
                moves. */}}
-          {{- if or (eq .Values.sync.strategy "webhook") .Values.env $injectOps }}
+          {{- $goMemLimit := include "blogflow.goMemLimit" . }}
+          {{- if or (eq .Values.sync.strategy "webhook") .Values.env $injectOps $goMemLimit }}
           env:
             {{- if eq .Values.sync.strategy "webhook" }}
             - name: BLOGFLOW_WEBHOOK_SECRET
@@ -68,6 +69,10 @@ spec:
             {{- if $injectOps }}
             - name: BLOGFLOW_SERVER_OPS_PORT
               value: {{ $opsPort | quote }}
+            {{- end }}
+            {{- with $goMemLimit }}
+            - name: GOMEMLIMIT
+              value: {{ . | quote }}
             {{- end }}
             {{- with .Values.env }}
             {{- toYaml . | nindent 12 }}

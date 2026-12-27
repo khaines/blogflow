@@ -102,6 +102,35 @@ entry counts: the chart cannot read the value, so it trusts it.
 {{- end -}}
 
 {{/*
+GOMEMLIMIT for BlogFlow: 90 % of resources.limits.memory in whole bytes, because Go
+cannot read Kubernetes quantities. Empty if there is no memory limit, if it is 0, or if
+env already sets GOMEMLIMIT. Reads the forms that Kubernetes accepts, and refuses a
+limit whose 90 % is below 1 byte or does not fit in Go's int64.
+*/}}
+{{- define "blogflow.goMemLimit" -}}
+{{- $inEnv := false -}}
+{{- range .Values.env -}}
+{{- if eq (toString .name) "GOMEMLIMIT" -}}{{- $inEnv = true -}}{{- end -}}
+{{- end -}}
+{{- $limit := ((.Values.resources).limits).memory | default "" | toString | trim -}}
+{{- if and $limit (not $inEnv) -}}
+{{- $message := printf "resources.limits.memory is %q, which the chart cannot use. Write a number with Mi or Gi, for example 512Mi. MB is not a Kubernetes unit, and m means thousandths of a byte." $limit -}}
+{{- if not (regexMatch `^\+?([0-9]+\.?[0-9]*|\.[0-9]+)([KMGTPE]i|[numkMGTPE]|[eE][+-]?[0-9]+)?$` $limit) -}}
+{{- fail $message -}}
+{{- end -}}
+{{- if not (regexMatch `^\+?[0.]+([^0-9.].*)?$` $limit) -}}
+{{- $units := dict "" 1 "n" 1e-9 "u" 1e-6 "m" 1e-3 "k" 1e3 "M" 1e6 "G" 1e9 "T" 1e12 "P" 1e15 "E" 1e18 "Ki" 1024 "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776 "Pi" 1125899906842624 "Ei" 1152921504606846976 -}}
+{{- $suffix := regexFind "[A-Za-z]+$" $limit -}}
+{{- $bytes := mulf (trimSuffix $suffix $limit) (index $units $suffix) 0.9 -}}
+{{- if or (lt $bytes 1.0) (ge $bytes 9223372036854775807.0) -}}
+{{- fail $message -}}
+{{- end -}}
+{{- int64 $bytes -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Refuse ops port values that would stop BlogFlow, publish a dead port, or publish
 an unauthenticated port to the internet.
 */}}
