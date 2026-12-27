@@ -79,6 +79,9 @@ param customDomainName string = ''
 @description('Managed certificate resource ID for custom domain TLS. Empty = no TLS binding.')
 param customDomainCertificateId string = ''
 
+@description('Public address of the site: https:// and a host name, nothing else (e.g. https://www.example.com). BlogFlow puts it in the feed, the sitemap and the og:url tags. Empty = https://<customDomainName> when a custom domain and its certificate are both set; otherwise BlogFlow uses http://localhost:8080.')
+param siteBaseUrl string = ''
+
 // ---------------------------------------------------------------------------
 // Parameters — secrets (must come from GitHub Secrets / CLI --parameters)
 // ---------------------------------------------------------------------------
@@ -100,6 +103,15 @@ var otelCollectorDigestWithoutDigits = replace(replace(replace(replace(replace(r
 var otelCollectorDigestWithoutHex = replace(replace(replace(replace(replace(replace(otelCollectorDigestWithoutDigits, 'a', ''), 'b', ''), 'c', ''), 'd', ''), 'e', ''), 'f', '')
 var validatedOtelCollectorImageRepository = contains(otelCollectorImageRepository, '@') ? fail('otelCollectorImageRepository must not contain @ or an embedded digest. Set otelCollectorImageDigest separately.') : otelCollectorImageRepository
 var validatedOtelCollectorImageDigest = length(otelCollectorDigestWithoutHex) == 0 ? otelCollectorImageDigest : fail('otelCollectorImageDigest must be a 64-character lowercase hexadecimal SHA-256 digest without the sha256: prefix.')
+
+// Lower case and no final slash: the address is part of every feed ID.
+var siteBaseUrlTrimmed = toLower(trim(siteBaseUrl))
+var siteBaseUrlNoSlash = endsWith(siteBaseUrlTrimmed, '/') ? substring(siteBaseUrlTrimmed, 0, max(length(siteBaseUrlTrimmed) - 1, 0)) : siteBaseUrlTrimmed
+var siteHost = startsWith(siteBaseUrlNoSlash, 'https://') ? substring(siteBaseUrlNoSlash, 8) : ''
+// Only letters, digits, dots and hyphens: BlogFlow accepts every such host name.
+var siteHostIsValid = !empty(siteHost) && empty(filter(range(0, length(siteHost)), i => !contains('abcdefghijklmnopqrstuvwxyz0123456789.-', substring(siteHost, i, 1))))
+var customDomainAddress = !empty(customDomainName) && !empty(customDomainCertificateId) ? 'https://${toLower(customDomainName)}' : ''
+var validatedSiteBaseUrl = empty(siteBaseUrlTrimmed) ? customDomainAddress : (siteHostIsValid ? siteBaseUrlNoSlash : fail('siteBaseUrl must be https:// and a host name, such as https://www.example.com. The host name can have only the letters a to z, digits, dots and hyphens, so no port and no path. The Deploy workflow takes it from the GitHub variable SITE_BASE_URL.'))
 
 var metricsIngestionAbsenceAlertEnabled = enableMetricsIngestionAbsenceAlert && scaleMinReplicas > 0
 
@@ -177,6 +189,7 @@ module containerApp 'modules/container-app.bicep' = {
     scaleMaxReplicas: scaleMaxReplicas
     customDomainName: customDomainName
     customDomainCertificateId: customDomainCertificateId
+    siteBaseUrl: validatedSiteBaseUrl
   }
 }
 

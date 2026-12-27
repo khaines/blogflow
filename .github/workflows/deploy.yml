@@ -85,6 +85,7 @@ jobs:
           IMAGE: ghcr.io/${{ github.repository }}:${{ steps.image.outputs.tag }}
           CUSTOM_DOMAIN_NAME: ${{ secrets.CUSTOM_DOMAIN_NAME }}
           CUSTOM_DOMAIN_CERT_ID: ${{ secrets.CUSTOM_DOMAIN_CERT_ID }}
+          SITE_BASE_URL: ${{ vars.SITE_BASE_URL }}
         run: |
           set -euo pipefail
           az deployment group create \
@@ -100,7 +101,8 @@ jobs:
               appInsightsConnectionString="$APPINSIGHTS_CONNECTION_STRING" \
               containerImage="$IMAGE" \
               customDomainName="$CUSTOM_DOMAIN_NAME" \
-              customDomainCertificateId="$CUSTOM_DOMAIN_CERT_ID"
+              customDomainCertificateId="$CUSTOM_DOMAIN_CERT_ID" \
+              siteBaseUrl="$SITE_BASE_URL"
 
       # Image-only update — after Publish or manual (default)
       # Creates a new revision without full infra redeploy
@@ -179,8 +181,10 @@ jobs:
           echo "New revision $latest is Healthy."
 
           # A revision cannot be deactivated while it is receiving traffic, so we
-          # only target Active, non-latest revisions with zero traffic weight
-          # (traffic auto-shifts to the latest revision via latestRevision=true).
+          # only target Active, non-latest revisions with zero traffic weight.
+          # (The rule `latestRevision: true` in container-app.bicep moves traffic to
+          # the latest revision when it is ready. A split set by hand stays until
+          # somebody resets it or until the next full deployment.)
           query="[?properties.active && name!='$latest' && properties.trafficWeight==\`0\`].name"
           mapfile -t stale < <(az containerapp revision list \
             --name "$APP_NAME" \
