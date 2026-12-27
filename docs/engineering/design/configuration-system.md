@@ -783,7 +783,7 @@ The config system does not handle authentication or authorization. It is an inte
 | 4 | Strict unmarshalling | `yaml.Decoder.KnownFields(true)` | Typosquatting, unexpected field injection |
 | 5 | Struct tag validation | `validate:"required,min=1,max=65535"` etc. | Out-of-range values, missing required fields |
 | 6 | Semantic validation | Custom rules (e.g., `server.ops_port ≠ server.port`, `server.ops_host` needs an ops port, `search.max_query_length ≥ search.min_query_length`) | Logically inconsistent configurations |
-| 7 | Repository transport and credential rule | `ValidateRepoURL` → `CheckRepoURLCredentials` over go-git's own `transport.NewEndpoint` | A git token or a URL credential sent over an unencrypted transport, and a URL that would silently be read as a local path |
+| 7 | Repository transport and credential rule | `ValidateRepoURL` → `CheckRepoURLCredentials` over go-git's own `transport.NewEndpoint` | A git token or a URL credential sent over an unencrypted transport, a query or fragment in the URL, and a URL that would silently be read as a local path |
 
 **Repository URL guarantee.** `sync.repo`, `BLOGFLOW_SYNC_REPO` and
 `--content-repo` are governed by one decision (`CheckRepoURLCredentials`), used by
@@ -793,9 +793,9 @@ below); every shipped caller validates the configured URL before a fetch can run
 
 - **G1 — one source of truth.** The transport class comes from go-git's own
   endpoint parser, the one go-git uses to build the endpoint for clone and fetch.
-  The hand-written rules on top of it only refuse more (surrounding whitespace, a
-  missing host, and the two scp-style shapes in G5), so a go-git upgrade changes the
-  classification in the same commit.
+  The hand-written rules on top of it only refuse more (surrounding whitespace,
+  `?` and `#`, a missing host, and the two scp-style shapes in G5), so a go-git
+  upgrade changes the classification in the same commit.
 - **G2 — agreement with dispatch.** A value is accepted only when go-git will
   dispatch it over the transport the rule assumed: `https`, `ssh` or scheme-less
   `user@host:path` for the encrypted class, `http`/`git` for the plaintext class
@@ -805,8 +805,9 @@ below); every shipped caller validates the configured URL before a fetch can run
 - **G3 — credentials.** This version sends no credential from the configuration,
   the environment or a checkout's `.git/config` over an unencrypted transport: a
   plaintext URL carrying a username or password, and any plaintext URL while a git
-  token is configured, are refused with or without the opt-in. The guarantee is
-  per version, not per volume: v0.5.0 on the same content volume keeps fetching
+  token is configured, are refused with or without the opt-in, and so is a value
+  with a query or fragment on every transport. The guarantee is per version, not
+  per volume: v0.5.0 on the same content volume keeps fetching
   from the URL saved in `.git/config` with the configured token, which is why the
   saved-origin rule below rewrites that URL and why the upgrade and rollback steps
   cover both the volume and the deployment's settings.
@@ -815,7 +816,8 @@ below); every shipped caller validates the configured URL before a fetch can run
   `http`, `https`, `ssh`, `git` and `file`, and errors from go-git's parser are
   replaced rather than wrapped. Callers outside the package do log a sanitized
   URL.
-- **G5 — fail closed.** Every path that cannot classify a value refuses it. A
+- **G5 — fail closed.** Every path that cannot classify a value refuses it, and a
+  value with `?` or `#` (or `%3F`, `%23` in an http(s) path) is refused too. A
   value that differs from its trimmed form is refused before go-git is asked,
   because go-git would read it as a filesystem path. Two scheme-less shapes go-git
   accepts are refused as well, because the credential ends up in the wrong field:

@@ -29,7 +29,7 @@ func clearGitCredsEnv(t *testing.T) {
 }
 
 // repoURLMessages is the closed set of operator messages. Nothing else may ever
-// be returned: every refusal is one of these seven strings, exactly.
+// be returned: every refusal is one of these strings, exactly.
 func repoURLMessages() []string {
 	return []string{
 		strings.Replace(repoURLMsgUserinfo, "%s", "http", 1),
@@ -42,6 +42,7 @@ func repoURLMessages() []string {
 		repoURLMsgUnsupported,
 		repoURLMsgMalformed,
 		repoURLMsgWhitespace,
+		repoURLMsgQuery,
 	}
 }
 
@@ -131,6 +132,31 @@ func TestValidateRepoURL_LiteralTable(t *testing.T) {
 		{name: "scheme-less user password", repo: "user:pw@host:path", wantClass: repoURLMalformed, wantMsg: repoURLMsgMalformed},
 		{name: "token typed without scheme", repo: "ghp_example:x-oauth-basic@github.com/org/repo.git", wantClass: repoURLMalformed, wantMsg: repoURLMsgMalformed},
 
+		// --- Query or fragment ------------------------------------------------
+		{name: "https query", repo: "https://h/r?x", wantClass: repoURLSecure, wantMsg: repoURLMsgQuery},
+		{name: "https empty query", repo: "https://h/r?", wantClass: repoURLSecure, wantMsg: repoURLMsgQuery},
+		{name: "https empty fragment", repo: "https://h/r#", wantClass: repoURLSecure, wantMsg: repoURLMsgQuery},
+		{name: "https encoded query", repo: "https://h/r%3Fx", wantClass: repoURLSecure, wantMsg: repoURLMsgQuery},
+		{name: "http encoded query", repo: "http://h/r%3Fx", wantClass: repoURLPlaintext, wantMsg: repoURLMsgQuery},
+		{name: "https encoded fragment", repo: "https://h/r%23x", wantClass: repoURLSecure, wantMsg: repoURLMsgQuery},
+		{name: "unencoded # in a password", repo: "https://u:12#w@h/r", wantClass: repoURLSecure, wantMsg: repoURLMsgQuery}, //nolint:gosec // G101: fixture URL, not a real credential.
+		{name: "ssh query", repo: "ssh://git@h/r?x", wantClass: repoURLSecure, wantMsg: repoURLMsgQuery},
+		{name: "scp fragment", repo: "git@h:r#1", wantClass: repoURLSecure, wantMsg: repoURLMsgQuery},
+		{name: "local fragment", repo: "/srv/r#1", wantClass: repoURLLocal, wantMsg: repoURLMsgQuery},
+		{name: "http query", repo: "http://h/r?x", wantClass: repoURLPlaintext, wantMsg: repoURLMsgQuery},
+		{ //nolint:gosec // G101: fixture URL, not a real credential.
+			name: "http userinfo comes before query", repo: "http://u:p@h/r?x", wantClass: repoURLPlaintext,
+			wantMsg: strings.Replace(repoURLMsgUserinfo, "%s", "http", 1),
+		},
+		{ //nolint:gosec // G101: fixture URL, not a real credential.
+			name: "encoded ? in a password", repo: "https://u:p%3Fw@h/r", wantClass: repoURLSecure, wantNoOptIn: true, wantWithOptIn: true,
+		},
+		{ //nolint:gosec // G101: fixture URL, not a real credential.
+			name: "encoded # in a password", repo: "https://u:p%23w@h/r", wantClass: repoURLSecure, wantNoOptIn: true, wantWithOptIn: true,
+		},
+		{name: "ssh encoded fragment is a path", repo: "ssh://git@h/r%231", wantClass: repoURLSecure, wantNoOptIn: true, wantWithOptIn: true},
+		{name: "file encoded fragment is a path", repo: "file:///srv/r%231", wantClass: repoURLLocal, wantWithOptIn: true},
+
 		// --- Unsupported ------------------------------------------------------
 		{name: "ftp", repo: "ftp://git.example.com/org/content.git", wantClass: repoURLUnsupported, wantMsg: repoURLMsgUnsupported},
 		{name: "ssh+git is not a go-git client", repo: "ssh+git://host/x", wantClass: repoURLUnsupported, wantMsg: repoURLMsgUnsupported},
@@ -185,8 +211,8 @@ func TestValidateRepoURL_LiteralTable(t *testing.T) {
 }
 
 // TestValidateRepoURL_MessagePrecedence pins the order the operator is told
-// about: whitespace, malformed, unsupported, credentials in the URL, a
-// configured token, then the opt-in. A token is reported before the opt-in so
+// about: whitespace, malformed, unsupported, credentials in the URL, a query or
+// fragment, a configured token, then the opt-in. A token is reported before the opt-in so
 // nobody is told to set an opt-in that will then be refused.
 func TestValidateRepoURL_MessagePrecedence(t *testing.T) {
 	t.Run("token before opt-in", func(t *testing.T) {
@@ -203,6 +229,16 @@ func TestValidateRepoURL_MessagePrecedence(t *testing.T) {
 		}
 		if want := strings.Replace(repoURLMsgToken, "%s", "http", 1); fe.Message != want {
 			t.Errorf("Message = %q, want the token message %q", fe.Message, want)
+		}
+	})
+
+	t.Run("query before token", func(t *testing.T) {
+		clearGitCredsEnv(t)
+		t.Setenv("BLOGFLOW_GIT_TOKEN", "configured")
+
+		var fe *FieldError
+		if err := ValidateRepoURL("sync.repo", "http://h/r?x", true); !errors.As(err, &fe) || fe.Message != repoURLMsgQuery {
+			t.Errorf("error = %v, want the query message", err)
 		}
 	})
 
@@ -400,6 +436,10 @@ func TestCheckRepoURLCredentials(t *testing.T) {
 		{name: "malformed is refused", repo: "https://", wantRefused: true, wantMsg: repoURLMsgMalformed},
 		{name: "unsupported is refused", repo: "ftp://h/r", wantRefused: true, wantMsg: repoURLMsgUnsupported},
 		{name: "whitespace is refused", repo: " https://h/r", wantRefused: true, wantMsg: repoURLMsgWhitespace},
+		{name: "http query", repo: "http://h/r?x", wantRefused: true, wantMsg: repoURLMsgQuery},
+		{name: "https query", repo: "https://h/r?x", wantRefused: true, wantMsg: repoURLMsgQuery},
+		{name: "https encoded query", repo: "https://h/r%3Fx", wantRefused: true, wantMsg: repoURLMsgQuery},
+		{name: "ssh encoded fragment is a path", repo: "ssh://h/r%23x"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -505,6 +545,12 @@ func TestValidate_SyncRepoWiring(t *testing.T) {
 	cfg.Sync.Repo = "/srv/content"
 	if err := Validate(cfg); err == nil {
 		t.Fatal("expected validation error for local path sync.repo")
+	}
+
+	// Startup and reload both come through Validate, so both refuse a query.
+	cfg.Sync.Repo = "https://h/r?x"
+	if err := Validate(cfg); err == nil || !strings.Contains(err.Error(), repoURLMsgQuery) {
+		t.Fatalf("Validate() = %v, want the query refusal", err)
 	}
 
 	// A secure URL is always fine.

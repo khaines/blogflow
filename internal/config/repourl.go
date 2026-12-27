@@ -15,7 +15,9 @@ import (
 //     call to transport.NewEndpoint — the function go-git itself calls to build
 //     the endpoint for both clone and fetch — never from a hand-written URL
 //     grammar. A go-git upgrade that changes URL parsing therefore changes this
-//     classification in the same commit.
+//     classification in the same commit. Further checks (surrounding whitespace,
+//     `?` and `#` in the text or in go-git's decoded http(s) path, two scp-style
+//     shapes) can only refuse a value, never accept or reclassify one.
 //  2. Agreement with dispatch. A value is "secure" only when that endpoint is
 //     https or ssh with a host, "plaintext" only when it is http or git with a
 //     host, and "local" only when it is file. Anything else is refused.
@@ -23,6 +25,8 @@ import (
 //     checkout's .git/config is sent over an unencrypted connection: a plaintext
 //     URL that carries a username or password, or any plaintext URL while a git
 //     token is configured, is refused with or without the development opt-in.
+//     A query or fragment can hold a credential too, so a value with one is
+//     refused on every transport.
 //  4. No echo. No message, FieldError.Value, log attribute or span attribute
 //     contains any part of the value. Messages name only the fixed protocol
 //     names http, https, ssh, git and file.
@@ -73,7 +77,8 @@ func (c repoURLClass) String() string {
 
 // repoURLRefusal is the single reason a value is refused. The order in which
 // these are produced is the operator-visible precedence: whitespace, malformed,
-// unsupported, credentials in the URL, a configured token, then the opt-in.
+// unsupported, credentials in a plaintext URL, query or fragment, a configured
+// token, then the opt-in.
 type repoURLRefusal int
 
 const (
@@ -82,6 +87,7 @@ const (
 	refuseMalformed
 	refuseUnsupported
 	refuseUserinfo
+	refuseQuery
 	refuseToken
 	refusePlaintext
 	refuseLocal
@@ -98,6 +104,10 @@ const (
 	repoURLMsgUnsupported = "the URL scheme is not supported; use https://, ssh:// or user@host:path"
 	repoURLMsgUserinfo    = "must not contain a username or password, because %s:// is not encrypted; " +
 		"use https://, or ssh:// with BLOGFLOW_GIT_SSH_KEY"
+	repoURLMsgQuery = "must not contain ? or # (nor %3F or %23 in an http:// or https:// path); " +
+		"in a password, write ? as %3F and # as %23; in a repository name, do the same in an " +
+		"ssh:// URL (file:// for a local path); otherwise, remove the first one and everything " +
+		"after it; a token belongs in BLOGFLOW_GIT_TOKEN"
 	repoURLMsgToken = "%s:// is not encrypted and a git token is configured " +
 		"(BLOGFLOW_GIT_TOKEN or BLOGFLOW_GIT_TOKEN_FILE); use https://, " +
 		"or unset the token if this repository does not need it"
@@ -183,14 +193,27 @@ func classifyRepoURL(raw string) repoURLInfo {
 }
 
 // decideRepoURL classifies raw and applies the transport-independent credential
-// rule (a token must never ride an unencrypted transport). The development
-// opt-in is applied by ValidateRepoURL, which is the only caller that has it.
+// rules: no query or fragment, and no token over an unencrypted transport. The
+// development opt-in is applied by ValidateRepoURL, the only caller that has it.
 func decideRepoURL(raw string, tokenConfigured bool) repoURLInfo {
 	info := classifyRepoURL(raw)
+	if info.refusal == refuseNothing && hasQueryOrFragment(raw) {
+		info.refusal = refuseQuery
+	}
 	if info.refusal == refuseNothing && info.class == repoURLPlaintext && tokenConfigured {
 		info.refusal = refuseToken
 	}
 	return info
+}
+
+// hasQueryOrFragment looks in raw and in go-git's decoded http(s) path, which go
+// into the request URL; a local path's ep.Path holds the working directory.
+func hasQueryOrFragment(raw string) bool {
+	if strings.ContainsAny(raw, "?#") {
+		return true
+	}
+	ep, err := transport.NewEndpoint(raw)
+	return err == nil && (ep.Protocol == "http" || ep.Protocol == "https") && strings.ContainsAny(ep.Path, "?#")
 }
 
 // hasURLScheme reports whether raw begins with "scheme://", mirroring the rule
@@ -215,6 +238,8 @@ func repoURLRefusalMessage(refusal repoURLRefusal, protocol string) string {
 		return repoURLMsgUnsupported
 	case refuseUserinfo:
 		return strings.Replace(repoURLMsgUserinfo, "%s", protocol, 1)
+	case refuseQuery:
+		return repoURLMsgQuery
 	case refuseToken:
 		return strings.Replace(repoURLMsgToken, "%s", protocol, 1)
 	case refusePlaintext:
@@ -285,8 +310,9 @@ func ValidateRepoURL(field, raw string, allowInsecure bool) error {
 
 // CheckRepoURLCredentials reports whether raw may carry a credential to the
 // transport it names. It refuses a plaintext URL that contains a username or
-// password, a plaintext URL while tokenConfigured is true, and any value that
-// cannot be classified (blank-surrounded, malformed or an unsupported scheme).
+// password, a plaintext URL while tokenConfigured is true, any value with a
+// query or fragment, and any value that cannot be classified (blank-surrounded,
+// malformed or an unsupported scheme).
 //
 // It is the shared decision for callers that hand a URL to go-git outside config
 // validation: the bootstrap clone, and the pull path's check of the URL a checkout

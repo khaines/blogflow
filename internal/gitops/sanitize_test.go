@@ -9,9 +9,9 @@ import (
 	"testing"
 )
 
-// This file is the contract for SanitizeURL. The guarantee is fail-closed: the
-// output never contains any part of an input's credential, query or fragment, and
-// anything that cannot be proven safe is redacted. The exact table pins the shapes
+// This file is the contract for SanitizeURL. The guarantee is fail-closed: for a
+// value that the config check accepts, the output never contains any part of its
+// credential, query or fragment, nor an scp-style user other than "git"; anything that cannot be proven safe is redacted. The exact table pins the shapes
 // operators see; the property test pins the guarantee over every input shape we know
 // of; the fuzz targets are the same oracles over arbitrary input, and CI runs their
 // seeds only (never -fuzz).
@@ -21,7 +21,7 @@ import (
 var sanitizeUnchangedCarries = []string{
 	"https://github.com/org/repo.git",
 	"git@h:o/r.git",
-	"deploy@h:o/r.git",
+	"ssh://h/r%231.git",
 	"/srv/repo",
 	"./repo",
 	`C:\a`,
@@ -41,6 +41,12 @@ var sanitizeStrippedCarries = map[string]string{ //nolint:gosec // G101: test fi
 	"https://h/r#":                           "https://h/r",
 	"https://h/r?access_token=x":             "https://h/r",
 	"https://h/r#frag":                       "https://h/r",
+	"https://h/r%3Faccess_token=x":           "https://h/r",
+	"http://h/r%23x":                         "http://h/r",
+	"deploy@h:o/r.git":                       "[REDACTED]@h:o/r.git",
+	"Git@h:o/r.git":                          "[REDACTED]@h:o/r.git",
+	"github_x@h:o/r.git":                     "[REDACTED]@h:o/r.git",
+	"mygit@h:o/r.git":                        "[REDACTED]@h:o/r.git",
 }
 
 // sanitizeRedactedCarries is every input the function cannot prove safe, so it
@@ -137,9 +143,7 @@ type sanitizeTemplate struct {
 
 // sanitizeTemplates are the positions a secret can occupy: password, token as
 // user, password, query and fragment, over hierarchical, scp, local-path, file and
-// Windows-path bases, and combinations. None contains a marker character. The
-// password-less scp user position is deliberately absent: that user is an SSH login
-// name, not a credential, and is returned unchanged by contract.
+// Windows-path bases, and combinations. None contains a marker character.
 var sanitizeTemplates = []sanitizeTemplate{
 	{"password", "https://u:%s@h/o/r.git", 'a'},
 	{"password http", "http://u:%s@h/o/r.git", 'b'},
@@ -165,6 +169,8 @@ var sanitizeTemplates = []sanitizeTemplate{
 	{"leading space", " https://u:%s@h/o/r.git", 'v'},
 	{"trailing space", "https://u:%s@h/o/r.git ", 'w'},
 	{"scp path with @", "user:%s@h:o/r@x", 'x'},
+	// "_" keeps a secret with "://" from reading as a scheme, which is shown.
+	{"token as scp user", "_%s@h:o/r.git", 'y'},
 }
 
 // sanitizeOracle asserts every part of the guarantee for one (input, output)
@@ -181,7 +187,8 @@ func sanitizeOracle(t *testing.T, raw, out string) {
 		t.Fatalf("SanitizeURL(%q) = %q still carries a marker character from the secret", raw, out)
 	}
 
-	if out == raw && strings.ContainsAny(raw, "@?#") && !scpRemote.MatchString(raw) {
+	gitRemote := strings.HasPrefix(raw, "git@") && scpRemote.MatchString(raw)
+	if out == raw && strings.ContainsAny(raw, "@?#") && !gitRemote {
 		t.Fatalf("SanitizeURL(%q) returned the input unchanged", raw)
 	}
 
@@ -208,8 +215,13 @@ func sanitizeOracle(t *testing.T, raw, out string) {
 			t.Fatalf("SanitizeURL(%q) = %q still carries userinfo, query or fragment", raw, out)
 		}
 	case scpRemote.MatchString(raw):
-		if out != raw {
-			t.Fatalf("SanitizeURL(%q) = %q, want the password-less scp form unchanged", raw, out)
+		want := raw
+		if !gitRemote {
+			_, rest, _ := strings.Cut(raw, "@")
+			want = "[REDACTED]@" + rest
+		}
+		if out != want {
+			t.Fatalf("SanitizeURL(%q) = %q, want %q", raw, out, want)
 		}
 	case strings.ContainsAny(raw, "@?#"):
 		if out != unparseableURLPlaceholder {
@@ -296,7 +308,7 @@ func FuzzSanitizeURL(f *testing.F) {
 
 // FuzzSanitizeURLRaw fuzzes arbitrary strings: it must never panic, and it may
 // only echo an input that carries "@", "?" or "#" when that input is a
-// password-less scp remote. CI runs the seeds only.
+// password-less scp remote of the user "git". CI runs the seeds only.
 func FuzzSanitizeURLRaw(f *testing.F) {
 	for _, in := range sanitizeUnchangedCarries {
 		f.Add(in)
@@ -316,11 +328,12 @@ func FuzzSanitizeURLRaw(f *testing.F) {
 
 	// Oracle 2 only: an arbitrary input has no marker to look for, so the property
 	// is that a string carrying "@", "?" or "#" is never echoed unless it is a
-	// password-less scp remote. (A marker check here would flag a plain "7", which
+	// password-less scp remote of the user "git". (A marker check here would flag a plain "7", which
 	// is a legitimate unchanged input.)
 	f.Fuzz(func(t *testing.T, raw string) {
 		out := SanitizeURL(raw)
-		if out == raw && strings.ContainsAny(raw, "@?#") && !scpRemote.MatchString(raw) {
+		gitRemote := strings.HasPrefix(raw, "git@") && scpRemote.MatchString(raw)
+		if out == raw && strings.ContainsAny(raw, "@?#") && !gitRemote {
 			t.Fatalf("SanitizeURL(%q) returned the input unchanged", raw)
 		}
 	})
