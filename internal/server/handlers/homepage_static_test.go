@@ -300,3 +300,75 @@ func TestHomeHandler_StaticHomepageInAnUnenterableDirectory(t *testing.T) {
 		t.Fatalf("the log does not carry the system error text:\n%s", log.String())
 	}
 }
+
+// reloadOnOpen runs reload once, between the lookup of the file and its read:
+// a request that a publish overtakes.
+type reloadOnOpen struct {
+	fs.FS
+	reload func()
+}
+
+func (o *reloadOnOpen) Open(name string) (fs.File, error) {
+	f, err := o.FS.Open(name)
+	if reload := o.reload; reload != nil {
+		o.reload = nil
+		reload()
+	}
+	return f, err
+}
+
+// Bytes read before a publish must not answer a request after it (#436).
+func TestStaticHome_ReadOvertakenByReload(t *testing.T) {
+	captureDefaultLog(t)
+	content := func(d *handlers.Deps) { d.SetIndex(d.LoadIndex()) }
+	tests := []struct {
+		name    string
+		publish func(d *handlers.Deps, file string)
+		want    string
+	}{
+		{"replaced", func(d *handlers.Deps, file string) {
+			_ = os.Remove(file) // a new file: the open one keeps the old bytes
+			writeHomeFile(t, file, "NEW")
+			content(d)
+		}, "NEW"},
+		{"removed", func(d *handlers.Deps, file string) {
+			_ = os.Remove(file)
+			content(d)
+		}, "posts=1"}, // the post list
+		{"other path", func(d *handlers.Deps, _ string) {
+			cfg := *d.LoadConfig()
+			cfg.Site.Homepage = "static:second.html"
+			d.SetConfig(&cfg)
+		}, "SECOND"},
+	}
+	for _, tc := range tests {
+		root := t.TempDir()
+		file := filepath.Join(root, "home.html")
+		writeHomeFile(t, file, "OLD")
+		writeHomeFile(t, filepath.Join(root, "second.html"), "SECOND")
+		deps := staticHomeDeps(t, root, "home.html")
+		deps.Overlay = &reloadOnOpen{FS: deps.Overlay, reload: func() { tc.publish(deps, file) }}
+		first, next := serveHome(t, deps).Body.String(), serveHome(t, deps).Body.String()
+		if first != "OLD" || !strings.Contains(next, tc.want) {
+			t.Errorf("%s: overtaken request %q, next %q; want OLD, %q", tc.name, first, next, tc.want)
+		}
+	}
+}
+
+// A request that a publish overtook must not silence the next warning.
+func TestStaticHome_RefusalWarnedAfterOvertakenRequest(t *testing.T) {
+	log := captureDefaultLog(t)
+	root := t.TempDir()
+	writeHomeFile(t, filepath.Join(root, ".env"), "SECRET")
+	if err := os.Symlink(".env", filepath.Join(root, "home.html")); err != nil {
+		t.Fatal(err)
+	}
+	deps := staticHomeDeps(t, root, "home.html")
+	deps.Overlay = &reloadOnOpen{FS: deps.Overlay, reload: func() { deps.SetIndex(deps.LoadIndex()) }}
+	for i, want := range []int{1, 2, 2} {
+		serveHome(t, deps)
+		if got := strings.Count(log.String(), "static homepage refused"); got != want {
+			t.Fatalf("warnings after request %d = %d, want %d", i+1, got, want)
+		}
+	}
+}

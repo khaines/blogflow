@@ -322,7 +322,7 @@ func TestSafeStaticFS_ErrorMapping(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			h := http.FileServerFS(newSafeStaticFS(tc.fsys))
+			h := newStaticHandler(tc.fsys)
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
 			if rec.Code != tc.want {

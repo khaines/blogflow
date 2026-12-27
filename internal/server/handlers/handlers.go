@@ -55,7 +55,7 @@ type Deps struct {
 	gen    atomic.Uint64
 	Theme  *theme.Engine
 
-	// Overlay is the layered filesystem (content → theme → defaults).
+	// Overlay is the layered filesystem (theme → content → config → defaults).
 	// Used by HomeHandler to serve static HTML files.
 	Overlay fs.FS
 
@@ -65,17 +65,17 @@ type Deps struct {
 	// affordances cannot diverge from whether the /search route is registered.
 	searchEnabled bool
 
-	// staticHTML caches the rendered static homepage content.
-	// Cleared on content sync (SetSnapshot/SetIndex).
-	staticHTML atomic.Pointer[[]byte]
+	// staticHTML caches the bytes of the static homepage with the key of the
+	// state they were read under. They are served only while that key is the
+	// published one, so bytes read before a publish are never served to a
+	// request that starts after it.
+	staticHTML atomic.Pointer[staticHome]
 
-	// staticHomeWarned records that the refusal of the configured static
-	// homepage has already been logged. Every visitor to "/" would otherwise
-	// produce the same WARN, and an unauthenticated request must not be able to
-	// fill the log. Cleared with staticHTML: a content reload or a config change
-	// can change the answer, and the reason for the refusal is then worth
-	// repeating once.
-	staticHomeWarned atomic.Bool
+	// staticHomeWarned holds the key of the state whose refusal of the static
+	// homepage was last logged: one WARN for each published state (requests that
+	// a publish overtook can add a few), so that an unauthenticated visitor to
+	// "/" cannot fill the log.
+	staticHomeWarned atomic.Pointer[xmlKey]
 
 	// inlineCSP and staticCSP are the two policies that replace the middleware's
 	// strict one: pages with a Mermaid diagram, and a static: homepage. They are
@@ -86,6 +86,12 @@ type Deps struct {
 	// request never rebuilds or joins a policy.
 	inlineCSP string
 	staticCSP string
+}
+
+// staticHome is the cached static homepage.
+type staticHome struct {
+	key  xmlKey
+	body []byte
 }
 
 // NewDeps creates a Deps with the given dependencies.
@@ -138,12 +144,11 @@ func (d *Deps) loadSiteState() siteState {
 	return st
 }
 
-// SetConfig atomically replaces the config and clears the cached static
-// homepage so a changed homepage path takes effect immediately.
+// SetConfig atomically replaces the config.
 //
 // The new configuration gets a new generation number. The XML caches are keyed
-// on it, so a config reload invalidates a cached feed or sitemap without a
-// content reload. The number is bumped here and nowhere else.
+// on it and the static homepage is too, so a config reload invalidates them
+// without a content reload. The number is bumped here and nowhere else.
 //
 // The policy strings are deliberately not rebuilt: the Content-Security-Policy
 // is fixed at startup for every response shape, so a reload cannot leave one
@@ -154,8 +159,6 @@ func (d *Deps) SetConfig(cfg *config.Config) {
 		cfg = config.Default()
 	}
 	d.config.Store(&publishedConfig{gen: d.cfgGen.Add(1), cfg: cfg})
-	d.staticHTML.Store(nil)         // invalidate; homepage path may have changed
-	d.staticHomeWarned.Store(false) // a new config may be refused for a new reason
 }
 
 // NextGeneration returns the next monotonic snapshot generation. Reloaders call
@@ -191,15 +194,12 @@ func (d *Deps) LoadSearch() *search.SearchIndex {
 	return nil
 }
 
-// SetSnapshot atomically publishes a new content+search generation and clears
-// the cached static homepage.
+// SetSnapshot atomically publishes a new content+search generation.
 //
-// gen must come from NextGeneration(): the XML caches key their documents on it
-// and rely on a new publish having a number that no earlier publish used.
+// gen must come from NextGeneration(): the XML caches and the static homepage are
+// keyed on it and rely on a new publish having a number that no earlier publish used.
 func (d *Deps) SetSnapshot(gen uint64, idx *content.Index, si *search.SearchIndex) {
 	d.snap.Store(&SiteSnapshot{Generation: gen, Content: idx, Search: si})
-	d.staticHTML.Store(nil)         // invalidate static homepage cache
-	d.staticHomeWarned.Store(false) // new content may be refused for a new reason
 }
 
 // SetIndex atomically replaces the content index with a new generation that has
@@ -270,7 +270,10 @@ type Pagination struct {
 func HomeHandler(deps *Deps) http.HandlerFunc {
 	listFallback := ListHandler(deps)
 	return func(w http.ResponseWriter, r *http.Request) {
-		cfg := deps.LoadConfig()
+		// The static homepage is cached under st.key, so its path must come from
+		// the same state.
+		st := deps.loadSiteState()
+		cfg := st.cfg
 		hp := cfg.Site.Homepage
 		if hp == "" || hp == "post_list" {
 			listFallback(w, r)
@@ -279,7 +282,7 @@ func HomeHandler(deps *Deps) http.HandlerFunc {
 
 		// static:<path> — serve raw HTML from overlay FS, no template wrapping.
 		if strings.HasPrefix(hp, "static:") {
-			serveStaticHome(w, r, deps, hp, listFallback)
+			serveStaticHome(w, r, deps, st.key, hp, listFallback)
 			return
 		}
 
@@ -307,13 +310,13 @@ func HomeHandler(deps *Deps) http.HandlerFunc {
 }
 
 // serveStaticHome reads a static HTML file from the overlay FS and writes it
-// directly to the response. The content is cached and only re-read when the
-// index is replaced (content sync).
-func serveStaticHome(w http.ResponseWriter, r *http.Request, deps *Deps, hp string, fallback http.HandlerFunc) {
-	if cached := deps.staticHTML.Load(); cached != nil {
+// directly to the response. The content is cached and only re-read after a
+// content or configuration publish. key and hp must come from one state.
+func serveStaticHome(w http.ResponseWriter, r *http.Request, deps *Deps, key xmlKey, hp string, fallback http.HandlerFunc) {
+	if cached := deps.staticHTML.Load(); cached != nil && cached.key == key {
 		setStaticHomeHeaders(w, deps)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write(*cached)
+		_, _ = w.Write(cached.body)
 		return
 	}
 
@@ -329,10 +332,10 @@ func serveStaticHome(w http.ResponseWriter, r *http.Request, deps *Deps, hp stri
 	if err != nil {
 		if overlayfs.IsRefusal(err) {
 			// Refused by the resolved-path rule: the configured path is, or goes
-			// through, a link to a hidden file or directory. Warn once until the
-			// next content reload or config change, because every visitor to "/"
-			// would otherwise log the same line.
-			if deps.staticHomeWarned.CompareAndSwap(false, true) {
+			// through, a link to a hidden file or directory. Warn once for each
+			// published state (see staticHomeWarned), because every visitor to
+			// "/" would otherwise log the same line.
+			if last := deps.staticHomeWarned.Load(); (last == nil || *last != key) && deps.staticHomeWarned.CompareAndSwap(last, new(key)) {
 				slog.Warn("static homepage refused, falling back to post list",
 					"path", filePath, "homepage", hp)
 			}
@@ -347,7 +350,7 @@ func serveStaticHome(w http.ResponseWriter, r *http.Request, deps *Deps, hp stri
 		return
 	}
 
-	deps.staticHTML.Store(&data)
+	deps.staticHTML.Store(&staticHome{key: key, body: data})
 
 	setStaticHomeHeaders(w, deps)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

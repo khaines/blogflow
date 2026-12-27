@@ -13,8 +13,9 @@ import (
 	"github.com/khaines/blogflow/internal/config"
 )
 
-// xmlKey identifies the published state a cached XML body was built from: the
-// content+search generation and the configuration generation.
+// xmlKey identifies the published state a cached XML body or the static
+// homepage was built from: the content+search generation and the configuration
+// generation.
 //
 // The two numbers are compared for equality only, never by size. An overlapping
 // reload can publish generation 5 after generation 6 (#317), so a key has no
