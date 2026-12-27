@@ -9,6 +9,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/khaines/blogflow/internal/yamlsafe"
 	"gopkg.in/yaml.v3"
 )
 
@@ -25,6 +26,7 @@ const (
 	wantTemplate  = "template must be a plain filename such as tutorial.html, without slashes, backslashes or two dots in a row"
 	wantAnchor    = "a value starts with *, which YAML reads as a reference to an anchor that does not exist: put quotes around the value"
 	wantHint      = " (the cause can be above or below it): look for a missing quote or bracket, wrong indentation, a tab, or a value that needs quotes because it contains a colon followed by a space"
+	wantAlias     = ": YAML aliases (*name) are not allowed: write the value out in full"
 	wantNoLine    = "not valid YAML: look in line 2 first for a missing quote or bracket, a tab, or a value that needs quotes because it contains a colon followed by a space; if line 2 is correct, save the file as UTF-8 without control characters"
 	wantUnreadble = "cannot be read: write one field per line, such as title: My post"
 )
@@ -38,7 +40,7 @@ func TestParseFrontMatter_Errors(t *testing.T) {
 		{"date", "date: " + marker, "line 2: date" + wantDate},
 		{"date out of range", "title: a\ndate: 2025-13-45", "line 3: date" + wantDate},
 		{"updated", "updated: " + marker, "line 2: updated" + wantDate},
-		{"alias into date", "x: &a " + marker + "\ndate: *a", "line 3: date" + wantDate},
+		{"alias into date", "x: &a " + marker + "\ndate: *a", "line 3" + wantAlias},
 		{"template", "template: ../" + marker, wantTemplate},
 		{"template with a NUL", "template: \"" + marker + "\\0.html\"", wantTemplate},
 		{"slug", "slug: ../" + marker, wantSlug},
@@ -52,7 +54,7 @@ func TestParseFrontMatter_Errors(t *testing.T) {
 		{"unknown anchor", "title: *" + marker, wantAnchor},
 		{"known key twice", "title: a\nslug: b\ntitle: " + marker, "line 4: title is already set in line 2: keep one of them"},
 		{"pasted key twice", marker + ": 1\nx: 2\n" + marker + ": 3", "line 4: this key is already used in line 2: keep one of them"},
-		{"alias key twice, anchor named like a field", "x: &title " + marker + "\n? *title\n: 1\n? *title\n: 2", "line 5: this key is already used in line 3: keep one of them"},
+		{"alias key twice, anchor named like a field", "x: &title " + marker + "\n? *title\n: 1\n? *title\n: 2", "line 3" + wantAlias},
 		{"root not a mapping", marker, wantUnreadble},
 		{"merge", "<<: " + marker, wantUnreadble},
 		// yaml.v3 panics on a key that is itself a list or a mapping, next to
@@ -103,19 +105,10 @@ func TestParseFrontMatter_Errors(t *testing.T) {
 	}
 }
 
-func TestGuardYAML_DropsWhatItRecovers(t *testing.T) {
-	err := guardYAML(func() error { panic(marker) })
-	if !errors.Is(err, errYAMLPanic) || strings.Contains(err.Error(), marker) {
-		t.Fatalf("guardYAML() = %v, want errYAMLPanic", err)
-	}
-	if got := describeSyntaxError(err).Error(); got != "front matter: "+wantNoLine {
-		t.Errorf("describeSyntaxError() = %s", got)
-	}
-}
-
 func TestDescribeSyntaxError_UnknownTextIsNotPrinted(t *testing.T) {
 	for in, want := range map[string]string{
 		"yaml: " + marker:                        wantNoLine,
+		yamlsafe.ErrPanic.Error():                wantNoLine,
 		"yaml: line 3: " + marker:                near("4"),
 		"parsing " + marker + ": yaml: line 3: ": wantNoLine,
 	} {

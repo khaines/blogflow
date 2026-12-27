@@ -115,16 +115,15 @@ func TestReload_ErrorSetsSpanStatus(t *testing.T) {
 
 func TestReload_ErrorKeepsConfigValuesOffSpan(t *testing.T) {
 	const valid = "site:\n  title: T\n  base_url: http://localhost:8080\n"
+	// The error of an environment variable quotes its value.
 	for _, tc := range []struct{ name, yaml, canary string }{
-		{"bad address", valid + "server:\n  trusted_proxy_cidrs: [\"203.0.113.77x\"]\n", "203.0.113.77x"},
-		// yaml.v3 cuts a quoted value of more than 10 characters to 7.
-		{"type error", valid + "server:\n  port: canary77\n", "canary77"},
-		{"unknown key", valid + "canary_key_77: 1\n", "canary_key_77"},
+		{"environment variable", valid, "canary77"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			exp := setupConfigTestTracer(t)
 			dir := t.TempDir()
 			writeYAML(t, dir, tc.yaml)
+			t.Setenv("BLOGFLOW_SERVER_PORT", tc.canary)
 
 			_, err := NewLoader(os.DirFS(dir)).Reload()
 			if err == nil || !strings.Contains(err.Error(), tc.canary) {

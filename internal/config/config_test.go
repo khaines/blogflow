@@ -164,8 +164,8 @@ servr:
 	if err == nil {
 		t.Fatal("expected error for unknown YAML field, got nil")
 	}
-	if !strings.Contains(err.Error(), "servr") {
-		t.Errorf("expected error to mention 'servr', got: %v", err)
+	if !strings.Contains(err.Error(), "line 2: unknown key at the top level") {
+		t.Errorf("expected error to name line 2 as an unknown key, got: %v", err)
 	}
 }
 

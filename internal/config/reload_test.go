@@ -112,36 +112,46 @@ func TestOnChange_NotFiredOnLoadOnly(t *testing.T) {
 // --- Validation errors preserve old config ---
 
 func TestReload_ValidationErrorPreservesOldConfig(t *testing.T) {
-	dir := t.TempDir()
-	writeYAML(t, dir, `site:
-  title: "Good"
-  base_url: "http://localhost:8080"
-`)
-	loader := NewLoader(os.DirFS(dir))
-	if _, err := loader.Load(); err != nil {
-		t.Fatal(err)
-	}
-
-	var callbackFired bool
-	loader.OnChange(func(_ *Config) { callbackFired = true })
-
-	// Write an invalid config (port out of range).
-	writeYAML(t, dir, `site:
+	for name, invalid := range map[string]string{
+		"port out of range": `site:
   title: "Bad"
   base_url: "http://localhost:8080"
 server:
   port: 0
+`,
+		// yaml.v3 panics on a key that is a mapping, next to "<<".
+		"a key yaml.v3 panics on": `site:
+  ? {a: 1}
+  : 2
+  <<: {title: Bad}
+`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeYAML(t, dir, `site:
+  title: "Good"
+  base_url: "http://localhost:8080"
 `)
-	_, err := loader.Reload()
-	if err == nil {
-		t.Fatal("expected Reload to fail on invalid config")
-	}
-	// Old config must be preserved.
-	if loader.Config().Site.Title != "Good" {
-		t.Errorf("expected old title 'Good' preserved, got %q", loader.Config().Site.Title)
-	}
-	if callbackFired {
-		t.Error("OnChange should not fire when Reload fails validation")
+			loader := NewLoader(os.DirFS(dir))
+			if _, err := loader.Load(); err != nil {
+				t.Fatal(err)
+			}
+
+			var callbackFired bool
+			loader.OnChange(func(_ *Config) { callbackFired = true })
+
+			writeYAML(t, dir, invalid)
+			if _, err := loader.Reload(); err == nil {
+				t.Fatal("expected Reload to fail on invalid config")
+			}
+			// Old config must be preserved.
+			if loader.Config().Site.Title != "Good" {
+				t.Errorf("expected old title 'Good' preserved, got %q", loader.Config().Site.Title)
+			}
+			if callbackFired {
+				t.Error("OnChange should not fire when Reload fails validation")
+			}
+		})
 	}
 }
 

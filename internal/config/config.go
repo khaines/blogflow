@@ -4,7 +4,6 @@
 package config
 
 import (
-	"fmt"
 	"log/slog"
 	"net"
 	"strings"
@@ -373,6 +372,6 @@ func validateCIDROrIP(s string) error {
 	return &FieldError{
 		Field:   "<internal>",
 		Value:   s,
-		Message: fmt.Sprintf("invalid IP or CIDR: %q", s),
+		Message: "invalid IP or CIDR: use an address such as 192.0.2.10 or a range such as 192.0.2.0/24 ([0] is the first entry)",
 	}
 }
