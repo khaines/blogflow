@@ -1029,13 +1029,19 @@ go-git uses this as `x-access-token` basic auth (GitHub convention).
 > embedding credentials in `BLOGFLOW_SYNC_REPO`
 > (`https://user:token@host/...`). If you do embed them, BlogFlow moves them
 > out of the URL and into HTTP basic auth, so they never appear in errors,
-> logs, traces or `.git/config`. Do not put a token in the query string
-> (`?access_token=…`): the pull fails, and the error can contain the token, in the
-> log and in trace spans ([#460](https://github.com/khaines/blogflow/issues/460)).
-> Replace a token you used this way. A URL that BlogFlow shows by itself has
-> userinfo, query and fragment removed, and a repository URL it cannot prove safe
-> (an scp-style remote carrying a password, or an unusual local path containing
-> `@`) is shown as `[unparseable URL redacted]`. That redaction is display-only — it never
+> logs, traces or `.git/config`. Write `?` and `#` in a password as `%3F` and
+> `%23`. Do not put a token in the query string (`?access_token=…`): versions
+> after 0.6.0 do not start with such a URL. Replace a token that you used this
+> way ([rules](#repository-url-rules)). When BlogFlow logs a repository URL, it
+> removes the username and password of an `https://` or `ssh://` URL, and every
+> query and fragment. In `user@host:path`, it shows the user name only if it is
+> `git`. In git errors, it replaces queries and fragments of full URLs.
+> `?[REDACTED]` there does not mean that your URL holds a token: Git's first
+> request over HTTPS has a query of its own. Other text from the Git server's
+> answer can appear in an error unchanged. A repository URL that BlogFlow cannot
+> prove safe (an scp-style remote carrying a password, or an unusual local path
+> containing `@`) is shown as `[unparseable URL redacted]`. That redaction is
+> display-only — it never
 > changes what is fetched — so over-redacting an odd path costs readability,
 > not correctness. When `BLOGFLOW_GIT_TOKEN` or an SSH key is
 > also configured, that explicit auth wins and the URL credentials are
@@ -3416,7 +3422,7 @@ config file is validated first. If a config reload is refused, it logs
 | `https://`, `ssh://`, `user@host:path` | Allowed | Allowed |
 | `http://`, `git://` | Refused | Allowed, unless a git token is configured or the URL contains a username or password |
 | `file://`, a local path | Refused | Allowed, also with a git token, because nothing is sent over a network |
-| Another scheme, a URL that cannot be read, or a value that is blank or has whitespace around it | Refused | Refused |
+| Another scheme, a URL that cannot be read, a value with `?` or `#`, an `http://` or `https://` URL with `%3F` or `%23` in its path, or a value that is blank or has whitespace around it | Refused | Refused |
 
 "A git token is configured" means `BLOGFLOW_GIT_TOKEN` or
 `BLOGFLOW_GIT_TOKEN_FILE` is set, even if `BLOGFLOW_GIT_SSH_KEY` is set too. A
@@ -3426,6 +3432,37 @@ git token works only with `https://`. For `ssh://` or `user@host:path`, follow
 `user@host:path` is refused if the user name contains `:` or the path contains
 `@`, because a token typed without `https://` looks like that. Use an `https://`
 or `ssh://` URL instead, and write `@` in the path as `%40`.
+
+Versions after 0.6.0 do not start with a repository URL or path that contains
+`?` or `#`, or with an `http://` or `https://` URL that has `%3F` or `%23` in
+its path. If you upgrade with such a URL, correct it together with the version.
+What to do:
+
+| Where it is | What to do |
+|---|---|
+| At the end, such as `?tab=readme`, `#readme` or a single `?` | Remove it and everything after it |
+| In front of a token, such as `?access_token=…` | Remove it and everything after it. Set a token with `BLOGFLOW_GIT_TOKEN` and use an `https://` URL |
+| In a password | Write `?` as `%3F` and `#` as `%23` |
+| In the name of a repository on a server | Rename the repository, or fetch it [over SSH](#ssh-key-requirements) with its full path on the server and `%3F` or `%23`, such as `ssh://git@host/srv/git/notes%231.git`. It cannot be fetched over HTTPS |
+| In a local path | Rename the directory, or use a `file://` URL with `%3F` or `%23`. Both need the development opt-in |
+
+v0.6.0 and older can write a token in a query or fragment to the log and to
+trace spans, and send it to the server as part of the address. v0.5.0 and older
+can also write a password there if its `?` or `#` was not encoded. If a token,
+or a password with an unencoded `?` or `#`, was ever in the URL this way,
+replace it when no older version is running any more, even if your site worked:
+the old one can still be in stored logs, traces and backups, and in
+`.git/config` on the content volume. BlogFlow cannot recognize a token in the
+host name or the path of the URL, and logs it.
+
+In `user@host:path`, BlogFlow logs the user name only if it is `git`, and shows
+any other as `[REDACTED]`. With `BLOGFLOW_GIT_SSH_KEY`, it always logs in as
+`git`, whatever user name the URL has. If you typed a token as the user name,
+write `git` instead and replace the token, because v0.6.0 and older log it. If
+you keep the content volume, the old name stays in its `.git/config`. BlogFlow
+then fetches from the corrected URL, but logs `sync.repo no longer matches the
+URL this checkout was cloned from` at every start. To end this, correct the
+`url` line in that file, or start with an empty content volume.
 
 The opt-in is for local development only. While an unencrypted or local
 repository is in use, BlogFlow logs a WARN that starts with
@@ -3441,11 +3478,14 @@ clone then fails.
 **Upgrading from v0.5.0 or older**
 
 Check `sync.repo` in `site.yaml`, `BLOGFLOW_SYNC_REPO` and the `--content-repo`
-argument. Then find your row. If more than one fits, use the lowest one:
+argument. Then find your row. If more than one fits, use the lowest one. If the
+row with `?` and `#` fits too, also do what it says, but do not set or replace a
+token until only the new version runs:
 
 | Repository URL, now or at any time in the past | What to do |
 |---|---|
 | Not set, or always `https://`, `ssh://` or `user@host:path` | Nothing. Upgrade as usual |
+| With `?` or `#`, with `%3F` or `%23` in an `http://` or `https://` path, or `user@host:path` with a token as the user name | If the URL still has this, correct it together with the version, as described above. If a token, or a password with an unencoded `?` or `#`, was in the URL this way, replace it when no older version is running any more |
 | `file://`, a local path, or a value with whitespace around it | Correct it together with the version |
 | `git://`, or `http://` if no git token, username or password has been used then or since | Change it to `https://`, `ssh://` or `user@host:path` together with the version. For `ssh://` or `user@host:path`, add both files from [SSH key requirements](#ssh-key-requirements) in the same change. Do not add a git token until the upgrade is finished |
 | `http://`, if a git token, or a username, password or token in the URL, was used then or at any time since | Follow the steps below |
@@ -3592,11 +3632,14 @@ deployment, change settings in Git, because it can undo a change made by hand:
   interface. After the
   rollback, check that `https://<your-site>/metrics` does not return `200`.
 
-- **Check the repository.** Check that it can be reached and that the credential works.
-  Set the credential with `BLOGFLOW_GIT_TOKEN` or `BLOGFLOW_GIT_SSH_KEY`, not in the URL.
-  v0.5.0 may delete the checkout when a fetch fails, and the site then has only the
-  embedded defaults until a clone succeeds. Only the `poll` strategy tries again by itself.
-  Otherwise, restart BlogFlow when the repository can be reached.
+- **Check the repository.** Check that it can be reached and that the credential works. Set the
+  credential with `BLOGFLOW_GIT_TOKEN` or `BLOGFLOW_GIT_SSH_KEY`, not in the URL: v0.5.0 and
+  older write what follows a `?` or `#`, and every user name in `user@host:path`, to the log and
+  to trace spans. If a token or password was ever in one of these places, replace it before you
+  go back, and then check again that the credential works. v0.5.0 may delete the checkout when a
+  fetch fails, and the site then has only the embedded defaults until a clone succeeds. Only the
+  `poll` strategy tries again by itself. Otherwise, restart BlogFlow when the repository can be
+  reached.
 
   **If BlogFlow reads an SSH key that the file's group can read,** v0.5.0 and older refuse the
   key and do not pull. With an `emptyDir`, the site then shows only the built-in pages. The group

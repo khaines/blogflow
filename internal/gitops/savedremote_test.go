@@ -82,6 +82,16 @@ func TestPlanSavedRemote(t *testing.T) {
 			row: 14, saved: "http://h/r", configured: "/srv/content",
 			want: savedRemotePlan{fetchURL: "/srv/content", newOrigin: "/srv/content", warnMoved: true},
 		},
+		{ //nolint:gosec // G101: fixture URL, not a real credential.
+			// The operator removed a bare "?": the same repository, so its only
+			// credential is still used.
+			row: 15, saved: "https://u:p@h/r.git?", configured: "https://h/r.git",
+			want: savedRemotePlan{fetchURL: "", warnStored: true},
+		},
+		{
+			row: 16, saved: "http://h/r.git?", configured: "https://h/r.git",
+			want: savedRemotePlan{fetchURL: "https://h/r.git", newOrigin: "https://h/r.git", warnMoved: true},
+		},
 	}
 
 	for _, tt := range tests {

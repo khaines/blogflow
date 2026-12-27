@@ -2,6 +2,7 @@ package gitops
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -20,6 +21,15 @@ func setupGitopsTestTracer(t *testing.T) *tracetest.InMemoryExporter {
 		_ = tp.Shutdown(context.Background())
 	})
 	return exp
+}
+
+// spanText is every attribute, status text and event of the finished spans.
+func spanText(exp *tracetest.InMemoryExporter) string {
+	var b strings.Builder
+	for _, s := range exp.GetSpans() {
+		fmt.Fprint(&b, s.Attributes, s.Status.Description, s.Events)
+	}
+	return b.String()
 }
 
 func TestCloneOrPull_CreatesSpans(t *testing.T) {

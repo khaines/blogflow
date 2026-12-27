@@ -749,6 +749,8 @@ func TestRemoteURLDiffers(t *testing.T) {
 		{"scp style moved host", "git@old-host:o/r.git", "git@new-host:o/r.git", true},
 		{"unparseable persisted", "git@host:o/r.git", "/srv/git/r.git", true},
 		{"credential change only", "https://u:old@host/o/r.git", "https://u:new@host/o/r.git", false},
+		{"bare question mark", "https://host/o/r.git?", "https://host/o/r.git", false},
+		{"query", "https://host/o/r.git?x", "https://host/o/r.git", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

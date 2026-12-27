@@ -526,8 +526,8 @@ var pullFetch = func(repo *git.Repository, ctx context.Context, opts *git.FetchO
 // SanitizeURL returns a repository URL safe to put in a log line, a span
 // attribute or an error message.
 //
-// The guarantee is fail-closed: the returned string never contains any part of the
-// input's credential (a URL userinfo password or an SSH password), its query, or its
+// The guarantee is fail-closed for a value that the config check accepts: the result
+// holds no part of a password (URL userinfo or SSH), non-"git" scp user, query or
 // fragment. When a part of the input cannot be proven safe it is redacted, and
 // over-redacting an unusual local path is a deliberate cost of that guarantee. The
 // function is display-only: it is never used to fetch, clone or parse a repository,
@@ -540,10 +540,11 @@ var pullFetch = func(repo *git.Repository, ctx context.Context, opts *git.FetchO
 //  2. A hierarchical URL (it parses, has a scheme, no opaque part, a host, and
 //     either userinfo or no "@" anywhere) is returned unchanged only when it has
 //     no "@", "?" or "#" at all. Otherwise its userinfo, query, empty-query
-//     marker and fragment are cleared.
-//  3. Everything else. A password-less scp-style remote
-//     ("git@host:org/repo.git") is returned unchanged: its user is an SSH login
-//     name, not a credential. Any other non-hierarchical string containing an
+//     marker and fragment are cleared, and so is an http(s) path from a "%3F" or
+//     "%23" on, which go-git sends as a query.
+//  3. Everything else. A password-less scp-style remote keeps its user only if
+//     that is "git" ("git@host:org/repo.git"); any other is shown as
+//     "[REDACTED]". Any other non-hierarchical string containing an
 //     "@", "?" or "#" becomes exactly "[unparseable URL redacted]", with nothing
 //     of the input kept. A plain string with none of those characters (a local
 //     path, "host:path", or the empty string) is returned unchanged.
@@ -554,8 +555,15 @@ func SanitizeURL(raw string) string {
 
 	u, err := url.Parse(raw)
 	if hierarchicalURL(raw, u, err) {
-		if !strings.ContainsAny(raw, "@?#") {
+		cut := -1
+		if u.Scheme == "http" || u.Scheme == "https" {
+			cut = strings.IndexAny(u.Path, "?#")
+		}
+		if cut < 0 && !strings.ContainsAny(raw, "@?#") {
 			return raw
+		}
+		if cut >= 0 {
+			u.Path, u.RawPath = u.Path[:cut], ""
 		}
 		// ForceQuery and RawFragment have to go too: "https://h/r?" parses with an
 		// empty RawQuery and only a marker, and "https://h/r#" keeps an empty
@@ -569,6 +577,9 @@ func SanitizeURL(raw string) string {
 	}
 
 	if scpRemote.MatchString(raw) {
+		if !strings.HasPrefix(raw, "git@") {
+			return "[REDACTED]" + raw[strings.IndexByte(raw, '@'):]
+		}
 		return raw
 	}
 	if strings.ContainsAny(raw, "@?#") {
@@ -590,12 +601,10 @@ func hierarchicalURL(raw string, u *url.URL, parseErr error) bool {
 		(u.User != nil || !strings.Contains(raw, "@"))
 }
 
-// scpRemote matches a password-less scp-style remote: an SSH login name, a host,
-// then a path with no "@", "?", "#", so no part of it can be a password, a query
-// or a fragment. The user in this form is an SSH login name (git, deploy, hg), not
-// a credential, which is why this one shape is allowed back out unchanged. The
-// pattern is deliberately not loosened to allow ":" in the user or "@?#" in the path:
-// either would let a password through.
+// scpRemote matches a password-less scp-style remote: user@host:path with no "@",
+// "?" or "#" in the path. SanitizeURL shows only the user "git", as a token can be
+// typed there. The pattern is deliberately not loosened to allow ":" in the user or
+// "@?#" in the path: either would let a password through.
 var scpRemote = regexp.MustCompile(`^[A-Za-z0-9._~-]+@[A-Za-z0-9.-]+:[^@?#]*$`)
 
 const unparseableURLPlaceholder = "[unparseable URL redacted]"
@@ -1201,7 +1210,8 @@ func persistedOriginURL(repo *git.Repository) (string, bool) {
 // remoteURLDiffers reports whether a pull must fetch from the configured URL
 // rather than the one persisted at clone time. The two are compared without
 // credentials so a scrub or an embedded token is not mistaken for a moved
-// repository; a persisted URL that cannot be parsed (for example an scp-style
+// repository, and a bare "?" that only the saved URL still has does not count. A
+// persisted URL that cannot be parsed (for example an scp-style
 // "git@host:org/repo") counts as different, and the configured URL wins.
 func remoteURLDiffers(persisted, configured string) bool {
 	if persisted == configured {
@@ -1216,6 +1226,7 @@ func remoteURLDiffers(persisted, configured string) bool {
 		return true
 	}
 	pu.User, cu.User = nil, nil
+	pu.ForceQuery, cu.ForceQuery = false, false
 	return pu.String() != cu.String()
 }
 

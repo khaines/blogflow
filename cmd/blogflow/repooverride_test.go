@@ -44,6 +44,7 @@ func TestApplyRepoOverride_RefusesBadFlagValues(t *testing.T) {
 		},
 		{name: "https", repo: "https://github.com/org/content.git"},
 		{name: "scp style", repo: "git@github.com:org/content.git"},
+		{name: "https with a query", repo: "https://github.com/org/content.git?x", wantErr: true},
 		{name: "ftp", repo: "ftp://127.0.0.1/content.git", allowInsecure: true, wantErr: true},
 		{name: "local with the opt-in", repo: "/srv/content", allowInsecure: true},
 		{name: "local without the opt-in", repo: "/srv/content", wantErr: true},

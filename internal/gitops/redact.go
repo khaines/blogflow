@@ -12,7 +12,7 @@ import (
 
 // userinfoPattern matches the userinfo section of a URL embedded anywhere in
 // free text, e.g. "https://user:token@host/…" inside a go-git error message.
-// The class is greedy and admits '@' so that, like url.Parse, the userinfo
+// The class admits '@', "?" and "#": unlike in url.Parse, the userinfo
 // runs to the last '@' before the path; a password containing an unescaped
 // '@' is therefore redacted in full. Whitespace is admitted too, so a
 // password with an unescaped space is not cut short; the match stops at a
@@ -20,9 +20,20 @@ import (
 // \" by %q formatting does not end it).
 var userinfoPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)(?:[^/\r\n"\\]|\\.)*@`)
 
-// redactCredentials removes URL userinfo from arbitrary text.
+// ambiguousPattern matches a URL with "?" or "#" before the first "/" and a later
+// "@": userinfo and query cannot be told apart, so everything after "://" goes.
+var ambiguousPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)(?:[^/?#"\r\n\\]|\\.)*[?#](?:[^"\r\n\\]|\\.)*@(?:[^"\r\n\\]|\\.)*`)
+
+// queryPattern matches a URL's query or fragment in free text, after group 1. It
+// runs to a line break or a raw '"', also in an unquoted URL, spaces included,
+// because a server can redirect to anything.
+var queryPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://(?:[^?#\r\n"\\]|\\.)*[?#])(?:[^"\r\n\\]|\\.)+`)
+
+// redactCredentials removes userinfo, query and fragment of the "scheme://" URLs.
 func redactCredentials(s string) string {
-	return userinfoPattern.ReplaceAllString(s, "${1}[REDACTED]@")
+	s = ambiguousPattern.ReplaceAllString(s, "${1}[REDACTED]")
+	s = userinfoPattern.ReplaceAllString(s, "${1}[REDACTED]@")
+	return queryPattern.ReplaceAllString(s, "${1}[REDACTED]")
 }
 
 // redactedError wraps an error so that Error() never exposes URL credentials
@@ -32,7 +43,7 @@ type redactedError struct{ err error }
 func (e *redactedError) Error() string { return redactCredentials(e.err.Error()) }
 func (e *redactedError) Unwrap() error { return e.err }
 
-// redactError returns err wrapped so its message has URL credentials removed.
+// redactError returns err wrapped so its message has passed redactCredentials.
 // go-git includes the full request URL (userinfo included) in transport
 // errors, so every error that can originate from a clone or fetch must pass
 // through here before it is logged, returned, or recorded on a span.

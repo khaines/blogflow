@@ -383,6 +383,118 @@ func TestRedactCredentials_WhitespaceInPassword(t *testing.T) {
 	}
 }
 
+func TestRedactCredentials_QueryAndFragment(t *testing.T) {
+	tests := []struct{ name, in, want string }{
+		{
+			"cause after a quoted URL survives",
+			`Get "https://h/r?sig=SENT": dial tcp 127.0.0.1:1: connect: connection refused`,
+			`Get "https://h/r?[REDACTED]": dial tcp 127.0.0.1:1: connect: connection refused`,
+		},
+		{
+			"go-git's own query", `unexpected requesting "https://h/r/info/refs?service=git-upload-pack" status code: 500`,
+			`unexpected requesting "https://h/r/info/refs?[REDACTED]" status code: 500`,
+		},
+		{"escaped quote", `Get "https://h/r?a=\"SENT": EOF`, `Get "https://h/r?[REDACTED]": EOF`},
+		{"escaped character in the path", `Get "https://h/a\\b?sig=SENT": EOF`, `Get "https://h/a\\b?[REDACTED]": EOF`},
+		{"fragment", `Get "https://h/r#SENT": EOF`, `Get "https://h/r#[REDACTED]": EOF`},
+		{"two quoted URLs", `"https://h/a?s=SENT" then "https://h/b#SENT"`, `"https://h/a?[REDACTED]" then "https://h/b#[REDACTED]"`},
+		{"userinfo and query", `Get "https://u:p?SENT@h/r?sig=SENT": EOF`, `Get "https://[REDACTED]": EOF`},
+		{"@ in a query without a path", `Get "https://h?u=a@b&sig=SENT": EOF`, `Get "https://[REDACTED]": EOF`},
+		{"@ in a fragment without a path", `Get "https://h#a@b\"SENT": EOF`, `Get "https://[REDACTED]": EOF`},
+		{"escapes around the mark", `"https://a\\b?c\\d@e&sig=SENT"`, `"https://[REDACTED]"`},
+		{"@ in a query after a path", `Get "https://h/r?u=a@b": EOF`, `Get "https://h/r?[REDACTED]": EOF`},
+		{"ssh query", `"ssh://h/r?SENT"`, `"ssh://h/r?[REDACTED]"`},
+		{"no query on the first line", "at https://h/r\nwhy? SENT", "at https://h/r\nwhy? SENT"},
+		{"unquoted, next line kept", "at https://h/r?a=1 SENT\nnext line", "at https://h/r?[REDACTED]\nnext line"},
+		{
+			"space before the query", `failed to parse Location header "https://l ogin/?sig=SENT"`,
+			`failed to parse Location header "https://l ogin/?[REDACTED]"`,
+		},
+		{"no query", `clone "https://h/r": not found, why? see # 1`, `clone "https://h/r": not found, why? see # 1`},
+		{"not a URL", `is this a question? see # 1`, `is this a question? see # 1`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := redactCredentials(tt.in); got != tt.want {
+				t.Errorf("redactCredentials(%q)\n got %q\nwant %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+// A server can redirect to an address that carries a signature, which no check
+// of the configured URL sees.
+func TestCloneOrPull_RedirectQueryNotInErrorLogOrSpans(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/signed/") {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		http.Redirect(w, r, "/signed/info/refs?service=git-upload-pack&sig="+testSecret, http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	exp := setupGitopsTestTracer(t)
+	logs := &strings.Builder{}
+	p, err := NewPuller(nil, slog.New(slog.NewTextHandler(logs, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = p.CloneOrPull(context.Background(), srv.URL+"/o/r.git", "main", filepath.Join(t.TempDir(), "dst"))
+	if err == nil {
+		t.Fatal("expected clone error")
+	}
+	spans := spanText(exp)
+	if !strings.Contains(err.Error(), "/signed/info/refs?") || !strings.Contains(spans, "/signed/info/refs?") {
+		t.Fatalf("the redirect target is not in the error and the spans, so this test proves nothing: %v", err)
+	}
+	for where, text := range map[string]string{"error": err.Error(), "log": logs.String(), "spans": spans} {
+		if strings.Contains(text, testSecret) {
+			t.Errorf("%s holds the signature: %s", where, text)
+		}
+	}
+}
+
+// An older version can have saved a URL with an encoded query over a plaintext
+// origin. The pull that follows the correction logs the saved URL.
+func TestCloneOrPull_SavedEncodedQueryNotLogged(t *testing.T) {
+	bare := newBareRepoWithCommit(t)
+	dest := filepath.Join(t.TempDir(), "dst")
+
+	logs := &strings.Builder{}
+	p, err := NewPuller(nil, slog.New(slog.NewTextHandler(logs, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.CloneOrPull(context.Background(), bare, "master", dest); err != nil {
+		t.Fatalf("clone: %v", err)
+	}
+	repo, err := git.PlainOpen(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := repo.Config()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Remotes["origin"].URLs = []string{"https://h/r%3Faccess_token=" + testSecret}
+	if err := repo.SetConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	logs.Reset()
+	exp := setupGitopsTestTracer(t)
+	if _, err := p.CloneOrPull(context.Background(), bare, "master", dest); err != nil {
+		t.Fatalf("pull: %v", err)
+	}
+	if !strings.Contains(logs.String(), "persisted=") {
+		t.Fatalf("the saved URL was not logged, so this test proves nothing: %s", logs.String())
+	}
+	if text := logs.String() + spanText(exp); strings.Contains(text, testSecret) {
+		t.Errorf("log or spans hold the saved token: %s", text)
+	}
+}
+
 // lookupHTTPBackend returns git's smart-HTTP CGI backend, or skips the test.
 func lookupHTTPBackend() (string, bool) {
 	out, err := exec.Command("git", "--exec-path").Output()
