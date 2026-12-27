@@ -75,6 +75,10 @@ spec:
                 secretKeyRef:
                   name: blogflow-webhook-secret
                   key: webhook-secret
+            # 90 % of limits.memory below. Change both together. Write MiB here, not Mi:
+            # BlogFlow does not start with "460Mi". See docs/deployment-guide.md#memory-limit.
+            - name: GOMEMLIMIT
+              value: "460MiB"
 
           resources:
             requests:
@@ -82,7 +86,8 @@ spec:
               memory: 64Mi
             limits:
               cpu: 200m
-              memory: 128Mi
+              # If you change this limit, change GOMEMLIMIT above too.
+              memory: 512Mi
 
           # Kubernetes restarts the pod if liveness fails.
           livenessProbe:
@@ -108,12 +113,12 @@ spec:
             initialDelaySeconds: 3
             periodSeconds: 5
 
-          # Startup probe — generous window for slow PVC mounts.
+          # Startup probe: 4 minutes (120 x 2 s) to download and unpack the repository and read all posts.
           startupProbe:
             httpGet:
               path: /healthz
               port: 8080
-            failureThreshold: 30
+            failureThreshold: 120
             periodSeconds: 2
 
           volumeMounts:

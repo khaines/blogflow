@@ -192,7 +192,7 @@ a URL. Every one of those is logged as `skipping file` with a `reason`:
 The count per reason is published as
 `blogflow_content_scan_skipped_files{reason}` on `/metrics`; the
 [deployment guide's "Skipped content files"](deployment-guide.md#skipped-content-files)
-has the alert and the memory guidance.
+has the alert; for memory see [Memory limit](deployment-guide.md#memory-limit).
 
 Valid drafts and files with no front matter block are not counted. Two cases
 still are: a **draft** whose front matter is refused is counted, because the file
@@ -201,7 +201,7 @@ pages directory — draft or not, front matter or not — is counted if it is ov
 the file cap or cannot be read.
 
 > These limits are per file. A site with many large posts also needs more memory;
-> if you run the server, see [Skipped content files](deployment-guide.md#skipped-content-files).
+> if you run the server, see [Memory limit](deployment-guide.md#memory-limit).
 
 ---
 

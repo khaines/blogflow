@@ -156,13 +156,17 @@ ingress:
           pathType: Prefix
   tls: []
 
+# -- limits.memory: 512Mi is enough for up to 10 MB of Markdown in a repository of up to
+# -- 100 MB. For more, or if less than two thirds of the text is ordinary paragraphs, see
+# -- docs/deployment-guide.md#memory-limit. Write Mi or Gi, not MB or m. The chart sets
+# -- GOMEMLIMIT to 90 % of this limit, unless env sets it.
 resources:
   requests:
     cpu: 50m
     memory: 64Mi
   limits:
     cpu: 200m
-    memory: 128Mi
+    memory: 512Mi
 
 # -- Pod-level security context
 podSecurityContext:
@@ -181,12 +185,14 @@ securityContext:
     drop:
       - ALL
 
-# -- Startup probe configuration (generous timeout for slow PVC mounts)
+# -- Startup probe: Kubernetes restarts BlogFlow if it has not started after 4 minutes
+# -- (120 x 2 s). This leaves time to download a repository (up to 2 minutes), unpack it
+# -- and read all posts.
 startupProbe:
   httpGet:
     path: /healthz
     port: http
-  failureThreshold: 30
+  failureThreshold: 120
   periodSeconds: 2
 
 # -- Liveness probe configuration

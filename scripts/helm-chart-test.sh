@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Chart tests for service.opsPort / service.metricsPort (issue #310) and
-# persistence (issue #374).
+# Chart tests for service.opsPort / service.metricsPort (issue #310),
+# persistence (issue #374), and the memory limit, GOMEMLIMIT and the startup
+# probe (issues #403, #482).
 #
 # Every row renders the chart and asserts the rendered port, the injected
-# BLOGFLOW_SERVER_OPS_PORT entry, the content and theme volumes, or the refusal
-# message. Error rows check both the exit code and the message text: a chart that
+# BLOGFLOW_SERVER_OPS_PORT entry, the content and theme volumes, the memory
+# settings, or the refusal message. The last rows read the same settings from
+# examples/k8s and docker-compose.yml. Run it from the repository root.
+# Error rows check both the exit code and the message text: a chart that
 # stops rendering for the wrong reason would otherwise pass.
 #
 #   bash scripts/helm-chart-test.sh [chart-dir]
@@ -17,7 +20,7 @@ PASS=0
 FAIL=0
 # The exact number of assertions this file makes. The closing guard fails the run if
 # fewer ran, so a row cannot pass by skipping its checks.
-EXPECTED_CHECKS=123
+EXPECTED_CHECKS=172
 OUT=""
 RC=0
 
@@ -269,6 +272,72 @@ renders() { # name, content volume, theme volume, then helm args
 	renders "row l: leftover size and storageClass" "$(claim my-content)" "$empty" $on_c $mine_c \
 		--set persistence.content.size=1Gi --set persistence.content.storageClass=fast
 }
+
+# Memory (issues #403, #482): the limit, GOMEMLIMIT at 90 % of it, and the startup window.
+# Of container $1 in the manifest on stdin: memory limit | GOMEMLIMIT entries | startup window in seconds.
+memory() {
+	awk -v start="        - name: $1" '
+		$0 == start { on = 1; next }
+		/^        - / || /^      [^ ]/ { on = 0 }
+		!on { next }
+		/^          [a-zA-Z]/ { key = $1; part = "" }
+		/^            [a-zA-Z]/ { part = $1 }
+		key == "resources:" && part == "limits:" && $1 == "memory:" { limit = $2 }
+		key == "startupProbe:" && $1 == "failureThreshold:" { n = $2 }
+		key == "startupProbe:" && $1 == "periodSeconds:" { s = $2 }
+		take { env = env $1 $2; take = 0 }
+		/- name: GOMEMLIMIT$/ { take = 1 }
+		END { print limit "|" env "|" n * s }'
+}
+memory_row() { # name, container, want, then helm args
+	local name="$1" c="$2" want="$3"
+	shift 3
+	RC=0
+	render "$@"
+	check_value "$RC $(memory "$c" <<<"$OUT")" "0 $want" "$name"
+}
+std='512Mi|value:"483183820"|240'
+# shellcheck disable=SC2086
+{
+	memory_row "row m1: defaults" blogflow "$std"
+	memory_row "row m2: webhook" blogflow "$std" $hook
+	memory_row "row m3: sidecar, BlogFlow" blogflow "$std" $side
+	memory_row "row m4: sidecar, git-sync gets no variable" git-sync '64Mi||0' $side
+}
+memory_row "row m5: own value wins" blogflow '512Mi|value:"off"|240' \
+	--set 'env[0].name=GOMEMLIMIT' --set-string 'env[0].value=off'
+memory_row "row m6: own valueFrom wins" blogflow '512Mi|valueFrom:|240' --set 'env[0].name=GOMEMLIMIT' \
+	--set 'env[0].valueFrom.configMapKeyRef.name=c' --set 'env[0].valueFrom.configMapKeyRef.key=k'
+memory_row "row m5a: another variable keeps GOMEMLIMIT" blogflow "$std" --set 'env[0].name=A' --set-string 'env[0].value=1'
+memory_row "row m5b: own value, listed second" blogflow '512Mi|value:"off"|240' \
+	--set 'env[0].name=A' --set-string 'env[0].value=1' --set 'env[1].name=GOMEMLIMIT' --set-string 'env[1].value=off'
+memory_row "row m5c: own value, listed first" blogflow '512Mi|value:"off"|240' \
+	--set 'env[0].name=GOMEMLIMIT' --set-string 'env[0].value=off' --set 'env[1].name=A' --set-string 'env[1].value=1'
+# limit=GOMEMLIMIT. An empty right side means that the chart sets no variable.
+for row in 2=1 524288Ki=483183820 0.5Gi=483183820 1Ti=989560464998 1Pi=1013309916158361 1Ei=1037629354146162304 \
+	500000k=450000000 500M=450000000 .5G=450000000 1T=900000000000 1P=900000000000000 1E=900000000000000000 \
+	536870912000m=483183820 536870912000000u=483183820 536870912000000000n=483183820 \
+	5e8=450000000 5E+8=450000000 +512Mi=483183820 ' 512Mi =483183820' 0= 0Mi= 0e5=; do
+	want="${row#*=}"
+	[ -z "$want" ] || want="value:\"$want\""
+	RC=0
+	render --set-string "resources.limits.memory=${row%%=*}"
+	check_value "$RC $(memory blogflow <<<"$OUT" | cut -d'|' -f2)" "0 $want" "row m7: limit '${row%%=*}'"
+done
+memory_row "row m8: a limit written as a number" blogflow '536870912|value:"483183820"|240' \
+	--set-json 'resources.limits.memory=536870912'
+for key in resources resources.limits resources.limits.memory; do
+	memory_row "row m9: $key=null sets no variable" blogflow '||240' --set "$key=null"
+done
+# Not a quantity, less than one byte, or too large for Go's int64.
+for q in 512MB '512 Mi' 512mi 1K 1e 1e3Mi -1 512m 1e-400 11E 1e400; do
+	expect_error "row m10: limit '$q' is refused" "resources.limits.memory is \"$q\", which the chart cannot use." \
+		--set-string "resources.limits.memory=$q"
+done
+for f in webhook sidecar; do
+	check_value "$(memory blogflow <"examples/k8s/$f/deployment.yaml")" '512Mi|value:"460MiB"|240' "row m11: $f example"
+done
+check_value "$(grep -c -x -e '          memory: 512M' -e '      - GOMEMLIMIT=460MiB' docker-compose.yml)" "2" "row m12: compose"
 
 echo "--------------------------------------------------------------------------"
 # Every assertion must run. A row that skips a check because an earlier test failed

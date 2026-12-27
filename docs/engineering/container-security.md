@@ -567,13 +567,26 @@ spec:
               drop:
                 - ALL
 
+          env:
+            # 90 % of the memory limit: see ../deployment-guide.md#memory-limit
+            - name: GOMEMLIMIT
+              value: "460MiB"
+
           resources:
             requests:
               cpu: 50m
               memory: 64Mi
             limits:
               cpu: 200m
-              memory: 128Mi
+              memory: 512Mi
+
+          # 4 minutes to start: see ../deployment-guide.md#kubernetes--single-replica
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            failureThreshold: 120
+            periodSeconds: 2
 
           livenessProbe:
             httpGet:
