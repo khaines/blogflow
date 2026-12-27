@@ -101,8 +101,8 @@ accepted delivery pulls again and, if that pull succeeds, rescans even if it fin
 new commit.
 
 **G11.** After a failed pull or rescan, the posts, pages and search index of the last
-successful rescan stay online. Configuration, templates and files under `/static/`
-can already be newer.
+successful rescan stay online, including posts that a newer commit has removed.
+Configuration, templates and files under `/static/` can already be newer.
 
 **G12.** If the new `site.yaml` cannot be loaded, the rescan publishes the content
 with the old configuration. The outcome is still `changed`; only the log line
@@ -133,6 +133,12 @@ to update the checkout, and at each new commit that it fetches, BlogFlow makes t
 match the fetched commit of `sync.branch`, limited to `sync.sparse_dirs`. It undoes changes
 made by hand and deletes files that do not belong to that commit. A `.git` directory below the
 top level and `.blogflow-*` entries at the top level can stay; BlogFlow never serves them.
+If all files of the commit are in place and only the cleanup around the reset could not remove
+an entry, such as an empty mount point outside `sync.sparse_dirs`, the pull succeeds: BlogFlow
+publishes the content, logs an ERROR that names the entry, and tries again at the next pull
+whose fetch succeeds. Until that works, the site can still show the entry. If the reset cannot
+write a file or delete an entry, for example a file in the configured directories that is not
+in the repository, or if the cleanup cannot read the index or a directory, the pull fails.
 Other pulls do not check the files, so BlogFlow does not notice changes to them.
 
 ## 3 · Functional Test Scenarios
@@ -157,7 +163,7 @@ part of one, that has no row here is not claimed to be tested;
 | G17: the strategy and webhook WARNs only | `TestReloadHandler_StartupScopedWebhookValues` |
 | G18: a connection with the right host key, and none with an unknown or a different one, before any login; not that no setting turns the check off | `TestCloneOrPull_SSHHostKey` |
 | G17: after a restart, a changed `sync.branch` takes effect with the first successful pull | `TestPull_FollowsBranch` |
-| G21: a new process repairs a cut-off checkout; when a quiet pull resets; a failed cleanup is retried; the files match the commit and `sync.sparse_dirs` | `TestPull_RepairsCheckoutAtStart`, `TestPull_TrustsOnlyACompleteSync`, `TestPull_FailedCleanupIsRetried`, `TestResetCheckout_SparseFuzz`, `TestCloneOrPull_SparseCloneHoldsOnlyTheSet`, `TestPull_MissingObjectsChangeNothing`, `TestCloneOrPull_CloneOverFiles`, `TestPull_TypeChanges`, `TestClone_SparseResetFails` |
+| G21: a new process repairs a cut-off checkout; when a quiet pull resets; an entry that only the cleanup has to remove, and cannot, does not fail the pull, and its removal is tried again; a cleanup that cannot read the index or a directory fails the pull; the files match the commit and `sync.sparse_dirs` | `TestPull_RepairsCheckoutAtStart`, `TestPull_TrustsOnlyACompleteSync`, `TestPull_FailedCleanupIsRetried`, `TestResetCheckout_SparseFuzz`, `TestCloneOrPull_SparseCloneHoldsOnlyTheSet`, `TestPull_MissingObjectsChangeNothing`, `TestCloneOrPull_CloneOverFiles`, `TestPull_TypeChanges`, `TestClone_SparseResetFails`, `TestPull_Leftovers`, `TestPull_LeftoverInAFullCheckout`, `TestClone_SparseLeftover`, `TestReclone_SparseLeftoverFails`, `TestPull_BlindCleanupFails` |
 
 ## 4 · Performance
 
@@ -208,8 +214,8 @@ remote's host key. No setting turns this check off.
 |---|---|---|
 | Unpacking ignores the limit | A pull can take longer than the limit | [#397](https://github.com/khaines/blogflow/issues/397) |
 | `branch_filter` differs from `sync.branch` | 202 with the ref, and `outcome="branch_skipped"` | [#457](https://github.com/khaines/blogflow/issues/457) |
-| After a kill or a crash during an update, the checkout stays half-updated while the fetch fails | `pull failed` in the log; the site can show removed posts | Accepted: see the guide, [BlogFlow overwrites the content directory](../../deployment-guide.md#blogflow-overwrites-the-content-directory) |
-| A failed poll rescan is not published | One ERROR, `poll content reload failed`, not repeated until another commit arrives | [#384](https://github.com/khaines/blogflow/issues/384) |
+| After a kill, a crash or a failed reset (full disk, missing permission, a file that BlogFlow cannot delete), the checkout stays half-updated until a pull succeeds | `pull failed` in the log; the site can show removed posts and, after a restart, a mix of old and new content | Accepted: see the guide, [BlogFlow overwrites the content directory](../../deployment-guide.md#blogflow-overwrites-the-content-directory), [#516](https://github.com/khaines/blogflow/issues/516) |
+| With `poll`, a removed post stays online while a pull or a rescan fails, for example because the disk is full or two posts in the new commit have the same slug | `poll pull failed`, `poll content reload failed` or `poll sync: the run panicked` at each interval; no metric counts it | [#458](https://github.com/khaines/blogflow/issues/458) |
 | With the webhook strategy and a puller, a removed post stays online if the startup pull, a later pull or the rescan fails, until a later rescan publishes the removal | `content bootstrap: pull failed` at a start, otherwise `pull_failed` or `reload_failed`; the provider shows 200 | [#442](https://github.com/khaines/blogflow/issues/442) |
 | No freshness signal | Nothing reports how old the content is | [#458](https://github.com/khaines/blogflow/issues/458) |
 | Several webhook replicas: only the one that receives a delivery pulls | The other replicas serve stale content | [#381](https://github.com/khaines/blogflow/issues/381) |

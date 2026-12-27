@@ -135,9 +135,9 @@ func TestCloneOrPull_ErrorSetsSpanStatus(t *testing.T) {
 
 	// Clone from invalid path — will fail
 	destDir := filepath.Join(t.TempDir(), "dest")
-	_, err = puller.CloneOrPull(context.Background(), "/nonexistent/repo", "master", destDir)
-	if err == nil {
-		t.Fatal("expected error cloning from invalid path")
+	changed, err := puller.CloneOrPull(context.Background(), "/nonexistent/repo", "master", destDir)
+	if changed || err == nil {
+		t.Fatalf("changed = %v, err = %v, want false and an error from an invalid path", changed, err)
 	}
 
 	spans := exp.GetSpans()

@@ -218,7 +218,8 @@ func TestPull_TrustsOnlyACompleteSync(t *testing.T) {
 }
 
 // TestPull_FailedCleanupIsRetried: one row for the cleanup before the hard reset,
-// one for that after it, and two for a hard reset that fails.
+// one for that after it, and two for a hard reset that fails. Only those two fail
+// the pull.
 func TestPull_FailedCleanupIsRetried(t *testing.T) {
 	for _, stuck := range []string{"media", "en-draft.md", "", "en-old"} {
 		up, url, dest, p := upstreamAndCheckout(t, versionA, 1, "posts/en")
@@ -226,14 +227,7 @@ func TestPull_FailedCleanupIsRetried(t *testing.T) {
 		must(t, os.Mkdir(filepath.Join(dest, "media"), 0o750)) // outside the set
 		sibling := filepath.Join(dest, "posts", "en-old")
 		restore := func() {}
-		real := vfs.removeAll
-		t.Cleanup(func() { vfs.removeAll = real })
-		vfs.removeAll = func(name string) error {
-			if filepath.Base(name) == stuck {
-				return syscall.EACCES
-			}
-			return real(name)
-		}
+		free := stick(t, stuck)
 		resetFails := stuck == "" || stuck == "en-old" // go-git wrote a sibling first
 		if resetFails {
 			restore = failReset(t, func() error {
@@ -241,10 +235,11 @@ func TestPull_FailedCleanupIsRetried(t *testing.T) {
 				return syscall.ENOSPC
 			})
 		}
-		if _, err := p.CloneOrPull(context.Background(), url, "main", dest); !errors.Is(err, errAfterFetch) {
-			t.Fatalf("%q: err = %v, want a post-fetch error", stuck, err)
-		} else if resetFails && !errors.Is(err, syscall.ENOSPC) {
-			t.Errorf("%q: the error of the reset is lost: %v", stuck, err)
+		changed, err := p.CloneOrPull(context.Background(), url, "main", dest)
+		if !resetFails && (!changed || err != nil) {
+			t.Fatalf("%q: changed = %v, err = %v, want a success", stuck, changed, err)
+		} else if resetFails && (!errors.Is(err, errAfterFetch) || !errors.Is(err, syscall.ENOSPC)) {
+			t.Fatalf("%q: err = %v, want that of the reset", stuck, err)
 		}
 		if stuck == "media" && diskFiles(t, dest)["posts/en/e.md"] != "e2" {
 			t.Error("a failed cleanup stopped the reset")
@@ -253,7 +248,7 @@ func TestPull_FailedCleanupIsRetried(t *testing.T) {
 			t.Error("the sibling stays after a failed reset")
 		}
 		restore()
-		vfs.removeAll = real
+		free(stuck)
 		if !pull(t, p, url, "main", dest) {
 			t.Error("changed = false on the retry")
 		}
@@ -286,36 +281,14 @@ func TestClone_SparseResetFails(t *testing.T) {
 			writeTestFile(t, sibling, "found there")
 		}
 		p, _ := loggedPuller(t, 1, "posts")
-		_, err := p.CloneOrPull(context.Background(), url, "main", dest)
+		changed, err := p.CloneOrPull(context.Background(), url, "main", dest)
 		restore()
-		if err == nil || !strings.Contains(err.Error(), "gitops: reset "+dest) {
-			t.Errorf("late %v: err = %v, want a reset error", late, err)
+		if changed || err == nil || !strings.Contains(err.Error(), "gitops: reset "+dest) {
+			t.Errorf("late %v: changed = %v, err = %v, want a reset error", late, changed, err)
 		}
 		if _, err := os.Stat(sibling); (err == nil) == late {
 			t.Errorf("late %v: sibling: %v", late, err)
 		}
-	}
-}
-
-// TestPull_OneStuckEntry: one entry that cannot be removed stops neither the
-// reset nor the rest of the cleanup.
-func TestPull_OneStuckEntry(t *testing.T) {
-	up, url, dest, p := upstreamAndCheckout(t, tree{"posts/a.md": "a", "posts/x": "f"}, 1, "posts")
-	must(t, os.Mkdir(filepath.Join(dest, "media"), 0o750)) // sorts before posts
-	commitTree(t, up, "main", tree{"posts/a.md": "a2", "posts/x": "submodule", "posts-old/o.md": "o"})
-	real := vfs.removeAll
-	t.Cleanup(func() { vfs.removeAll = real })
-	vfs.removeAll = func(name string) error {
-		if filepath.Base(name) == "media" {
-			return syscall.EBUSY
-		}
-		return real(name)
-	}
-	if _, err := p.CloneOrPull(context.Background(), url, "main", dest); !errors.Is(err, syscall.EBUSY) {
-		t.Errorf("err = %v, want that of the stuck entry", err)
-	}
-	if got, want := diskFiles(t, dest), (tree{"posts/a.md": "a2"}); !maps.Equal(got, want) {
-		t.Errorf("files = %v, want %v", got, want)
 	}
 }
 
@@ -392,7 +365,7 @@ func TestCleanCheckout_BadIndexNames(t *testing.T) {
 			idx.Add(name).Mode = filemode.Regular
 		}
 		must(t, repo.Storer.SetIndex(idx))
-		must(t, p.cleanCheckout(repo, dest))
+		must(t, errors.Join(p.cleanCheckout(repo, dest)))
 		if got, want := diskFiles(t, dest), (tree{"posts/a.md": "a"}); !maps.Equal(got, want) {
 			t.Errorf("%v: files = %v, want %v", dirs, got, want)
 		}
@@ -724,7 +697,7 @@ func TestResetCheckout_SparseCleanup(t *testing.T) {
 	if caseSensitive {
 		must(t, os.MkdirAll(filepath.Join(dir, ".GIT"), 0o750))
 	}
-	must(t, p.cleanCheckout(repo2, dir))
+	must(t, errors.Join(p.cleanCheckout(repo2, dir)))
 	if got := diskFiles(t, outside); !maps.Equal(got, tree{"keep.md": "keep"}) {
 		t.Errorf("the cleanup followed a symlink: %v", got)
 	}

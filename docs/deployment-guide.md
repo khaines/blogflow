@@ -874,7 +874,8 @@ If `sync.repo` is set, BlogFlow resets the content directory to the newest commi
 * at the first successful fetch after every start;
 * at every new commit that BlogFlow fetches (with `watch` or `sidecar`, it fetches only at
   its start);
-* at the next successful fetch after a failed update.
+* at the next successful fetch after an update that failed, or that left entries that
+  BlogFlow could not remove.
 
 This repairs a checkout that a kill, a crash or a full disk left half-updated. It also
 undoes your own edits and deletes files that are not in the repository or are outside
@@ -890,6 +891,19 @@ the repository**, and the log contains `pull failed`. If a kill, a crash or a fu
 interrupted an update, the site can show a mix of old and new content. Correct the cause.
 With `poll`, BlogFlow then tries again by itself. With `webhook`, push again, redeliver, or
 restart BlogFlow. With `watch` or `sidecar`, restart it.
+
+With `poll` and `webhook`, removed posts also stay online while BlogFlow cannot read the new
+content, for example because two posts have the same slug. The log then contains
+`content reload failed`, `rescan failed` or `panicked`. Correct the cause that the log names,
+and push if it is in the repository. With `webhook`, redeliver if you did not push: BlogFlow
+does not try again by itself.
+
+To check that a removed post is offline, open its address: it must answer `404`. With several
+replicas, check each one directly, because one can be up to date while another still shows the
+post. If you use a CDN, purge its whole cache after that. If you cannot wait, stop every
+replica of BlogFlow and purge the CDN's cache. This takes the whole site offline. Do not rely
+on a restart: if the update stopped before it deleted the file, the post can still be online
+after the restart.
 
 #### Recovering from an interrupted re-clone
 
@@ -946,7 +960,7 @@ procedure that is safe in every state:
 | `.blogflow-*` directories keep coming back | Re-clone fails repeatedly (remote down, auth, `ENOSPC`) | Fix the underlying sync failure; check the `gitops.reclone` span and the log lines named above |
 | The repo itself contains `.blogflow-*` paths | Content repos must not commit reserved paths; they are hidden and left alone, and the sync continues | Remove them upstream if they are unexpected. Nothing is served from them |
 | Sync errors mention `check sync.branch` | The branch in `sync.branch` does not exist on the remote. An existing site keeps its current content and gets no updates | Correct `sync.branch` and restart BlogFlow; no volume work needed |
-| Sync errors contain `gitops: reset` | BlogFlow fetched the content but could not update the content directory. The site can show a mix of old and new content | Correct the cause at the end of the error, then restart BlogFlow. `no space left on device`: free space on the disk or enlarge the volume. `permission denied`: give BlogFlow's user (65532 in the container image) access to the path in the error. If that path is `lost+found`, use a subdirectory of the volume as the content directory. `invalid path` or `directory not found`: a file or directory name is not allowed, such as `.GIT` or `aux.md`. If it is in the repository, rename it there and push. If it is only in the content directory, delete it there and restart BlogFlow. Do not empty the volume: if the name is in the repository, a new clone fails too. For any other cause, or if the error comes back, use the procedure above |
+| Sync errors contain `gitops: reset` | BlogFlow fetched the content but could not update the content directory. The site can show a mix of old and new content. Exception: in a log line with `action=cleanup_incomplete`, the update worked, but BlogFlow could not remove the entries that the error names. The site can still show them, including a page that you removed | For the exception, remove the named entries, or give BlogFlow's user write access to them and to the directory that they are in. Move a mount point out of the content directory. BlogFlow tries again at the next pull (with `watch` or `sidecar`, at the next start). Otherwise: correct the cause that the error names first, directly after `gitops: reset` and the directory, then restart BlogFlow. `no space left on device`: free space on the disk or enlarge the volume. `permission denied`: give BlogFlow's user (65532 in the container image) read and write access to the path in the error and to the directory that it is in. If that path is `lost+found`, use a subdirectory of the volume as the content directory. If it is a file that is not in the repository, BlogFlow then deletes it: copy it first if you need it. `device or resource busy` or `read-only file system`: if the path in the error is a mount point or on a mount inside the content directory, move that mount out of it, and do not empty the volume. If the content volume itself is read-only, make it writable. `invalid path` or `directory not found`: a file or directory name is not allowed, such as `.GIT` or `aux.md`. If it is in the repository, rename it there and push. If it is only in the content directory, delete it there and restart BlogFlow. Do not empty the volume: if the name is in the repository, a new clone fails too. For any other cause, or if the error comes back, use the procedure above |
 | Auth failures after changing `sync.repo` | Credentials stored only in `.git/config` are not forwarded to the new URL (the "sync.repo no longer matches" warning says so) | Configure `BLOGFLOW_GIT_TOKEN` for an `https://` URL, or an [SSH key](#ssh-key-requirements) for an SSH address; deleting the content directory is the last resort |
 | Webhook pod shows no new content after a push | Either the pull failed (the delivery was still acked) or `--content` is unset so pulled content is not served | Check the `webhook sync:` log lines and `blogflow_sync_pull_total{trigger="webhook"}`; if the log says `--content is not set`, add `--content` to the args |
 | Poll deployment never picks up changes | `--content` is unset, so the poll strategy logs an ERROR and does not pull at all (the checkout would land outside the served overlay) | Add `--content` to the container args; the startup log says which arm was taken |
@@ -2094,7 +2108,10 @@ previous snapshot is still up, so this is a warning, not a page. A pull that was
 cancelled because the process was shutting down is **not** counted: it is logged
 as `action=pull_cancelled` and leaves both failure outcomes untouched, so a
 rolling restart does not look like a content problem. A pull that hit its
-2-minute budget is a failure and is counted. After a `pull_failed` the next sync
+2-minute budget is a failure and is counted. If the log has an ERROR line with
+`action=cleanup_incomplete`, the pull updated all files of the commit and is not
+counted as `pull_failed`. The site can still show the entries that the line names.
+After a `pull_failed` the next sync
 republishes once there is content to publish: a pull can fail after it has already
 checked out new content, and that content would otherwise stay on disk and off the
 site. Note that
@@ -2161,9 +2178,10 @@ exits and a running one keeps its previous content.
 If a file or directory that the scan has already found disappears before BlogFlow reads it, the
 effect is the same, and the error contains `disappeared during the scan`. A linked file is skipped
 instead (`read`). There is usually no file to correct. With the `sidecar` strategy, BlogFlow tries
-again within about 30 seconds. With `webhook`, `poll` or `watch`, it tries again after the next
-delivery, commit or file change; a restart also reads the content again. Until a scan succeeds, a
-running site keeps its previous content, including posts that you have just removed.
+again within about 30 seconds, and with `poll` after the next successful pull, normally at the
+next interval. With `webhook` or `watch`, it tries again after the next delivery or file change;
+a restart also reads the content again. Until a scan succeeds, a running site keeps its previous
+content, including posts that you have just removed.
 
 Valid drafts and files with no front matter block are not counted. A draft is
 counted if its front matter is refused, and any `.md` file in the posts or pages
