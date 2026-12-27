@@ -74,6 +74,11 @@ func normalizeQuery(q string, maxRunes int) (normalized string, ok bool) {
 func SearchHandler(deps *Deps) http.HandlerFunc {
 	tracer := otel.Tracer("github.com/khaines/blogflow/search")
 	return func(w http.ResponseWriter, r *http.Request) {
+		// Every answer may show what the visitor searched for, so no browser,
+		// proxy or CDN may store any of them. private stands next to no-store
+		// because some CDNs do not honour no-store. Set first, so that no
+		// return path misses it; http.Error keeps it.
+		w.Header().Set("Cache-Control", "private, no-store")
 		start := time.Now()
 		// Per design §7.3: create a search.Query span. The raw query string is
 		// deliberately not attached as an attribute (§5.3). search.duration_ms is
@@ -249,9 +254,8 @@ func (d *Deps) finishSearch(w http.ResponseWriter, r *http.Request, span trace.S
 // The consequence is that a diagram in a search snippet does not render; search
 // snippets are plain text, so nothing reaches a browser as mermaid markup today.
 //
-// The response carries no Cache-Control header: a search result page depends on
-// the visitor's query and on the index, and it is not the XML writer's public
-// document.
+// SearchHandler sets Cache-Control once, before anything else, so that every
+// answer it writes carries it.
 func (d *Deps) renderSearch(w http.ResponseWriter, r *http.Request, data *SearchData, status int) error {
 	cfg := d.LoadConfig()
 	pd := &PageData{

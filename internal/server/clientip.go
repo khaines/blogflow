@@ -2,9 +2,11 @@ package server
 
 import (
 	"fmt"
+	"iter"
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,8 +48,8 @@ func NewClientIPResolver(cidrs []string) (*ClientIPResolver, error) {
 //
 // If RemoteAddr is from a trusted proxy CIDR, the X-Forwarded-For chain is
 // walked from the right and the first untrusted hop is returned. All
-// X-Forwarded-For header lines are joined first, because some proxies add a
-// new header line instead of extending the existing one; reading only the
+// X-Forwarded-For header lines are read as one list, because some proxies add
+// a new header line instead of extending the existing one; reading only the
 // first line would return a value the client supplied.
 //
 // Each hop is normalised before use: surrounding whitespace, a trailing
@@ -66,11 +68,10 @@ func (c *ClientIPResolver) ClientIP(r *http.Request) string {
 	}
 
 	if xffLines := r.Header.Values("X-Forwarded-For"); len(xffLines) > 0 {
-		hops := strings.Split(strings.Join(xffLines, ","), ",")
 		leftmost := ""
 		sawHop := false
-		for i := len(hops) - 1; i >= 0; i-- {
-			raw := strings.TrimSpace(hops[i])
+		for entry := range entriesFromRight(xffLines) {
+			raw := strings.TrimSpace(entry)
 			if raw == "" {
 				continue
 			}
@@ -99,6 +100,26 @@ func (c *ClientIPResolver) ClientIP(r *http.Request) string {
 	}
 
 	return remoteIP
+}
+
+// entriesFromRight yields the comma-separated entries of the header lines, from
+// the last entry of the last line to the first entry of the first. It builds no
+// joined copy and no slice of entries, whose size the sender would choose.
+func entriesFromRight(lines []string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for _, line := range slices.Backward(lines) {
+			for {
+				comma := strings.LastIndexByte(line, ',')
+				if !yield(line[comma+1:]) {
+					return
+				}
+				if comma < 0 {
+					break
+				}
+				line = line[:comma]
+			}
+		}
+	}
 }
 
 // normalizeHop parses a forwarded-for hop that may carry a port, IPv6

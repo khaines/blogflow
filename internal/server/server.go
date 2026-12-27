@@ -46,6 +46,11 @@ type Server struct {
 	unlistedProxyNoted atomic.Bool
 }
 
+// maxHeaderBytes limits the request line and headers on both listeners; the
+// request body is not counted, and net/http lets a few KiB more through. The
+// time limit for the same bytes is ReadHeaderTimeout.
+const maxHeaderBytes = 64 << 10
+
 // New creates a new BlogFlow server.
 func New(cfg *config.Config, logger *slog.Logger) *Server {
 	if logger == nil {
@@ -79,6 +84,7 @@ func New(cfg *config.Config, logger *slog.Logger) *Server {
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      cfg.Server.WriteTimeout,
 		IdleTimeout:       cfg.Server.IdleTimeout,
+		MaxHeaderBytes:    maxHeaderBytes,
 	}
 
 	if opsPort := cfg.Server.EffectiveOpsPort(); opsPort > 0 {
@@ -94,6 +100,7 @@ func New(cfg *config.Config, logger *slog.Logger) *Server {
 			ReadHeaderTimeout: 5 * time.Second,
 			WriteTimeout:      cfg.Server.WriteTimeout,
 			IdleTimeout:       cfg.Server.IdleTimeout,
+			MaxHeaderBytes:    maxHeaderBytes,
 		}
 	}
 

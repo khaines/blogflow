@@ -1819,6 +1819,11 @@ error, and the span says only that the reload failed. The `trace_id` on the `req
 links the line to its trace. If `OTEL_METRICS_EXPORTER` is set too, the `http.server.*` metrics
 carry the `trace_id` and `span_id` of some requests.
 
+**Search words in caches.** BlogFlow sends the search page with `Cache-Control: private,
+no-store`, which tells browsers, proxies and CDNs not to store the page with the visitor's
+search words. The address, with the words in it, stays in the browser's history, and your
+proxy or CDN may log it.
+
 **Who keeps it, and for how long.** BlogFlow does not store its log, its spans or these metrics.
 The services that collect them do, for as long as you set there. The repository's
 `docker-compose.yml` and the Pattern 4 example limit the log by size (three files of 10 MB), not
@@ -2546,6 +2551,23 @@ accepts. The rollback itself is not always safe. `helm rollback`,
 repository URL, and v0.5.0 can then send the current git credential to it, even over
 `http://`. Follow the rollback steps in
 [Repository URL rules](#repository-url-rules) first.
+
+### Request header limit
+
+On both ports, BlogFlow accepts up to 64 KiB for the request line and all headers together.
+A few KiB more can still pass. You cannot change this limit. The request body does not
+count.
+
+A larger request, or one with more than 500 header lines, gets `431 Request Header Fields
+Too Large`. BlogFlow writes no log line, metric or span for it, so look for the status 431
+in the access log of your proxy (Caddy and Traefik write one only if you turn it on) or in
+the browser's developer tools.
+
+The usual cause is cookies: a browser also sends the cookies that other applications set for
+the whole domain. BlogFlow does not read cookies, so your proxy can remove the `Cookie`
+header from the requests that it forwards to BlogFlow. Do this only on the route to
+BlogFlow: other applications behind the same proxy need their cookies. A visitor can also
+delete the cookies for your domain in the browser.
 
 ---
 
