@@ -2600,8 +2600,8 @@ delete the cookies for your domain in the browser.
 
 BlogFlow serves files from `static/` under `/static/`. It looks in the theme, the
 content directory, the config directory and the embedded defaults, in that order,
-and the first match wins. It never serves a directory or a hidden file. A file is
-hidden if its name, or the name of a directory above it, starts with `.`.
+and the first match wins. It never serves a directory, a hidden file or a backup file. A
+file is hidden if its name, or the name of a directory above it, starts with `.`.
 
 | Request | Response |
 |---|---|
@@ -2609,16 +2609,24 @@ hidden if its name, or the name of a directory above it, starts with `.`.
 | `/static/`, `/static/css`, `/static/css/` | 404. Directories are not listed |
 | `/static/docs/index.html` | Redirects to `/static/docs/`, which returns 404. Give the file another name |
 | `/static/.env`, `/static/.well-known/security.txt` | 404 |
+| `/static/backup.sql`, `/static/site.bak~` | 404 |
+| `/.well-known/security.txt` | The file `static/security.txt`, under the same rules |
 | A symbolic link to a hidden file, into `.git`, or to a file outside the theme, content or config directory that holds the link | 404 |
-| A file that BlogFlow has no permission to read, or any public name in a directory that it has no permission to read or to enter | 403. Fix the permissions. If the path goes through a link into such a directory, the response is 404 |
+| A file that BlogFlow has no permission to read, or any public name in a directory that it has no permission to read or to enter | 403. Fix the permissions. If the path goes through a link into such a directory, the response is 404. A backup file answers 404 also then |
 
 Every refused request gets the same 404 as a missing file. A link to any other file in
 the same directory tree is followed, so that file is public. A link to a directory
-publishes every file below it that is not hidden, so `static/r -> ..` also publishes
-drafts, and `site.yaml` if it is there. File types are not restricted: a file with a
-public name, such as `static/backup.sql`, is served. Files mounted from a Kubernetes
+publishes every file below it that is not hidden and not a backup file, so `static/r -> ..`
+also publishes drafts, and `site.yaml` if it is there. Files mounted from a Kubernetes
 ConfigMap or Secret work as usual, although Kubernetes links them through hidden
 directories.
+
+A backup file is a file whose name ends in `~`, `.sql`, `.bak`, `.dump`, `.old`, `.orig`,
+`.swp` or `.swo`, also with `.gz` after it, in any letter case. This list is a safety net
+for a file that you add by accident, not access control. It refuses no other name:
+`site.zip` and `backup.sql.1` are served, and so is a link with another name to a backup
+file. Do not put private files in `static/`. To publish a file with such a name, rename it,
+for example `schema.sql` to `schema.sql.txt`.
 
 Write links as relative paths that stay inside the directory, such as
 `static/logo.svg -> ../images/logo.svg`. In a repository, use only relative links. On a
@@ -2676,7 +2684,7 @@ repository and follows each push. With `--content=/data/content`, BlogFlow does 
 the `static/` directory of the repository.
 
 At startup and after each content reload, BlogFlow checks `static/` and logs the
-hidden files and refused links that it finds, naming the first 20:
+hidden files, backup files and refused links that it finds, naming the first 20:
 
 ```
 level=WARN msg="static file refused" path=static/.env
@@ -2688,8 +2696,8 @@ together with `complete=true` means that BlogFlow found nothing to refuse when t
 ran. `complete=false` means that there can be more files that it did not report: it
 stopped at 10,000 entries, could not read a file or directory, or skipped a directory
 that is a link (`linked_dirs_skipped`), as it does on every check. Check those
-directories and files yourself, as described under "Upgrading from v0.5.0 or older"
-below.
+directories and files yourself, with the `find` commands under both "Upgrading from"
+headings below.
 
 The totals count every file found, also those not named. A hidden directory is reported
 once, without the files in it. The check does not report a file only because it is named
@@ -2702,8 +2710,35 @@ new `static/.env` alone is not reported until the next reload or restart.
 
 **Publishing a security.txt file**
 
-Save it as `static/security.txt`. Then set up your proxy, ingress or CDN to answer
-`/.well-known/security.txt` with `/static/security.txt`, or to redirect to it.
+Save it as `static/security.txt`. BlogFlow serves it at `/.well-known/security.txt`, as
+plain text, under the rules above, and does not check what it holds
+([RFC 9116](https://www.rfc-editor.org/rfc/rfc9116)). BlogFlow 0.6.0 and older serve it
+only at `/static/security.txt`: with those, have your proxy, ingress or CDN answer
+`/.well-known/security.txt` with that address, or redirect to it. Such a rule keeps working
+after an upgrade.
+
+**Upgrading from 0.6.0 or older**
+
+Those versions serve backup files. Do this check before every upgrade from one of them,
+also from v0.5.0. Go to the directory that contains `static/`, in your content and theme
+repositories and in the source of a bind mount or ConfigMap, and run:
+
+```bash
+find -L static/ ! -type d | grep -Ei '(~|\.(sql|bak|dump|old|orig|swp|swo))(\.gz)?$'
+```
+
+No output means that there is no such file now. One that you removed earlier was public
+while it was there: if it held private data, follow steps 2 to 4 under "Upgrading from
+v0.5.0 or older" below for it too. Treat each file in the list as already public. The
+exception is a hidden file: 0.6.0 did not serve it, but v0.5.0 and older did. Every file in
+the list returns 404 after the upgrade:
+
+- If it holds private data, handle it before the upgrade, as in steps 2 to 4 under
+  "Upgrading from v0.5.0 or older" below. When no old version is running any more, purge
+  the whole CDN cache.
+- If your pages need it, rename it, for example to `schema.sql.txt`, and update the links.
+  Older versions serve the new name too.
+- Delete the others if you can: after a rollback, those versions serve them again.
 
 **Upgrading from v0.5.0 or older**
 
@@ -2732,7 +2767,8 @@ Personal data includes the names and email addresses in the history in `.git`.
 
    If the first command shows `static -> …`, `static` itself is a link: check where it
    leads. If it is not a link and `find` prints nothing, `static/` needs no changes now,
-   but still do the other checks in this step and read steps 2 to 4. For each link, check
+   apart from any backup files (above), but still do the other checks in this step and read
+   steps 2 to 4. For each link, check
    the final target and every directory on the way to it. For a hidden directory, or a
    link to a directory, check every file below it too, also hidden files and `.git`.
 
@@ -2802,11 +2838,11 @@ Personal data includes the names and email addresses in the history in `.git`.
 
    | Found | What to do |
    |---|---|
-   | A hidden file, or any file that a link leads to, also below a linked directory, that contains a password, token or key, personal data or other private data | It was public. Remove the file or link now. Replace each password, token or key (step 3). For personal data, also start step 4 now: there can be a legal deadline |
+   | A hidden file, a backup file, or any file that a link leads to, also below a linked directory, that contains a password, token or key, personal data or other private data | It was public. Remove the file or link now. Replace each password, token or key (step 3). For personal data, also start step 4 now: there can be a legal deadline |
    | A link into `.git`, or to a directory that contains `.git`, such as `static/r -> ..` | Remove it. If the repository URL ever contained a username, password or token, replace that credential (step 3). If the link was to the whole `.git` directory, or to a directory that contains it, and the repository is private, its history can have been public too, with removed files and the names and email addresses of authors. Check it as in steps 3 and 4 |
    | A link that the rules for links above do not allow, in `static/` or elsewhere, that your site needs | Replace it with a relative link that stays inside the directory, or with a copy of the file or directory. Both also work in v0.5.0. Otherwise it stops working after the upgrade, or BlogFlow does not start, as described above |
    | `static` itself, or something in it, is a link to a hidden file or directory, or leads through one, and your pages need it | Replace the link with a copy that has a public name, without any private files. Otherwise those files return 404 after the upgrade |
-   | Another hidden file that a page, app or service uses by its URL, such as `.well-known/security.txt` | If it contains nothing private, save it under a public name and update the URL. If the URL must stay the same, have your proxy or CDN answer it from the new name, as described above for `security.txt` |
+   | Another hidden file that a page, app or service uses by its URL, such as `.well-known/security.txt` | If it contains nothing private, save it under a public name and update the URL. If the URL must stay the same, have your proxy or CDN answer it from the new name. Save `.well-known/security.txt` as `static/security.txt`: after the upgrade, BlogFlow serves it at `/.well-known/security.txt`. If your proxy or CDN maps that address to `/static/.well-known/security.txt`, remove that rule together with the upgrade |
    | `index.html` | Rename it, for example to `guide.html`, and update links to it and to its directory |
    | `site.homepage` goes through git-sync's link, such as `static:current/docs/index.html` | Change it before the upgrade to `page:<slug>` or `static:home.html`, as described above; both also work in v0.5.0. Or pass git-sync's link with `--content` and use the path inside your repository, but only together with the upgrade. Otherwise the homepage becomes the post list |
    | Any other hidden file with nothing private in it, such as `.gitkeep` | Nothing. It returns 404 after the upgrade |
@@ -2865,16 +2901,16 @@ there as in steps 2 to 4: v0.5.0 may have published it.
 
 **Rolling back to v0.5.0 or older**
 
-Those versions publish hidden files, link targets and directory listings again, and
-do not log `static file refused`. Before you roll back:
+Those versions publish hidden files, backup files, link targets and directory listings
+again, and do not log `static file refused`. Before you roll back:
 
-1. Remove hidden files that contain private data, and every link that leads to private
-   data, into `.git`, to a directory that contains either, or out of its own directory.
-   Do this in the content and theme repositories, or in the source of a bind mount or
-   ConfigMap. Clean the repository, not only the volume: with an `emptyDir` volume, the
-   old version makes a fresh clone.
+1. Remove hidden files and backup files that contain private data, and every link that
+   leads to private data, into `.git`, to a directory that contains either, or out of its
+   own directory. Do this in the content and theme repositories, or in the source of a
+   bind mount or ConfigMap. Clean the repository, not only the volume: with an `emptyDir`
+   volume, the old version makes a fresh clone.
 
-   To find them, run both `find` commands above again and follow each link to its end.
+   To find them, run all the `find` commands above again and follow each link to its end.
    Check the links outside `static/` too: v0.5.0 can show the target of a linked template,
    `.md` file or `static:` homepage on a page. Rely on this check, not on the log: the log
    names only the first 20 refused files under `static/`, and does not check every

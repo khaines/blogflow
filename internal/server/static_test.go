@@ -34,6 +34,8 @@ func staticTestFS() fstest.MapFS {
 		"css/.style.css.swp":       {Data: []byte("vim swap")},
 		"images/.hidden-image.png": {Data: []byte("png")},
 		".well-known/security.txt": {Data: []byte("Contact: mailto:sec@example.com\n")},
+		"backup.sql":               {Data: []byte("SECRET_TOKEN=hunter2")},
+		"db/dump.sql.gz":           {Data: []byte("SECRET_TOKEN=hunter2")},
 	}
 }
 
@@ -116,6 +118,10 @@ func TestStaticFileServing_DotfilesAndDirectories404(t *testing.T) {
 		// this row fails if the dot rule is deleted.
 		{name: "well-known is not special-cased", path: "/static/.well-known/security.txt", want: http.StatusNotFound},
 		{name: "well-known directory", path: "/static/.well-known/", want: http.StatusNotFound},
+
+		// A backup or dump file is refused.
+		{name: "database dump", path: "/static/backup.sql", want: http.StatusNotFound},
+		{name: "compressed dump", path: "/static/db/dump.sql.gz", want: http.StatusNotFound},
 
 		// A missing public file is the same 404.
 		{name: "missing public file", path: "/static/missing.css", want: http.StatusNotFound},
@@ -359,5 +365,45 @@ func TestIsPublicStaticPath(t *testing.T) {
 				t.Errorf("isPublicStaticPath(%q) = %v, want %v", tc.path, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestIsBackupName pins the refused names, and the names beside them.
+func TestIsBackupName(t *testing.T) {
+	tests := []struct {
+		path string
+		want bool
+	}{
+		{path: "a.sql", want: true},
+		{path: "a.bak", want: true},
+		{path: "a.dump", want: true},
+		{path: "a.old", want: true},
+		{path: "a.orig", want: true},
+		{path: "a.swp", want: true},
+		{path: "a.swo", want: true},
+		{path: "app.css~", want: true},
+		{path: "css/app.js.bak", want: true},
+		{path: "a.sql.gz", want: true},
+		{path: "app.css~.gz", want: true},
+		{path: "BACKUP.SQL", want: true},
+		{path: "dump.SQL.GZ", want: true},
+
+		{path: "schema.sql.txt", want: false},
+		{path: "backup.sql.1", want: false},
+		{path: "jquery.old.min.js", want: false},
+		{path: "logo.orig.png", want: false},
+		{path: "sql", want: false},
+		{path: "sql.gz", want: false},
+		{path: "site.zip", want: false},
+		{path: "v1.old/logo.png", want: false},
+		{path: "site.bak/index.css", want: false},
+		{path: "a~b.png", want: false},
+		{path: "v1~/logo.png", want: false},
+	}
+
+	for _, tc := range tests {
+		if got := isBackupName(tc.path); got != tc.want {
+			t.Errorf("isBackupName(%q) = %v, want %v", tc.path, got, tc.want)
+		}
 	}
 }

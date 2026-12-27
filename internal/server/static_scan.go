@@ -24,14 +24,16 @@ const (
 	staticRoot = "static"
 )
 
-// StaticScanner reports what the /static/ mount refuses: hidden files, refused
-// links, links to directories and unreadable files.
+// StaticScanner reports what the /static/ mount refuses: hidden files, backup
+// files and refused links. It also reports unreadable files, and counts the links
+// to directories that it does not follow.
 //
 // It is a report, not a control. It changes nothing about what is served, and
 // nothing about startup, readiness or a reload waits for it. It lists static/
-// through the overlay and opens each entry through the same two pieces that
-// serve requests — the requested-name predicate and the PublicSub view — so it
-// cannot drift from the served behaviour; it has no rules of its own.
+// through the overlay and opens each entry through the same pieces that serve
+// requests — the requested-name and backup-name predicates and the PublicSub
+// view — so it cannot drift from the served behaviour; it has no rules of its
+// own.
 //
 // `refused=0 unreadable=0 complete=true` means that, when the scan ran, no
 // request under /static/ reached a refused file, except the names the scan skips.
@@ -245,13 +247,23 @@ func (s *StaticScanner) classify(r *staticScanRun, full string) {
 			// was looked at: the run cannot claim an all-clear.
 			r.linkedDirs++
 			r.complete = false
+		} else if isBackupName(rel) {
+			// Asked after the open: a linked directory with such a name is counted
+			// as skipped.
+			r.refused++
+			r.warn("static file refused", full, nil)
 		}
-		// A regular file: nothing to report.
 	case errors.Is(err, fs.ErrNotExist):
 		// A dangling link, or a file that went away while the scan ran.
 	case overlayfs.IsRefusal(err):
 		r.refused++
 		r.warn("static file refused", full, nil)
+	case isBackupName(rel):
+		// The server refuses the name, but this can be a link to a directory
+		// that nobody looked into.
+		r.refused++
+		r.complete = false
+		r.warn("static file refused", full, err)
 	default:
 		r.unreadable++
 		r.complete = false

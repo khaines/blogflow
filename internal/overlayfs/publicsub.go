@@ -26,11 +26,11 @@ var atomicWriterDir = regexp.MustCompile(`^\.\.\d{4}_\d{2}_\d{2}_\d{2}_\d{2}_\d{
 //
 // This view holds the resolved-path rule. The layer's walk decides it before the
 // file is opened, so the path that is checked is the path that is served.
-// internal/server's safeStaticFS adds the requested-name rule, the regular-file rule
-// and the HTTP error mapping on top. This view alone judges the path that a name
-// resolves to: in a view of a subdirectory, a hidden name that is not a link is
-// refused, but a hidden link to a public file is served, and safeStaticFS is what
-// refuses that name.
+// internal/server's safeStaticFS adds the requested-name rule, the backup-name
+// rule, the regular-file rule and the HTTP error mapping on top. This view alone
+// judges the path that a name resolves to: in a view of a subdirectory, a hidden
+// name that is not a link is refused, but a hidden link to a public file is
+// served, and safeStaticFS is what refuses that name.
 //
 // The view also refuses anything that is neither a directory nor a regular file —
 // a named pipe, a socket or a device — before it opens it, because opening a pipe

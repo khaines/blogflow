@@ -588,7 +588,7 @@ Files under `static/` in your theme (or the defaults) are served at the
 
 Directories are not served, so link to each file by its full URL and do not
 name a file `index.html`. Files and directories whose names start with `.`,
-and links to them, return 404. See
+links to them, and backup files such as `*.bak` return 404. See
 [Static asset rules](deployment-guide.md#static-asset-rules).
 
 ### Referencing in Templates

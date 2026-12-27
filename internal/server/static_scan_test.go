@@ -183,6 +183,46 @@ func TestStaticScan_EachIncompleteCause(t *testing.T) {
 			want:   map[string]string{"refused": "1", "unreadable": "0", "complete": "true"},
 			absent: []string{"a.css"},
 		},
+		{
+			name: "a backup file is refused, the run is complete",
+			build: func(t *testing.T, root string) {
+				writeOverlayFile(t, filepath.Join(root, "static/backup.sql"), "SECRET")
+			},
+			want: map[string]string{"refused": "1", "unreadable": "0", "complete": "true"},
+		},
+		{
+			name: "an unreadable backup file is refused, not unreadable",
+			build: func(t *testing.T, root string) {
+				writeOverlayFile(t, filepath.Join(root, "static/locked.sql"), "SECRET")
+				if err := os.Chmod(filepath.Join(root, "static/locked.sql"), 0o000); err != nil {
+					t.Fatalf("chmod: %v", err)
+				}
+			},
+			want: map[string]string{"refused": "1", "unreadable": "0", "complete": "false"},
+		},
+		{
+			name: "an unreadable linked directory with a backup name is not an all-clear",
+			build: func(t *testing.T, root string) {
+				dir := filepath.Join(root, "media")
+				writeOverlayFile(t, filepath.Join(dir, "hero.png"), "hero")
+				linkOverlayFile(t, "../media", filepath.Join(root, "static/d.old"))
+				if err := os.Chmod(dir, 0o000); err != nil {
+					t.Fatalf("chmod: %v", err)
+				}
+				//nolint:gosec // G302: a directory needs its execute bit back before cleanup
+				t.Cleanup(func() { _ = os.Chmod(dir, 0o750) })
+			},
+			want: map[string]string{"refused": "1", "unreadable": "0", "complete": "false"},
+		},
+		{
+			name: "a linked directory with a backup name is not a refused file",
+			build: func(t *testing.T, root string) {
+				writeOverlayFile(t, filepath.Join(root, "media/hero.png"), "hero")
+				linkOverlayFile(t, "../media", filepath.Join(root, "static/d.old"))
+			},
+			want:   map[string]string{"refused": "0", "unreadable": "0", "linked_dirs_skipped": "1", "complete": "false"},
+			absent: []string{"static/d.old"},
+		},
 	}
 
 	for _, tc := range tests {
