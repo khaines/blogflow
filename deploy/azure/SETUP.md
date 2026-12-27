@@ -121,6 +121,14 @@ In **Settings → Environments → production → Environment secrets**, add:
 > **⚠️ Warning:** `GHCR_PASSWORD` only needs the `read:packages` scope.
 > Do not use a PAT with broader permissions than necessary.
 
+### Add a variable (optional)
+
+In **Settings → Environments → production → Environment variables**:
+
+| Variable | Description |
+|---|---|
+| `SITE_BASE_URL` | Public address of the site, e.g. `https://www.example.com`. Read section 11 before you set it. The run log shows a variable's value |
+
 ## 7. First Deploy
 
 1. Go to **Actions → Deploy → Run workflow**
@@ -156,6 +164,19 @@ on main (i.e., after a new container image is pushed to GHCR).
 >   --name <app-name> --resource-group <rg-name> \
 >   --query "[].{name:name, active:properties.active, traffic:properties.trafficWeight, health:properties.healthState}" \
 >   -o table
+> ```
+>
+> The template sends all traffic to the latest revision when it is ready. An older revision runs its old image with its old settings, so it can lack later security fixes. **Do not go back to v0.5.0 or older this way:** follow the rollback steps in [Repository URL rules](../../docs/deployment-guide.md#repository-url-rules) instead. To go back to another older revision by hand, activate it and give it the traffic by name, in the portal or with `az containerapp revision activate` and `az containerapp ingress traffic set --revision-weight <revision-name>=100`. Then:
+>
+> - A new image receives no traffic. The `Deploy` run can still be green, because it checks only that the new revision is healthy.
+> - The next full deployment sends all traffic to the latest revision again. A push to `main` that changes any file in `deploy/azure/` starts one. When the latest revision is healthy, the same run can also deactivate the revision that you went back to. If it did, activate that revision again before you give it the traffic.
+>
+> To return to the latest revision yourself:
+>
+> ```bash
+> az containerapp ingress traffic set \
+>   --name <app-name> --resource-group <rg-name> \
+>   --revision-weight latest=100
 > ```
 
 ## 8. Verify Metrics Are Routed to Azure Monitor (Post-Deploy)
@@ -444,13 +465,27 @@ Then add these environment secrets:
 - `CUSTOM_DOMAIN_NAME` = `www.blogflow.io`
 - `CUSTOM_DOMAIN_CERT_ID` = the certificate resource ID
 
-And pass them in the deploy workflow's full Bicep step:
-```
-customDomainName="${{ secrets.CUSTOM_DOMAIN_NAME }}"
-customDomainCertificateId="${{ secrets.CUSTOM_DOMAIN_CERT_ID }}"
-```
+Set both. The `Deploy` workflow passes them to the template in its full Bicep step, so the binding survives a full deployment. A full deployment without them sends an empty list of custom domains, which removes a domain that you bound by hand.
 
-This ensures the domain binding survives a full infrastructure redeploy.
+With both set, the next full deployment also makes `https://` and this domain the public address of the site, unless you set another one. This changes the IDs in your feed: read section 11 first.
+
+## 11. Public Address of the Site
+
+BlogFlow puts the site's address into the links of the feed and the sitemap, the IDs of the feed entries and the `og:url` tags. The template sets it, as `BLOGFLOW_SITE_BASE_URL`, from the first of these:
+
+1. The parameter `siteBaseUrl`. The `Deploy` workflow fills it from the GitHub variable `SITE_BASE_URL` (section 6).
+2. `https://` and `customDomainName`, if the certificate ID is set too (section 10).
+
+With neither, BlogFlow uses `http://localhost:8080`, so the feed and the sitemap link to an address that your readers cannot open.
+
+`siteBaseUrl` is `https://` and a host name, nothing else. The template removes spaces around it and one final `/`, and writes it in lower case. The deployment fails if the address does not start with `https://`, or if the host name has anything but the letters a to z, digits, dots and hyphens, so a port or a path is refused too. Write a name with other letters in its `xn--` form. The template does not check that the address works, and `siteBaseUrl` does not bind a domain: for that, see section 10.
+
+Before the address is set or changes, also through the custom domain:
+
+- Every `<id>` and `<guid>` in the feed contains it. After each change, feed readers can show old posts as new.
+- With an `https://` address, BlogFlow sends `upgrade-insecure-requests`: a browser then asks for every `http://` file of a page over `https://`, and a file that its host serves only over `http://` does not load.
+
+The address reaches the app only with a full deployment: run `Deploy` with `full_deploy`, or push a change under `deploy/azure/`. Changing the GitHub variable alone does nothing, and an image update keeps the old value. To check, open `/feed.xml`: the links start with your address.
 
 ---
 

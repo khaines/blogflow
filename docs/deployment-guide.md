@@ -2561,6 +2561,8 @@ Write the value with a unit, such as `5s`.
   repository fails. Correct the variable where you set it. If that is `container-app.bicep`, run
   a full Bicep deployment: with the `Deploy` workflow, push the change to `main`, or select
   `full_deploy` in a manual run. An image-only update keeps the old value.
+  What `deploy/azure` does with the traffic is under "If BlogFlow refuses a value after the
+  upgrade" in [Repository URL rules](#repository-url-rules).
 
 **Changing a timeout**
 
@@ -3565,8 +3567,13 @@ If BlogFlow refuses a value after the upgrade:
   previous pod keeps serving, and the rollout stalls.
 - **Docker or Compose:** the site is down until the value is fixed.
 - **Azure Container Apps, set up as in `deploy/azure`:** the new revision does not become
-  healthy, and the older one stays active. Do not assume that the site is still up: open it,
-  and check which revision receives the traffic with the command in
+  healthy, and the older one stays active. If your `container-app.bicep` has a `traffic` rule
+  with `latestRevision: true`, a full deployment has applied it, and nobody has moved the
+  traffic by hand since then,
+  [Microsoft documents](https://learn.microsoft.com/en-us/azure/container-apps/revisions#zero-downtime-deployment)
+  that traffic does not switch to the latest revision until it is ready. Older copies of the
+  template do not have this rule. In every case, open the site, and check which revision
+  receives the traffic with the command in
   [`SETUP.md`](../deploy/azure/SETUP.md#7-first-deploy). The `Deploy` workflow waits up to
   about 5 minutes for the new revision, then fails and deactivates nothing.
 
@@ -4030,7 +4037,7 @@ an empty `BLOGFLOW_SERVER_CSP_*`, `BLOGFLOW_SERVER_OPS_HOST` or
 | `BLOGFLOW_SERVER_READ_TIMEOUT` | HTTP read timeout (Go duration, at least 1s) | `5s` | All patterns |
 | `BLOGFLOW_SERVER_WRITE_TIMEOUT` | HTTP write timeout (Go duration, at least 1s) | `10s` | All patterns |
 | `BLOGFLOW_SERVER_IDLE_TIMEOUT` | HTTP idle timeout (Go duration, at least 1s) | `120s` | All patterns |
-| `BLOGFLOW_SITE_BASE_URL` | Canonical site URL | `http://localhost:8080` | All patterns |
+| `BLOGFLOW_SITE_BASE_URL` | Canonical site URL. For `deploy/azure`, see [Public Address of the Site](../deploy/azure/SETUP.md#11-public-address-of-the-site) | `http://localhost:8080` | All patterns |
 | `BLOGFLOW_SYNC_WEBHOOK_RATE_LIMIT` | Per-IP webhook budgets per minute (rejected and verified, counted separately) | `10` | Webhook patterns (3, 4) |
 | `BLOGFLOW_FEED_TYPE` | Feed format: `atom` or `rss` | `atom` | All patterns |
 | `OTEL_TRACES_EXPORTER` | Enable OTel tracing (set to `otlp`) | *(disabled)* | All patterns |

@@ -96,7 +96,7 @@ docs-site: build
 k8s-lint:
 	bash scripts/k8s-lint.sh
 
-## helm-test: Render the chart and check ops ports and volumes (#310, #374)
+## helm-test: Render the chart and check its rules, and the same settings in the examples, Compose and deploy/azure
 helm-test:
 	bash scripts/helm-chart-test.sh
 

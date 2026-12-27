@@ -8,7 +8,8 @@ set -euo pipefail
 # Every row renders the chart and asserts the rendered port, the injected
 # BLOGFLOW_SERVER_OPS_PORT entry, the content and theme volumes, the memory
 # settings, or the refusal message. The last rows read the same settings from
-# examples/k8s and docker-compose.yml. Run it from the repository root.
+# examples/k8s and docker-compose.yml, and the settings of deploy/azure (issues #431,
+# #475, #490). Run it from the repository root.
 # Error rows check both the exit code and the message text: a chart that
 # stops rendering for the wrong reason would otherwise pass.
 #
@@ -20,7 +21,7 @@ PASS=0
 FAIL=0
 # The exact number of assertions this file makes. The closing guard fails the run if
 # fewer ran, so a row cannot pass by skipping its checks.
-EXPECTED_CHECKS=172
+EXPECTED_CHECKS=178
 OUT=""
 RC=0
 
@@ -338,6 +339,17 @@ for f in webhook sidecar; do
 	check_value "$(memory blogflow <"examples/k8s/$f/deployment.yaml")" '512Mi|value:"460MiB"|240' "row m11: $f example"
 done
 check_value "$(grep -c -x -e '          memory: 512M' -e '      - GOMEMLIMIT=460MiB' docker-compose.yml)" "2" "row m12: compose"
+
+# deploy/azure (issues #431, #475, #490). CI compiles no Bicep, so these rows read the text.
+azure=deploy/azure/modules/container-app.bicep
+app=$(sed -n "/name: 'blogflow'\$/,/name: 'otel-collector'\$/p" "$azure")
+check_value "$(grep -c -E "memory: '0.5Gi'|name: 'GOMEMLIMIT'|value: '460MiB'" <<<"$app")" "3" "row z1: Azure memory limit and GOMEMLIMIT"
+check_value "$(awk '/type: .Startup./ { on = 1 } on && $1 == "periodSeconds:" { s = $2 } on && $1 == "failureThreshold:" { print s * $2; exit }' <<<"$app")" "240" "row z2: Azure startup window"
+check_value "$(grep -A5 'traffic: \[' "$azure" | xargs)" "traffic: [ { latestRevision: true weight: 100 } ]" "row z3: Azure traffic rule"
+check_value "$(grep -c -F -e '], empty(siteBaseUrl) ? [] : [' -e "name: 'BLOGFLOW_SITE_BASE_URL'" <<<"$app")" "2" "row z4: Azure leaves an empty address out"
+check_value "$(grep -c -F 'siteBaseUrl: validatedSiteBaseUrl' deploy/azure/main.bicep)" "1" "row z5: Azure passes the address to the module"
+# shellcheck disable=SC2016
+check_value "$(grep -c -F -e 'SITE_BASE_URL: ${{ vars.SITE_BASE_URL }}' -e 'siteBaseUrl="$SITE_BASE_URL"' .github/workflows/deploy.yml)" "2" "row z6: Deploy passes the address"
 
 echo "--------------------------------------------------------------------------"
 # Every assertion must run. A row that skips a check because an earlier test failed

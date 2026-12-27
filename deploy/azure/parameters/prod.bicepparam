@@ -13,6 +13,7 @@
 //     APPINSIGHTS_CONNECTION_STRING — Application Insights connection string
 //
 //   Optional non-secret overrides:
+//     siteBaseUrl — public https:// address; empty = custom domain with certificate, or none
 //     otelCollectorImageRepository — repository plus tag, no @/digest
 //     otelCollectorImageDigest     — 64-character lowercase hex digest, no sha256: prefix
 //     dcePublicNetworkAccess       — Enabled (default) or Disabled with private endpoint

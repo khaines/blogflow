@@ -71,6 +71,9 @@ param customDomainName string = ''
 @description('Managed certificate ID for custom domain TLS. Required when customDomainName is set.')
 param customDomainCertificateId string = ''
 
+@description('Public address of the site, from main.bicep. Empty = BLOGFLOW_SITE_BASE_URL is not set.')
+param siteBaseUrl string = ''
+
 var otelCollectorDigestWithoutDigits = replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(otelCollectorImageDigest, '0', ''), '1', ''), '2', ''), '3', ''), '4', ''), '5', ''), '6', ''), '7', ''), '8', ''), '9', '')
 var otelCollectorDigestWithoutHex = replace(replace(replace(replace(replace(replace(otelCollectorDigestWithoutDigits, 'a', ''), 'b', ''), 'c', ''), 'd', ''), 'e', ''), 'f', '')
 var validatedOtelCollectorImageRepository = contains(otelCollectorImageRepository, '@') ? fail('otelCollectorImageRepository must not contain @ or an embedded digest. Set otelCollectorImageDigest separately.') : otelCollectorImageRepository
@@ -185,6 +188,14 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
         targetPort: 8080
         transport: 'auto'
         allowInsecure: false
+        // All traffic goes to the newest revision that is ready. A deployment of this
+        // template also replaces a split that was set by hand.
+        traffic: [
+          {
+            latestRevision: true
+            weight: 100
+          }
+        ]
         customDomains: customDomainName != '' ? [
           {
             name: customDomainName
@@ -241,7 +252,7 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
             cpu: json('0.25')
             memory: '0.5Gi'
           }
-          env: [
+          env: concat([
             {
               name: 'OTEL_SERVICE_NAME'
               value: 'blogflow'
@@ -315,7 +326,18 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
               name: 'BLOGFLOW_SERVER_PRIVATE_HEALTH'
               value: 'true'
             }
-          ]
+            // Go's memory limit: 90 % of memory above (0.5Gi = 512 MiB). Change both together.
+            {
+              name: 'GOMEMLIMIT'
+              value: '460MiB'
+            }
+          // Left out when empty: BlogFlow does not start with an empty address.
+          ], empty(siteBaseUrl) ? [] : [
+            {
+              name: 'BLOGFLOW_SITE_BASE_URL'
+              value: siteBaseUrl
+            }
+          ])
           probes: [
             {
               type: 'Liveness'
@@ -342,7 +364,8 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
                 path: '/readyz?strict=true'
                 port: 8081
               }
-              periodSeconds: 2
+              // 240 s: the pull at start may take 120 s, and the first scan follows it.
+              periodSeconds: 4
               failureThreshold: 60
             }
           ]
