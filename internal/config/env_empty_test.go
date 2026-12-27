@@ -14,7 +14,7 @@ import (
 const emptyEnvYAML = `
 site: {title: t, description: d, base_url: "https://example.com", homepage: "page:about"}
 content: {posts_dir: p, pages_dir: q}
-server: {port: 9001, ops_port: 9002, metrics_port: 9002, private_health: true, metrics_public: true,
+server: {port: 9001, ops_port: 9002, ops_host: 127.0.0.1, metrics_port: 9002, private_health: true, metrics_public: true,
   read_timeout: 7s, write_timeout: 8s, idle_timeout: 9s, tls_terminated: true, hsts_max_age: 100,
   csp: {img_src: ["'self'"], font_src: ["'self'"], style_src: ["'self'"]}}
 cache: {enabled: false}
@@ -41,7 +41,7 @@ func TestEmptyEnvVarClasses(t *testing.T) {
 			"SERVER_OPS_PORT SERVER_PORT SERVER_PRIVATE_HEALTH SERVER_READ_TIMEOUT SERVER_TLS_TERMINATED " +
 			"SERVER_WRITE_TIMEOUT SYNC_ALLOW_INSECURE_REPO SYNC_CLONE_DEPTH SYNC_POLL_INTERVAL " +
 			"SYNC_WEBHOOK_RATE_LIMIT WEBHOOK_SECRET",
-		"refused": "SERVER_CSP_FONT_SRC SERVER_CSP_IMG_SRC SERVER_CSP_STYLE_SRC SYNC_WEBHOOK_ALLOWED_IPS",
+		"refused": "SERVER_OPS_HOST SERVER_CSP_FONT_SRC SERVER_CSP_IMG_SRC SERVER_CSP_STYLE_SRC SYNC_WEBHOOK_ALLOWED_IPS",
 		"value": "CONTENT_PAGES_DIR CONTENT_POSTS_DIR FEED_TYPE SITE_BASE_URL SITE_DESCRIPTION " +
 			"SITE_HOMEPAGE SITE_TITLE SYNC_BRANCH SYNC_REPO SYNC_SPARSE_DIRS SYNC_STRATEGY",
 	}
@@ -101,7 +101,7 @@ func checkEmptyClass(t *testing.T, name, class string) {
 // A setter that parses its value must treat an empty one as not set.
 func TestEmptyEnvVarTypedSettersAreListed(t *testing.T) {
 	for name, setter := range envMap {
-		if setter(Default(), "junk!", slog.New(discardHandler{})) != nil && !unsetWhenEmpty[name] {
+		if setter(Default(), "junk!") != nil && !unsetWhenEmpty[name] {
 			t.Errorf("%s refuses junk but is not in unsetWhenEmpty", name)
 		}
 	}

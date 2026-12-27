@@ -77,6 +77,8 @@ siteConfig:
     # -- Do not set the ops port here: it has no effect (#383). Set service.opsPort
     # -- instead. The chart then passes the port to BlogFlow in env.
     # ops_port: 9090
+    # -- Do not set ops_host: probes and scrapers use the pod's address. Limit access with a
+    # -- NetworkPolicy instead.
     # -- metrics_port is a deprecated alias for ops_port
     # metrics_port: 9090
     # -- No effect yet: the chart does not pass --config (#383). To serve /metrics to

@@ -54,6 +54,7 @@ type startupServerConfig struct {
 	port           int
 	portFromFlag   bool // --port: a restart ignores server.port
 	opsPort        int
+	opsHost        string
 	hsts           string
 	pulls          bool // a content repository is set, so a start builds a puller
 	cloneDepth     int
@@ -74,6 +75,7 @@ func startupServerConfigFrom(cfg *config.Config) startupServerConfig {
 		webhook:        startupWebhookConfigFrom(cfg),
 		port:           cfg.Server.Port,
 		opsPort:        cfg.Server.EffectiveOpsPort(),
+		opsHost:        cmp.Or(cfg.Server.OpsBindHost(), "every address"),
 		hsts:           cmp.Or(server.HSTSHeader(cfg), "none"),
 		pulls:          cfg.Sync.Repo != "",
 		cloneDepth:     cfg.Sync.CloneDepth,
@@ -163,6 +165,9 @@ func warnStartupServerDrift(running startupServerConfig, logger *slog.Logger) fu
 		if running.portFromFlag {
 			next.port = running.port
 		}
+		if running.opsPort == 0 || next.opsPort == 0 {
+			next.opsHost = running.opsHost // the ops_port line reports it
+		}
 		if !running.pulls {
 			next.cloneDepth, next.sparseDirs = running.cloneDepth, running.sparseDirs
 		}
@@ -177,6 +182,7 @@ func warnStartupServerDrift(running startupServerConfig, logger *slog.Logger) fu
 			{"idle_timeout", "server.idle_timeout change ignored until restart — server timeouts are fixed at startup", running.idle, next.idle},
 			{"port", "server.port change ignored until restart — the listeners are fixed at startup", running.port, next.port},
 			{"ops_port", "server.ops_port change ignored until restart — the listeners are fixed at startup", running.opsPort, next.opsPort},
+			{"ops_host", "server.ops_host change ignored until restart — the listeners are fixed at startup", running.opsHost, next.opsHost},
 			{"metrics_public", "server.metrics_public change ignored until restart — /metrics exposure is fixed at startup", running.metricsPublic, next.metricsPublic},
 			{"private_health", "server.private_health change ignored until restart — health endpoint exposure is fixed at startup", running.privateHealth, next.privateHealth},
 			{"trusted_proxy_cidrs", "server.trusted_proxy_cidrs change ignored until restart — a proxy that you removed stays trusted until then", running.trustedProxies, next.trustedProxies},

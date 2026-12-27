@@ -6,6 +6,7 @@ package config
 import (
 	"log/slog"
 	"net"
+	"net/netip"
 	"strings"
 	"time"
 )
@@ -66,9 +67,12 @@ type ServerConfig struct {
 	Port int `yaml:"port"`
 	// OpsPort is the ops/observability listener. When > 0 it serves /metrics,
 	// /healthz, /readyz and /readyz/content on a dedicated port, separate from
-	// the public content port. It listens on every interface and has no
-	// authentication. Env: BLOGFLOW_SERVER_OPS_PORT.
+	// the public content port. It listens on every address unless OpsHost names
+	// one, and has no authentication. Env: BLOGFLOW_SERVER_OPS_PORT.
 	OpsPort int `yaml:"ops_port"`
+	// OpsHost is the address that the ops listener binds; empty means every
+	// address. Env: BLOGFLOW_SERVER_OPS_HOST.
+	OpsHost string `yaml:"ops_host"`
 	// MetricsPort is the deprecated alias for OpsPort, retained for backward
 	// compatibility. Prefer OpsPort/ops_port. When OpsPort is unset and
 	// MetricsPort is set, MetricsPort is used and a deprecation warning is
@@ -168,6 +172,21 @@ func (s ServerConfig) EffectiveOpsPort() int {
 		return s.OpsPort
 	}
 	return s.MetricsPort
+}
+
+// OpsBindHost returns ops_host in the one form that the listener binds, or ""
+// for every address. An IPv4-mapped address becomes the IPv4 address. "::"
+// becomes "", because Go listens on every address for either. A value that is
+// not an IP address is returned unchanged, never as "": Validate refuses it.
+func (s ServerConfig) OpsBindHost() string {
+	a, err := netip.ParseAddr(s.OpsHost)
+	if err != nil {
+		return s.OpsHost
+	}
+	if a = a.Unmap(); a == netip.IPv6Unspecified() {
+		return ""
+	}
+	return a.String()
 }
 
 // CacheConfig holds rendered content cache settings.

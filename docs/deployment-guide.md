@@ -1970,7 +1970,7 @@ If the first pull fails, the new pod stays unready and the old pods keep serving
 
 Set `server.ops_port` to serve `/metrics` on a separate port. That port also serves the health and readiness endpoints (`/healthz`, `/readyz`, `/readyz/content`), which stay on the main port too unless `server.private_health` is on. `/metrics` is on the main port only with `server.metrics_public: true`. With neither setting, BlogFlow does not serve `/metrics`.
 
-The ops port has no authentication and listens on every network interface. Let only your scraper and your probes reach it, and do not publish it through a LoadBalancer, NodePort or Ingress. See [Metrics exposure rules](#metrics-exposure-rules).
+The ops port has no authentication and listens on every network interface, unless [`server.ops_host`](#metrics-exposure-rules) names one address. Let only your scraper and your probes reach it, and do not publish it through a LoadBalancer, NodePort or Ingress. See [Metrics exposure rules](#metrics-exposure-rules).
 
 > `server.metrics_port` (`BLOGFLOW_SERVER_METRICS_PORT`) is a **deprecated alias** for `ops_port`, retained for backward compatibility — it still works but logs a deprecation warning at startup. Prefer `ops_port` / `BLOGFLOW_SERVER_OPS_PORT`. Setting both to different values is a validation error.
 >
@@ -2006,7 +2006,7 @@ livenessProbe:
     port: 8081
 ```
 
-> With `private_health` enabled **via environment variables** (`BLOGFLOW_SERVER_PRIVATE_HEALTH` + `BLOGFLOW_SERVER_OPS_PORT`, or the deprecated `BLOGFLOW_SERVER_METRICS_PORT`), the built-in `healthcheck` subcommand automatically targets the ops port, so the Docker `HEALTHCHECK` keeps working with no override. The healthcheck process does **not** read `site.yaml`, so if you configure `private_health`/`ops_port` through the config file instead, pass the ops port explicitly: `["/app", "healthcheck", "--port", "8081"]`.
+> With `private_health` enabled **via environment variables** (`BLOGFLOW_SERVER_PRIVATE_HEALTH` + `BLOGFLOW_SERVER_OPS_PORT`, or the deprecated `BLOGFLOW_SERVER_METRICS_PORT`), the built-in `healthcheck` subcommand automatically targets the ops port, so the Docker `HEALTHCHECK` keeps working with no override. The healthcheck process does **not** read `site.yaml`, so if you configure `private_health`/`ops_port` through the config file instead, pass the ops port explicitly: `["/app", "healthcheck", "--port", "8081"]`. The check connects to `localhost`, or to the address in `BLOGFLOW_SERVER_OPS_HOST` if that variable names one address, so not for `0.0.0.0` or `::`. If you set `ops_host` only in `site.yaml`, to an address other than `127.0.0.1`, set the variable too.
 >
 > **Residual note:** moving the endpoints off the public port (and cheap-404ing floods) removes per-request tracing/logging cost, but volumetric floods still open TCP connections and count toward the platform's HTTP autoscaler. For full volumetric protection, front the app with a WAF/rate limiter (e.g. Azure Front Door) or a custom scale rule.
 
@@ -3057,7 +3057,8 @@ with the `site.yaml` key. Some deployments do not read `site.yaml` and need the 
 
 **Protecting the ops port**
 
-BlogFlow opens the ops port on every network interface.
+BlogFlow opens the ops port on every network interface, unless you set `server.ops_host`, as
+described after this list.
 
 - **Kubernetes:** let only your scraper and your probes reach the port, with a
   [NetworkPolicy](engineering/container-security.md#network-policy). Do not publish it
@@ -3067,6 +3068,30 @@ BlogFlow opens the ops port on every network interface.
 - **Without a container, or with Docker host networking (`--network host`):** block the
   port in the host's firewall for everything except your scraper. With host networking,
   Docker ignores the published address.
+
+**Opening the ops port on one address.** Without a container, or with `--network host`,
+you can set `server.ops_host` (`BLOGFLOW_SERVER_OPS_HOST`) to the one address of
+BlogFlow's machine that your scraper connects to: `127.0.0.1` if the scraper runs on the
+same machine, otherwise the address of BlogFlow's machine in your private network. With
+any address other than a loopback address, keep the firewall rule from the list above,
+because everyone who can reach that address can read the port. The value is an IP address,
+not a hostname. `0.0.0.0` means every IPv4 address, and `::` means every address, IPv4
+too.
+
+The address must exist when BlogFlow starts. Otherwise BlogFlow exits, the log has an
+error with `ops server: listen` and the address, and your site is down too. If the address
+can appear later, for example from a VPN or DHCP, start BlogFlow after it, or have your
+service manager restart BlogFlow every few seconds without a limit.
+
+In a container with its own network, and in Kubernetes, do not set a loopback address such
+as `127.0.0.1`. A published port, a Kubernetes HTTP probe on the ops port and a scraper
+outside the container or pod use the container's or pod's own address, and then get no
+answer.
+
+BlogFlow 0.6.0 and older do not start with `ops_host` in `site.yaml`, and they ignore the
+variable: their ops port is open on every interface. Before you go back to such a version,
+block the port in the host's firewall, for IPv4 and IPv6, for everything except your
+scraper. Then remove the key from `site.yaml` if it is there.
 
 **Helm chart**
 
@@ -3089,17 +3114,21 @@ settings in this section do not change that.
 
 **Changing a setting**
 
-BlogFlow reads `metrics_public`, `private_health` and `ops_port` only at startup. Restart
-it after a change, and check the `metrics exposure` line in the log. A content sync also
-reloads the config, but it does not change which port serves what. A changed
-`metrics_public`, `private_health` or `ops_port` logs a WARN,
+BlogFlow reads `metrics_public`, `private_health`, `ops_port` and `ops_host` only at startup.
+Restart it after a change, and check the `metrics exposure` line in the log. For `ops_host`,
+check the address in the line `ops server listening`. A content sync also reloads the config,
+but it does not change which port serves what. A changed `metrics_public`, `private_health`,
+`ops_port` or `ops_host` logs a WARN,
 `server.<name> change ignored until restart`, with the running and the configured value.
 
 **If your scraper gets no data**
 
 - `served=none`: no port is set. Set the ops port as described above.
 - `served=ops`: the scraper must use the ops port, not the main port. Check that a
-  NetworkPolicy or firewall lets it through.
+  NetworkPolicy or firewall lets it through. If you set `ops_host`, the log line
+  `ops server listening` shows the address, and the scraper must be able to reach it. In a
+  container with its own network, and in Kubernetes, remove a loopback address such as
+  `127.0.0.1`: nothing outside the container or pod can reach it.
 
 **Upgrading from v0.5.0 or older**
 
@@ -3186,10 +3215,12 @@ the settings that it starts with.
    start the old version yet. v0.5.0 publishes hidden files, link targets and directory
    listings again, and it can send the current git credential to an old repository URL.
    Those steps also say not to go back to old settings.
-2. Remove `metrics_public` from `site.yaml`, whatever its value. Otherwise v0.5.0 exits
-   with `field metrics_public not found`. `kubectl rollout undo` does not do this for you,
-   because it does not restore ConfigMaps. The environment variable can stay: v0.5.0
-   ignores it.
+2. If you set `server.ops_host` or its variable, first block the ops port in the host's
+   firewall, for IPv4 and IPv6, for everything except your scraper, because v0.5.0 opens it on
+   every interface. In every case, remove `metrics_public` and `ops_host` from `site.yaml`,
+   whatever their value. Otherwise v0.5.0 exits with `field metrics_public not found` or
+   `field ops_host not found`. `kubectl rollout undo` does not do this for you, because it does
+   not restore ConfigMaps. The environment variables can stay: v0.5.0 ignores them.
 3. Check how you go back:
 
    | How | `/metrics` on v0.5.0 |
@@ -3467,7 +3498,10 @@ deployment, change settings in Git, because it can undo a change made by hand:
   and change only the version, set the ops port in them now. To go back to old settings,
   check that BlogFlow already listened on an ops port with them. In the v0.5.0 Helm
   chart, `service.opsPort` alone did not do that. If you can do neither, or go back to a
-  version before v0.5.0, block `/metrics` at your proxy or ingress first. After the
+  version before v0.5.0, block `/metrics` at your proxy or ingress first. If you set
+  `server.ops_host` or its variable, block the ops port in the host's firewall, for IPv4 and
+  IPv6, for everything except your scraper before you go back: v0.5.0 opens the port on every
+  interface. After the
   rollback, check that `https://<your-site>/metrics` does not return `200`.
 
 - **Check the repository.** Check that it can be reached and that the credential works.
@@ -3545,17 +3579,17 @@ deployment, change settings in Git, because it can undo a change made by hand:
   strategy, v0.5.0 then accepts correctly signed deliveries from every address, and only
   logs a warning.
 
-- **Remove three keys from `site.yaml`, last.** First read the rest of this section. Remove
-  the keys together with the version change, or just before you start the old version, and
-  do not restart the new version after it. Without the keys, the new version
-  uses the default lists, and it does not start if your repository URL needs
-  `sync.allow_insecure_repo`. Remove `sync.allow_insecure_repo`,
-  `server.metrics_public` and `server.csp`, with everything under it, if they are there,
-  whatever their value. Those versions exit with `field allow_insecure_repo not found`,
-  `field metrics_public not found` or `field csp not found`. `kubectl rollout undo` does not
-  do this for you, because it does not restore ConfigMaps. The environment variables for all
-  three can stay, because those versions ignore them. For v0.5.0, these three keys are the
-  only ones. Versions before v0.5.0 also exit on
+- **Remove four keys from `site.yaml`, last.** First read the rest of this section. Remove the
+  keys together with the version change, or just before you start the old version, and do not
+  restart the new version after it. Without the keys, the new version uses the default lists,
+  and it does not start if your repository URL needs `sync.allow_insecure_repo`. Remove
+  `sync.allow_insecure_repo`, `server.metrics_public`, `server.ops_host` and `server.csp`, with
+  everything under it, if they are there, whatever their value. Those versions exit with
+  `field allow_insecure_repo not found`, `field metrics_public not found`,
+  `field ops_host not found` or `field csp not found`. `kubectl rollout undo` does not do this
+  for you, because it does not restore ConfigMaps. The environment variables for all four can
+  stay, because those versions ignore them. For v0.5.0, these four keys are the only ones.
+  Versions before v0.5.0 also exit on
   other settings and arguments that they do not know, such as `server.ops_port` and
   `search`, and name them in the error. Before you go back that far, start the old version
   on a test machine with a copy of your `site.yaml` and the same arguments, but without
@@ -3811,7 +3845,8 @@ to close something, write the value, for example `false` or `0`. The log line
 BlogFlow does not start.
 
 For lists and texts, an empty variable does have an effect. BlogFlow does not start with
-an empty `BLOGFLOW_SERVER_CSP_*` variable or, with `sync.strategy: webhook`, an empty
+an empty `BLOGFLOW_SERVER_CSP_*` or `BLOGFLOW_SERVER_OPS_HOST` variable or, with
+`sync.strategy: webhook`, an empty
 `BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS`. Any other empty list or text replaces the value from
 `site.yaml`. BlogFlow then does not start if the setting needs a value, such as
 `BLOGFLOW_SITE_BASE_URL`. The webhook secret, the Git token, the SSH key path and the two
@@ -3831,6 +3866,7 @@ an empty `BLOGFLOW_SERVER_CSP_*` variable or, with `sync.strategy: webhook`, an 
 | `BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS` | Addresses or CIDR ranges that may send webhook deliveries, separated by commas. Replaces `sync.webhook.allowed_ips`. With `sync.strategy: webhook`, BlogFlow does not start if the variable is set but lists no address. If the variable is not set and BlogFlow finds no list in `site.yaml` either, it accepts correctly signed deliveries from every address; [some deployments](#server-timeout-rules) do not read `site.yaml` | — | Webhook patterns (3, 4) |
 | `BLOGFLOW_SERVER_PORT` | HTTP listen port | `8080` | All patterns |
 | `BLOGFLOW_SERVER_OPS_PORT` | Separate port for `/metrics` and health checks. See [Metrics exposure rules](#metrics-exposure-rules) | *(not set)* | All patterns |
+| `BLOGFLOW_SERVER_OPS_HOST` | IP address that the ops port listens on. Needs an ops port. See [Metrics exposure rules](#metrics-exposure-rules) | *(every interface)* | All patterns |
 | `BLOGFLOW_SERVER_METRICS_PUBLIC` | Serve `/metrics` on the main port, to everyone who can reach the site | `false` | All patterns |
 | `BLOGFLOW_SERVER_TLS_TERMINATED` | Enable the HSTS header and `upgrade-insecure-requests` (an `https://` `site.base_url` also turns on the second) | `false` | Production patterns |
 | `BLOGFLOW_SERVER_HSTS_MAX_AGE` | HSTS max-age in seconds. To turn HSTS off, see below the table | `63072000` | Production patterns |
