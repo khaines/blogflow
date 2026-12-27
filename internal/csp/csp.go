@@ -21,6 +21,7 @@
 package csp
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/khaines/blogflow/internal/config"
@@ -32,12 +33,12 @@ type Variant int
 const (
 	// Strict is the policy for theme-rendered pages, feeds, sitemaps, search,
 	// error pages and public assets. style-src comes from server.csp.style_src
-	// (default 'self') with no inline styles.
+	// (default 'self') with no inline styles unless that list allows them.
 	Strict Variant = iota
 
-	// InlineStyles is Strict plus 'unsafe-inline' in style-src. It is used for
-	// responses that run Mermaid, which injects a <style> element into its SVG
-	// at runtime. Every other directive is unchanged.
+	// InlineStyles is Strict with 'unsafe-inline' in style-src and without its
+	// hashes. It is used for responses that run Mermaid, which injects a <style>
+	// element into its SVG at runtime. Every other directive is unchanged.
 	InlineStyles
 
 	// StaticPage is the relaxed policy for an operator-authored static homepage
@@ -48,6 +49,8 @@ const (
 	// address on another site remain blocked. form-action allows 'self', https:
 	// and mailto:, so a form may post to another site over https or open a mail
 	// client; only an http:// target elsewhere is blocked.
+	//
+	// Like InlineStyles, it leaves out the hashes of style_src.
 	//
 	// The directive set is fixed rather than derived from the other variants:
 	// this page has no theme to fall back on, and default-src carries the
@@ -77,11 +80,11 @@ func Policy(cfg *config.Config, v Variant) string {
 	case Strict:
 		// Defaults above.
 	case InlineStyles:
-		styleSrc = addMissing(styleSrc, "'unsafe-inline'")
+		styleSrc = addMissing(withoutHashes(styleSrc), "'unsafe-inline'")
 	case StaticPage:
 		defaultSrc = []string{"'self'", "https:", "data:", "blob:"}
 		scriptSrc = []string{"'self'", "'unsafe-inline'", "'wasm-unsafe-eval'", "https:", "data:", "blob:"}
-		styleSrc = addMissing(styleSrc, "'unsafe-inline'", "https:", "data:", "blob:")
+		styleSrc = addMissing(withoutHashes(styleSrc), "'unsafe-inline'", "https:", "data:", "blob:")
 		connectSrc = []string{"'self'", "https:", "wss:", "data:", "blob:"}
 		formAction = []string{"'self'", "https:", "mailto:"}
 	}
@@ -160,6 +163,13 @@ func upgradeInsecureRequests(cfg *config.Config) bool {
 		return true
 	}
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(cfg.Site.BaseURL)), "https://")
+}
+
+// withoutHashes returns the list without its hashes: browsers ignore
+// 'unsafe-inline' next to one, and the relaxed variants need 'unsafe-inline'
+// for styles that scripts write.
+func withoutHashes(values []string) []string {
+	return slices.DeleteFunc(slices.Clone(values), config.IsCSPHash)
 }
 
 // addMissing appends each entry of extra that is not already present.

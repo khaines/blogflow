@@ -407,3 +407,70 @@ func TestUpgradeInsecureRequestsGate(t *testing.T) {
 		})
 	}
 }
+
+// Strict carries the operator's hashes. The two relaxed variants need
+// 'unsafe-inline', which browsers ignore next to a hash, so they leave every
+// hash out and keep the other sources. #426
+func TestPolicyHashes(t *testing.T) {
+	t.Parallel()
+
+	const (
+		h256 = "'sha256-K7gNU3sdo+OL0wNhqoVWhr3g6s1xYv72ol/pe4BsQO0='"
+		h384 = "'sha384-oqVuAfXRKap7fdgcCY5uykM6+R9GqQ8K/uxy9rx7HNQlGYl1kPzQho1wx4JwY8wC'"
+		h512 = "'sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg=='"
+		host = "https://cdn.example.com"
+	)
+	themed := func(style string) string {
+		return "default-src 'none'; script-src 'self'; style-src " + style + "; " +
+			"img-src 'self' https: data:; font-src 'self' https:; connect-src 'none'; " +
+			"object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'"
+	}
+	static := func(style string) string {
+		return strings.Replace(staticPageDefault, "style-src 'self' 'unsafe-inline' https: data: blob:;", "style-src "+style+";", 1)
+	}
+
+	for _, tc := range []struct {
+		name                         string
+		sources                      []string
+		strict, inline, staticSource string
+	}{
+		{
+			name:         "hashes before, between and after",
+			sources:      []string{h256, "'self'", h384, host, h512},
+			strict:       h256 + " 'self' " + h384 + " " + host + " " + h512,
+			inline:       "'self' " + host + " 'unsafe-inline'",
+			staticSource: "'self' " + host + " 'unsafe-inline' https: data: blob:",
+		},
+		{
+			name:         "only a hash",
+			sources:      []string{h256},
+			strict:       h256,
+			inline:       "'unsafe-inline'",
+			staticSource: "'unsafe-inline' https: data: blob:",
+		},
+		{
+			// A Config built without Load: the refused list falls back to 'self'.
+			name:         "a hash next to 'unsafe-inline'",
+			sources:      []string{h256, "'unsafe-inline'"},
+			strict:       "'self'",
+			inline:       "'self' 'unsafe-inline'",
+			staticSource: "'self' 'unsafe-inline' https: data: blob:",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := httpConfig()
+			cfg.Server.CSP.StyleSrc = tc.sources
+
+			// Strict comes last: building a relaxed policy must not change the list.
+			if got, want := csp.Policy(cfg, csp.InlineStyles), themed(tc.inline); got != want {
+				t.Errorf("Policy(InlineStyles) =\n  %s\nwant\n  %s", got, want)
+			}
+			if got, want := csp.Policy(cfg, csp.StaticPage), static(tc.staticSource); got != want {
+				t.Errorf("Policy(StaticPage) =\n  %s\nwant\n  %s", got, want)
+			}
+			if got, want := csp.Policy(cfg, csp.Strict), themed(tc.strict); got != want {
+				t.Errorf("Policy(Strict) =\n  %s\nwant\n  %s", got, want)
+			}
+		})
+	}
+}

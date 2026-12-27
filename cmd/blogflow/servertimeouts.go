@@ -56,7 +56,8 @@ type startupServerConfig struct {
 	opsPort        int
 	opsHost        string
 	hsts           string
-	pulls          bool // a content repository is set, so a start builds a puller
+	resourcePolicy string // Cross-Origin-Resource-Policy of /static/
+	pulls          bool   // a content repository is set, so a start builds a puller
 	cloneDepth     int
 	sparseDirs     string
 }
@@ -77,6 +78,7 @@ func startupServerConfigFrom(cfg *config.Config) startupServerConfig {
 		opsPort:        cfg.Server.EffectiveOpsPort(),
 		opsHost:        cmp.Or(cfg.Server.OpsBindHost(), "every address"),
 		hsts:           cmp.Or(server.HSTSHeader(cfg), "none"),
+		resourcePolicy: cfg.Server.StaticResourcePolicy(),
 		pulls:          cfg.Sync.Repo != "",
 		cloneDepth:     cfg.Sync.CloneDepth,
 		sparseDirs:     canonicalSparseDirs(cfg.Sync.SparseDirs),
@@ -187,6 +189,7 @@ func warnStartupServerDrift(running startupServerConfig, logger *slog.Logger) fu
 			{"private_health", "server.private_health change ignored until restart — health endpoint exposure is fixed at startup", running.privateHealth, next.privateHealth},
 			{"trusted_proxy_cidrs", "server.trusted_proxy_cidrs change ignored until restart — a proxy that you removed stays trusted until then", running.trustedProxies, next.trustedProxies},
 			{"hsts", "Strict-Transport-Security change ignored until restart — it is fixed at startup from server.tls_terminated and server.hsts_max_age", running.hsts, next.hsts},
+			{"cross_origin_resource_policy", "server.cross_origin_resource_policy change ignored until restart — the header of /static/ is fixed at startup", running.resourcePolicy, next.resourcePolicy},
 			// The policy has no server.* name of its own: it is composed from
 			// three server.csp lists, site.base_url and server.tls_terminated.
 			{"csp", cspDriftMessage, running.csp, next.csp},

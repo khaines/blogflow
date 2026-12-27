@@ -118,6 +118,22 @@ type ServerConfig struct {
 	// BLOGFLOW_SERVER_CSP_IMG_SRC, BLOGFLOW_SERVER_CSP_FONT_SRC and
 	// BLOGFLOW_SERVER_CSP_STYLE_SRC (comma-separated).
 	CSP CSPConfig `yaml:"csp"`
+	// CrossOriginResourcePolicy says which pages may load what /static/ serves:
+	// "same-origin" (default), "same-site" or "cross-origin". It changes no
+	// other response. Read once at startup.
+	// Env: BLOGFLOW_SERVER_CROSS_ORIGIN_RESOURCE_POLICY.
+	CrossOriginResourcePolicy string `yaml:"cross_origin_resource_policy"`
+}
+
+// StaticResourcePolicy is the Cross-Origin-Resource-Policy value for /static/.
+// Any other text in a Config built without Load means same-origin, because
+// browsers ignore a value that they do not know.
+func (s ServerConfig) StaticResourcePolicy() string {
+	switch s.CrossOriginResourcePolicy {
+	case "same-site", "cross-origin":
+		return s.CrossOriginResourcePolicy
+	}
+	return "same-origin"
 }
 
 // CSPConfig holds the Content-Security-Policy source lists BlogFlow sends in
@@ -136,10 +152,10 @@ type ServerConfig struct {
 //
 // An empty list is a validation error: omit the key to use the default, or list
 // only 'none' (images and fonts) to allow nothing. style_src exists so a theme
-// that ships inline <style> blocks can opt back into 'unsafe-inline' (the
-// default theme does not need it; pages that render Mermaid diagrams get it
-// automatically). A list can hold 32 sources of up to 256 bytes each, and the
-// three lists together at most 1536 bytes.
+// that ships inline <style> blocks can opt back into 'unsafe-inline' or list the
+// hash of a block (the default theme needs neither; pages that render Mermaid
+// diagrams get 'unsafe-inline' automatically). A list can hold 32 sources of up
+// to 256 bytes each, and the three lists together at most 1536 bytes.
 //
 // The lists are read when the server is constructed — like tls_terminated and
 // hsts_max_age — so a change takes effect on restart. A reload that would
@@ -336,6 +352,7 @@ func Default() *Config {
 				FontSrc:  []string{"'self'", "https:"},
 				StyleSrc: []string{"'self'"},
 			},
+			CrossOriginResourcePolicy: "same-origin",
 		},
 		Sync: SyncConfig{
 			Strategy:   "watch",
