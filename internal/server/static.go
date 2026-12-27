@@ -1,8 +1,13 @@
 package server
 
 import (
+	"crypto/sha256"
+	"fmt"
+	"io"
 	"io/fs"
+	"net/http"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/khaines/blogflow/internal/overlayfs"
@@ -88,6 +93,58 @@ func (s safeStaticFS) Open(name string) (fs.File, error) {
 		return nil, notExistError("open", name)
 	}
 
+	return f, nil
+}
+
+// newStaticHandler serves fsys under /static/ through safeStaticFS, with an
+// ETag for every embedded file.
+func newStaticHandler(fsys fs.FS) http.Handler {
+	safe := newSafeStaticFS(fsys)
+	tags := &sync.Map{} // name -> ETag of an embedded file
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.FileServerFS(etagFS{fsys: safe, tags: tags, header: w.Header()}).ServeHTTP(w, r)
+	})
+}
+
+// etagFS serves one request: Open sets the ETag header from the very file that
+// it returns, so a reload cannot put another file's bytes under it.
+type etagFS struct {
+	fsys   fs.FS
+	tags   *sync.Map
+	header http.Header
+}
+
+// Open sets ETag for a file of the embedded defaults. A file on disk has a Sys
+// value, an embedded one has none. Tags are kept by name, so a layer without Sys
+// must never change while the process runs.
+func (e etagFS) Open(name string) (fs.File, error) {
+	f, err := e.fsys.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if info.Sys() != nil {
+		return f, nil
+	}
+	tag, ok := e.tags.Load(name)
+	if !ok {
+		sum := sha256.New()
+		_, err := io.Copy(sum, f)
+		if err == nil {
+			_, err = f.(io.Seeker).Seek(0, io.SeekStart)
+		}
+		if err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		tag = fmt.Sprintf(`"%x"`, sum.Sum(nil)[:16])
+		e.tags.Store(name, tag)
+	}
+	e.header.Set("ETag", tag.(string))
 	return f, nil
 }
 

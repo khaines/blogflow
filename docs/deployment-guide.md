@@ -2613,6 +2613,16 @@ and to enter (`r` and `x`) these directories and every directory in them that it
 If one of these permissions is missing for the theme, content or config directory itself,
 or for a directory under `posts/`, `pages/` or `templates/`, BlogFlow does not start.
 
+BlogFlow sends no `Cache-Control` for files under `/static/`, so each browser decides
+when to ask whether its copy is still current. BlogFlow then compares the `ETag` of a
+built-in file, or the modification time of a file of your own. If the file of yours that
+it now serves is not newer than the browser's copy, the browser keeps showing the old
+one. This can happen with `cp -p`, `rsync -a`, an unpacked archive or a rollback to an
+older image, and when you remove a file and an older copy in another of your directories
+takes its place. To correct it, run `touch` on the file at its source, then copy it or
+build the image again. Build with `--no-cache`, because Docker's build cache ignores
+modification times.
+
 `site.homepage: "static:<path>"` may name an `index.html`. If the file is a link to a
 hidden file, BlogFlow shows the post list and logs `static homepage refused`. With
 `--content=/data/content`, this includes a path that goes through git-sync's link, such as

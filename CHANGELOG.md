@@ -6,7 +6,11 @@
 
 ### Bugfixes
 
+* [BUGFIX] Server: a `static:` homepage that you replace or remove can no longer stay online after a successful content reload. A request that was reading the old file during the reload could put it back into memory, where it stayed until the next reload or restart. #436
+
 ### Changes
+
+* [ENHANCEMENT] Server: the built-in files under `/static/`, such as `mermaid.min.js` (3.6 MB), now have an `ETag`, so after one download from this version, a browser downloads a file again only when the file has changed. You do not need to do anything. #451
 
 ### Security
 

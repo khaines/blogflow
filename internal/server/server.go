@@ -295,7 +295,7 @@ func (s *Server) RegisterRoutes(opts RouteOptions) {
 	// Static assets. safeStaticFS keeps http.FileServerFS from rendering
 	// directory listings or serving dotfiles under /static/ (issue #312).
 	if opts.StaticFS != nil {
-		s.mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(newSafeStaticFS(opts.StaticFS))))
+		s.mux.Handle("GET /static/", http.StripPrefix("/static/", newStaticHandler(opts.StaticFS)))
 	}
 
 	// Webhook (if configured)
