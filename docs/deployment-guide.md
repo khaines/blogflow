@@ -2977,7 +2977,7 @@ load. You can change three lists:
 |---|---|---|---|
 | `server.csp.img_src` | `BLOGFLOW_SERVER_CSP_IMG_SRC` | `'self',https:,data:` | Images |
 | `server.csp.font_src` | `BLOGFLOW_SERVER_CSP_FONT_SRC` | `'self',https:` | Fonts |
-| `server.csp.style_src` | `BLOGFLOW_SERVER_CSP_STYLE_SRC` | `'self'` | CSS files. Add `'unsafe-inline'` to allow inline styles |
+| `server.csp.style_src` | `BLOGFLOW_SERVER_CSP_STYLE_SRC` | `'self'` | CSS files. Add the hash of a `<style>` block, or `'unsafe-inline'` to allow all inline styles |
 
 Pages with a Mermaid diagram and a `static:` homepage always allow inline styles.
 [Theme development](theme-development.md#content-security-policy) shows the whole policy.
@@ -3076,7 +3076,7 @@ These things work on v0.5.0 and **break with the upgrade**:
 | A theme that has its own `main.css`, or whose pages do not load `/static/css/main.css`, and tables with centered or right-aligned columns | The columns are left-aligned | Add the [table alignment rules](theme-development.md#table-alignment) to the theme's CSS. You can do this first |
 | A `static:` homepage | It had no policy, and now has one. Scripts and styles written in the page still work, and so does most content from `https://` addresses. Other things can stop working, for example files from `http://` addresses on other sites, `data:` fonts, scripts that use `eval`, `<object>` and `<embed>`, and some sign-in and payment pop-ups | Read [Static homepages](theme-development.md#static-homepages), which says what the page can use. Then test it as in step 3. Also send its forms and use its pop-ups, because a lost pop-up connection shows no error |
 | An HTML or SVG file under `/static/` that people open directly, or that a `static:` homepage shows in a frame | Its inline styles are ignored. An SVG shown with `<img>` is not affected | Same as the first row |
-| Another site, or a second host name of your own, that loads images, scripts or stylesheets from BlogFlow | The browser blocks them | On your own pages, use addresses that start with `/static/`. Otherwise have your proxy or CDN remove `Cross-Origin-Resource-Policy` from those files |
+| Another site, or a second host name of your own, that loads images, scripts or stylesheets from BlogFlow | The browser blocks them | On your own pages, use addresses that start with `/static/`. Otherwise set `BLOGFLOW_SERVER_CROSS_ORIGIN_RESOURCE_POLICY` ([values](theme-development.md#using-your-files-on-another-site)), which v0.5.0 ignores. 0.6.0 ignores it too: there, have your proxy or CDN remove `Cross-Origin-Resource-Policy` from those files |
 | A theme page that opens another site's login or payment window and waits for its answer | The answer does not arrive | Have your proxy remove `Cross-Origin-Opener-Policy` from that page, and from every page of your blog that the window shows |
 | `site.base_url` starts with `https://`, or `server.tls_terminated` is `true`, and someone opens the site over plain `http://`, for example at an IP address or a node port | The page can load without its CSS, scripts and images. In Safari this also affects `http://localhost` | Use the `https://` address. For a preview, set both variables as in step 3 |
 
@@ -3092,6 +3092,24 @@ stay blocked. The same is true for a policy that your proxy adds.
 
 After the upgrade, check the log line above. When no old version is running, purge the
 **whole** CDN cache. Otherwise an old `main.css` can leave table columns left-aligned.
+
+**Going back to 0.6.0**
+
+Make these changes together with the version change. 0.6.0 reports only one of the two
+problems at a time.
+
+- Remove `server.cross_origin_resource_policy` from `site.yaml`, whatever its value. 0.6.0
+  does not start with it, and the error, `unknown key under server`, gives the line but not
+  the name. The variable can stay, because 0.6.0 ignores it. Other sites and host names are
+  then blocked again. If you need them, have your proxy or CDN remove
+  `Cross-Origin-Resource-Policy` from the files under `/static/`.
+- Remove every hash from `style_src`, in `site.yaml` and in `BLOGFLOW_SERVER_CSP_STYLE_SRC`.
+  0.6.0 does not start with one. If your site needs the blocks, write `'unsafe-inline'` in
+  place of the hash. When you return, put the hash back in place of `'unsafe-inline'`, because
+  the new version does not start with both.
+
+`kubectl rollout undo` does not restore ConfigMaps. These are only the settings of this
+section: for other settings, read the CHANGELOG entries after 0.6.0.
 
 **Rolling back to v0.5.0 or older**
 
@@ -3110,8 +3128,9 @@ and there is no error. After the rollback:
 
 **Before you roll back**, follow the rollback steps in
 [Repository URL rules](#repository-url-rules), in their order. They say how to keep other
-hosts blocked, what to do about sources that you added, and when to remove `server.csp`
-from `site.yaml`, because v0.5.0 does not start with it.
+hosts blocked, what to do about sources that you added, and when to remove `server.csp` and
+`server.cross_origin_resource_policy` from `site.yaml`, because v0.5.0 does not start with
+them.
 
 After the rollback, purge the whole CDN cache. Otherwise table columns in cached pages can
 be left-aligned.
@@ -3710,19 +3729,19 @@ deployment, change settings in Git, because it can undo a change made by hand:
   strategy, v0.5.0 then accepts correctly signed deliveries from every address, and only
   logs a warning.
 
-- **Remove four keys from `site.yaml`, last.** First read the rest of this section. Remove the
-  keys together with the version change, or just before you start the old version, and do not
-  restart the new version after it. Without the keys, the new version uses the default lists,
-  and it does not start if your repository URL needs `sync.allow_insecure_repo`. Remove
-  `sync.allow_insecure_repo`, `server.metrics_public`, `server.ops_host` and `server.csp`, with
-  everything under it, if they are there, whatever their value. Those versions exit with
-  `field allow_insecure_repo not found`, `field metrics_public not found`,
-  `field ops_host not found` or `field csp not found`. `kubectl rollout undo` does not do this
-  for you, because it does not restore ConfigMaps. The environment variables for all four can
-  stay, because those versions ignore them. Of the keys that have an effect, v0.5.0 knows all but
-  these four. Also remove every setting that the log line `settings without effect
-  ignored` names, in `site.yaml` and in the environment: v0.5.0 does not start with some of their
-  values, such as `theme.path: /data/theme`.
+- **Remove the newer keys from `site.yaml`, last.** First read the rest of this section.
+  Remove the keys together with the version change, or just before you start the old version,
+  and do not restart the new version after it. Without the keys, the new version uses the
+  defaults for them, and it does not start if your repository URL needs
+  `sync.allow_insecure_repo`. Remove `sync.allow_insecure_repo`, `server.metrics_public`,
+  `server.ops_host`, `server.cross_origin_resource_policy` and `server.csp`, with everything
+  under it, if they are there, whatever their value. Those versions exit with
+  `field <name> not found`, for example `field csp not found`. `kubectl rollout undo` does
+  not do this for you, because it does not restore ConfigMaps. Their environment variables
+  can stay, because those versions ignore them. Of the keys that have an effect, v0.5.0 knows
+  all but the ones named here. Also remove every setting that the log line `settings without
+  effect ignored` names, in `site.yaml` and in the environment: v0.5.0 does not start with
+  some of their values, such as `theme.path: /data/theme`.
   Versions before v0.5.0 also exit on
   other settings and arguments that they do not know, such as `server.ops_port` and
   `search`, and name them in the error. Before you go back that far, start the old version
@@ -3979,8 +3998,8 @@ to close something, write the value, for example `false` or `0`. The log line
 BlogFlow does not start.
 
 For lists and texts, an empty variable does have an effect. BlogFlow does not start with
-an empty `BLOGFLOW_SERVER_CSP_*` or `BLOGFLOW_SERVER_OPS_HOST` variable or, with
-`sync.strategy: webhook`, an empty
+an empty `BLOGFLOW_SERVER_CSP_*`, `BLOGFLOW_SERVER_OPS_HOST` or
+`BLOGFLOW_SERVER_CROSS_ORIGIN_RESOURCE_POLICY` variable or, with `sync.strategy: webhook`, an empty
 `BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS`. Any other empty list or text replaces the value from
 `site.yaml`. BlogFlow then does not start if the setting needs a value, such as
 `BLOGFLOW_SITE_BASE_URL`. The webhook secret, the Git token, the SSH key path and the two
@@ -4004,9 +4023,10 @@ an empty `BLOGFLOW_SERVER_CSP_*` or `BLOGFLOW_SERVER_OPS_HOST` variable or, with
 | `BLOGFLOW_SERVER_METRICS_PUBLIC` | Serve `/metrics` on the main port, to everyone who can reach the site | `false` | All patterns |
 | `BLOGFLOW_SERVER_TLS_TERMINATED` | Enable the HSTS header and `upgrade-insecure-requests` (an `https://` `site.base_url` also turns on the second) | `false` | Production patterns |
 | `BLOGFLOW_SERVER_HSTS_MAX_AGE` | HSTS max-age in seconds. To turn HSTS off, see below the table | `63072000` | Production patterns |
+| `BLOGFLOW_SERVER_CROSS_ORIGIN_RESOURCE_POLICY` | Which pages can load the files under `/static/`: `same-origin`, `same-site` or `cross-origin`. See [Using your files on another site](theme-development.md#using-your-files-on-another-site) | `same-origin` | All patterns |
 | `BLOGFLOW_SERVER_CSP_IMG_SRC` | Hosts that images may come from. See [Content-Security-Policy rules](#content-security-policy-rules) | `'self',https:,data:` | All patterns |
 | `BLOGFLOW_SERVER_CSP_FONT_SRC` | Hosts that fonts may come from. See [Content-Security-Policy rules](#content-security-policy-rules) | `'self',https:` | All patterns |
-| `BLOGFLOW_SERVER_CSP_STYLE_SRC` | Hosts that stylesheets may come from. See [Content-Security-Policy rules](#content-security-policy-rules) | `'self'` | All patterns |
+| `BLOGFLOW_SERVER_CSP_STYLE_SRC` | Hosts that stylesheets may come from, and hashes of inline `<style>` blocks. See [Content-Security-Policy rules](#content-security-policy-rules) | `'self'` | All patterns |
 | `BLOGFLOW_SERVER_READ_TIMEOUT` | HTTP read timeout (Go duration, at least 1s) | `5s` | All patterns |
 | `BLOGFLOW_SERVER_WRITE_TIMEOUT` | HTTP write timeout (Go duration, at least 1s) | `10s` | All patterns |
 | `BLOGFLOW_SERVER_IDLE_TIMEOUT` | HTTP idle timeout (Go duration, at least 1s) | `120s` | All patterns |

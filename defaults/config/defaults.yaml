@@ -49,6 +49,8 @@ server:
   #   img_src: ["'self'", "https:", "data:"]
   #   font_src: ["'self'", "https:"]
   #   style_src: ["'self'"]
+  # cross_origin_resource_policy: "same-origin"  # or same-site, cross-origin: which pages may load /static/ files. Restart after a change. BlogFlow 0.6.0 and older do not start with this key.
+  # Override: BLOGFLOW_SERVER_CROSS_ORIGIN_RESOURCE_POLICY
 
 sync:
   strategy: "watch"

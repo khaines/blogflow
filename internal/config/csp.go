@@ -157,7 +157,17 @@ func cspLooseParts(v string) (host, path, port string, hasPort bool) {
 
 // cspAllowedRunes is the character set a source may use. It deliberately has no
 // '=', ';', ',', quote, space or newline: a source is concatenated into a header.
+// A hash is the exception: cspHash matches it whole, before this check.
 const cspAllowedRunes = ":/.-_*'%@~+"
+
+// cspHash matches the hash sources that BlogFlow accepts: the digest of one
+// <style> block in base64, with or without its padding.
+var cspHash = regexp.MustCompile(`^'(?:sha256-[A-Za-z0-9+/]{43}=?|sha384-[A-Za-z0-9+/]{64}|sha512-[A-Za-z0-9+/]{86}(?:==)?)'$`)
+
+// IsCSPHash reports whether v is a hash source that style_src accepts. A
+// relaxed policy drops it, because browsers ignore 'unsafe-inline' next to a
+// hash.
+func IsCSPHash(v string) bool { return cspHash.MatchString(v) }
 
 // bareKeywords are the CSP keywords that must be quoted. Checked without their
 // quotes, in any case, so an operator who wrote self gets a message that says
@@ -168,10 +178,13 @@ var bareKeywords = []string{"self", "none", "unsafe-inline", "unsafe-eval", "uns
 //
 // The order is fixed, and the first failure in an entry wins, so an operator sees
 // one message per entry rather than a cascade. Per list: 1 empty or null, 2 more
-// than 32 entries, 11 'none' next to another source. Per entry: 3 longer than 256
-// bytes, then 5 hash-or-nonce and 4 the characters (5 runs first so a padded hash
-// gets the message that names it), then 7 a quoted keyword, 8 a keyword written
-// without quotes, 9 a scheme written without its colon, and 10 the grammar.
+// than 32 entries, 11 'none' next to another source, 13 'unsafe-inline' next to a
+// hash (style_src only). Per entry: 3 longer than 256 bytes, then 5 a nonce and 6
+// a malformed hash (style_src only) and 4 the characters (5 and 6 run first so a
+// padded hash gets the message that names it), then 7 a quoted keyword, 8 a
+// keyword written without quotes, 9 a scheme written without its colon, and 10
+// the grammar.
+// For style-src, 6 accepts a well-formed hash.
 // Over the three lists: 12 their combined size.
 // No message and no FieldError.Value carries the refused value: a value can hold
 // anything, and a log line or an error page must not echo it back.
@@ -209,6 +222,16 @@ func ValidateCSPList(list CSPList, values []string) []FieldError {
 		}
 	}
 
+	// 13. 'unsafe-inline' next to a hash: browsers ignore 'unsafe-inline' then, so
+	// the list would allow less than the operator wrote.
+	if list == CSPStyleSrc && slices.Contains(values, "'unsafe-inline'") && slices.ContainsFunc(values, IsCSPHash) {
+		errs = append(errs, FieldError{
+			Field:   field,
+			Value:   len(values),
+			Message: "has 'unsafe-inline' and a hash, and browsers ignore 'unsafe-inline' next to a hash. Keep one of the two",
+		})
+	}
+
 	// 11. 'none' next to another entry. Browsers ignore it there, so the list
 	// would allow more than the operator wrote.
 	if noneAt > 0 && len(values) > 1 && list.acceptsNone() {
@@ -230,35 +253,30 @@ func checkCSPSource(list CSPList, pos int, v string) (string, bool) {
 	}
 
 	// 5 and 6 run first so a hash or a nonce gets the message that names it,
-	// rather than the generic one about '='.
+	// rather than the generic one about '='. Both are read only by style-src.
 	//
 	// The prefix is matched with or without the leading quote, because a shell
-	// strips the quotes an operator wrote: BLOGFLOW_SERVER_CSP_STYLE_SRC=
-	// "'sha256-abc='" arrives with them, but an unquoted value reaches the
-	// loader as sha256-abc=. A host that merely starts with the letters is not a
-	// hash, which is why this is a prefix test on the value, not a substring.
+	// strips the quotes an operator wrote. A host that merely starts with the
+	// letters is not a hash, which is why this is a prefix test on the value.
 	lower := strings.ToLower(v)
 	bare := strings.TrimPrefix(lower, "'")
-	hashOrNonce := strings.HasPrefix(bare, "nonce-") ||
-		strings.HasPrefix(bare, "sha256-") ||
-		strings.HasPrefix(bare, "sha384-") ||
-		strings.HasPrefix(bare, "sha512-")
-
-	// 5 and 6 refuse a hash or a nonce for style-src, padded or not, quoted or
-	// not.
-	//
-	// A nonce cannot work here at all: it has to be unique per response and
-	// written into the page's markup, and BlogFlow composes one header from
-	// configuration and sends no per-response value.
-	//
-	// A hash could work for a page whose inline <style> is fixed, but not in
-	// this release: a hash or nonce in style-src makes browsers ignore
-	// 'unsafe-inline' in the same directive, and every Mermaid page and every
-	// static: homepage depends on that 'unsafe-inline' for the styles their own
-	// scripts write. Supporting a hash therefore needs a separate directive for
-	// those pages first (see #426).
-	if hashOrNonce && list == CSPStyleSrc {
-		return fmt.Sprintf("source %d is a hash or a nonce, which BlogFlow does not support. Move the styles to a file under static/, or add 'unsafe-inline'", pos), false
+	if list == CSPStyleSrc {
+		// A nonce has to differ on every response and stand in the page's
+		// markup, and BlogFlow sends one header built from configuration.
+		if strings.HasPrefix(bare, "nonce-") {
+			return fmt.Sprintf("source %d is a nonce, which BlogFlow does not support. Move the styles to a file under static/, or use the hash of the <style> block, or add 'unsafe-inline'", pos), false
+		}
+		if strings.HasPrefix(bare, "sha256-") || strings.HasPrefix(bare, "sha384-") || strings.HasPrefix(bare, "sha512-") {
+			switch {
+			case IsCSPHash(v):
+				return "", true
+			case strings.ContainsAny(v, " ,;\t\r\n"): // check 4 names this mistake
+			case !strings.HasPrefix(v, "'") || !strings.HasSuffix(v, "'"):
+				return fmt.Sprintf("source %d must be written with the single quotes around the hash. YAML and shells remove them unless double quotes go around the value", pos), false
+			default:
+				return fmt.Sprintf("source %d is not a hash that BlogFlow accepts. Write 'sha256-, 'sha384- or 'sha512- (the name in lower case), the digest in base64 with + and /, and a closing quote, as Chrome's console prints it for a blocked style block", pos), false
+			}
+		}
 	}
 
 	// 4. Empty, or a character outside the allowed set. It runs after 5 and 6 so

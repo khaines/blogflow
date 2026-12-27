@@ -653,8 +653,8 @@ styles and scripts.
 | In your theme | Does it work? |
 |---|---|
 | CSS and JavaScript files under `static/` | Yes |
-| `<style>` blocks and `style="..."` attributes | No. Move the CSS to a file under `static/css/`, or [allow inline styles](#allowing-inline-styles) |
-| A script that adds a `<style>` element or a `style` attribute | No. Let it switch a class, or set a property such as `element.style.color`, which is allowed |
+| `<style>` blocks and `style="..."` attributes | No. Move the CSS to a file under `static/css/`, or [allow inline styles](#allowing-inline-styles): one fixed `<style>` block with its hash, or all inline styles |
+| A script that adds a `<style>` element or a `style` attribute | No, except a `<style>` element whose text is always the same and whose [hash is listed](#allowing-inline-styles). Otherwise let the script switch a class, or set a property such as `element.style.color`, which is allowed |
 | Code inside `<script>`, `onclick="..."` and similar attributes, `javascript:` links | No. Move the code to a file under `static/js/` |
 | A script from another host | No. Copy the file to `static/js/` |
 | A script that loads data, for example with `fetch` | No |
@@ -714,7 +714,10 @@ server:
   `example.com` itself. A host cannot contain `_`.
 - A path that ends with `/` allows everything in that folder. Any other path allows one
   file. `*` does not work in a path.
-- Hashes and nonces are not supported.
+- `style_src` also accepts the hash of an inline `<style>` block: `'sha256-…'`, `'sha384-…'` or
+  `'sha512-…'`, with the single quotes, and not together with `'unsafe-inline'`. See
+  [Allowing inline styles](#allowing-inline-styles). `img_src` and `font_src` do not accept a
+  hash. Nonces are not supported.
 - A list can have 32 sources of up to 256 bytes each. All lists together can have 1536
   bytes, because reverse proxies limit the size of response headers.
 
@@ -727,14 +730,45 @@ you restart or upgrade v0.5.0 or older.
 
 #### Allowing inline styles
 
-If you cannot move your theme's inline styles to a file, allow them on every page:
+If you cannot move an inline `<style>` block to a file, and its text is the same each time,
+allow that block alone with its hash:
+
+1. If `style_src` contains `'unsafe-inline'`, remove it and restart BlogFlow, on a test
+   machine if you can. Otherwise the browser blocks nothing and shows no hash.
+2. In Chrome, open the console and load a page that has the block. Do not use a page with a
+   Mermaid diagram or a `static:` homepage.
+3. Chrome prints a message for each blocked inline style, and it starts with
+   `Applying inline style`. Its hash stands after the words `a hash`, such as `'sha256-…'`.
+   Copy the hash with its single quotes. If the message also says
+   `hashes do not apply to event handlers, style attributes`, it is about a `style="..."`
+   attribute, and a hash does not help.
+4. Add each hash to `style_src`, next to `'self'` and the hosts that you already have, and
+   restart BlogFlow:
+
+   ```bash
+   export BLOGFLOW_SERVER_CSP_STYLE_SRC="'self','sha256-…'"
+   ```
+
+5. Load the page again. The message for that block is gone.
+
+When the block changes, replace its hash. Take the hash from the console, not from your
+template: the served text can differ, for example because BlogFlow removes CSS comments.
+
+A hash does not allow `style="..."` attributes. If a script changes the text of a block, the
+hash no longer fits. Pages with a Mermaid diagram and a `static:` homepage allow all inline
+styles, so BlogFlow leaves the hashes out of their policy.
+
+BlogFlow 0.6.0 does not start with a hash, so
+[remove it before you go back](deployment-guide.md#content-security-policy-rules).
+
+To allow every inline style on every page instead:
 
 ```bash
 export BLOGFLOW_SERVER_CSP_STYLE_SRC="'self','unsafe-inline'"
 ```
 
 This allows every inline style on every page, not only the ones in your theme. Inline
-scripts stay blocked.
+scripts stay blocked. BlogFlow does not start with `'unsafe-inline'` and a hash together.
 
 #### Themes with a CSP `<meta>` tag
 
@@ -751,7 +785,7 @@ more open policy:
 ```text
 default-src 'self' https: data: blob:;
 script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https: data: blob:;
-style-src <style_src> 'unsafe-inline' https: data: blob:; img-src <img_src>;
+style-src <style_src without hashes> 'unsafe-inline' https: data: blob:; img-src <img_src>;
 font-src <font_src>; connect-src 'self' https: wss: data: blob:;
 object-src 'none'; base-uri 'self'; form-action 'self' https: mailto:;
 frame-ancestors 'self'
@@ -801,9 +835,49 @@ tag in the file: the browser applies both.
 
 #### Using your files on another site
 
-Browsers do not let another site load images, scripts or stylesheets directly from yours. This
-includes another host name of your own, such as a CDN host. Use the site's own host name,
-or have your proxy or CDN change the `Cross-Origin-Resource-Policy` header.
+By default, browsers do not let a page on another origin load images, scripts or stylesheets
+directly from yours. Another host name of your own, such as a CDN host, counts as another
+origin. Use the site's own host name, or allow it for the files under `/static/`: set
+`server.cross_origin_resource_policy` (`BLOGFLOW_SERVER_CROSS_ORIGIN_RESOURCE_POLICY`) and
+restart BlogFlow.
+
+```bash
+export BLOGFLOW_SERVER_CROSS_ORIGIN_RESOURCE_POLICY=same-site
+```
+
+| Value | Which pages can load your `/static/` files |
+|---|---|
+| `same-origin` (default) | your site's own |
+| `same-site` | also those on other host names of your domain, such as `www.example.com` loading from `cdn.example.com`. It does not work for an `http://` page that loads `https://` files, and in Chrome not for another port of an IP address |
+| `cross-origin` | those of every website |
+
+The setting changes the files under `/static/` only. Pages, the feed and search stay
+`same-origin`. It lets a page show an image, or load a script or a stylesheet with a plain
+`<script>` or `<link>` tag. Some uses also need an `Access-Control-Allow-Origin` header, which
+BlogFlow does not send, so they stay blocked. Examples are reading a file with `fetch`, fonts,
+`<script type="module">`, and tags with the `crossorigin` or `integrity` attribute. The setting
+does not change which sites can show your pages or files in a frame.
+
+This setting is not access control: anyone who can reach a file can open or download it. If
+your blog is behind a login, keep `same-origin`. With `cross-origin`, a page on any website
+can load these files in the browser of a visitor who is logged in, if the browser sends the
+login cookie with the request. With `same-site`, the same is true for pages on other host
+names of your domain.
+
+After a change, restart BlogFlow. When no old version or old pod is running, purge your CDN.
+Then check what visitors get:
+
+```bash
+curl -sI https://<your-site>/static/css/main.css | grep -i cross-origin-resource-policy
+```
+
+If it shows another value or nothing, a proxy or CDN may change the header, or your version may not know
+the setting. A browser can keep showing a file that it was allowed to load until it asks for
+it again.
+
+Prefer the variable. BlogFlow 0.6.0 and older ignore it, but do not start with the key in
+`site.yaml`. Before you go back, read the steps for your version in
+[Content-Security-Policy rules](deployment-guide.md#content-security-policy-rules).
 
 ---
 

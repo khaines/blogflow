@@ -33,7 +33,7 @@ server:
   csp:
     img_src: ["'self'", "data:", "https://images.example.com"]
     font_src: ["'self'"]
-    style_src: ["'self'", "'unsafe-inline'"]
+    style_src: ["'self'", "'sha256-K7gNU3sdo+OL0wNhqoVWhr3g6s1xYv72ol/pe4BsQO0='"]
 `)},
 	}
 
@@ -48,7 +48,7 @@ server:
 	if want := []string{"'self'"}; !reflect.DeepEqual(cfg.Server.CSP.FontSrc, want) {
 		t.Errorf("font_src = %#v, want %#v", cfg.Server.CSP.FontSrc, want)
 	}
-	if want := []string{"'self'", "'unsafe-inline'"}; !reflect.DeepEqual(cfg.Server.CSP.StyleSrc, want) {
+	if want := []string{"'self'", testSHA256}; !reflect.DeepEqual(cfg.Server.CSP.StyleSrc, want) {
 		t.Errorf("style_src = %#v, want %#v", cfg.Server.CSP.StyleSrc, want)
 	}
 }
@@ -56,7 +56,7 @@ server:
 func TestLoad_CSPEnvOverrides(t *testing.T) {
 	t.Setenv("BLOGFLOW_SERVER_CSP_IMG_SRC", "'self', data:, https://images.example.com")
 	t.Setenv("BLOGFLOW_SERVER_CSP_FONT_SRC", "'self'")
-	t.Setenv("BLOGFLOW_SERVER_CSP_STYLE_SRC", "'self', 'unsafe-inline'")
+	t.Setenv("BLOGFLOW_SERVER_CSP_STYLE_SRC", "'self', "+testSHA512)
 
 	cfg, err := NewLoader(fstest.MapFS{}).Load()
 	if err != nil {
@@ -69,7 +69,7 @@ func TestLoad_CSPEnvOverrides(t *testing.T) {
 	if want := []string{"'self'"}; !reflect.DeepEqual(cfg.Server.CSP.FontSrc, want) {
 		t.Errorf("font_src = %#v, want %#v", cfg.Server.CSP.FontSrc, want)
 	}
-	if want := []string{"'self'", "'unsafe-inline'"}; !reflect.DeepEqual(cfg.Server.CSP.StyleSrc, want) {
+	if want := []string{"'self'", testSHA512}; !reflect.DeepEqual(cfg.Server.CSP.StyleSrc, want) {
 		t.Errorf("style_src = %#v, want %#v", cfg.Server.CSP.StyleSrc, want)
 	}
 }
@@ -164,17 +164,17 @@ func cspMessageCases() []struct {
 		{
 			name: "check 5: a padded nonce in style_src",
 			list: CSPStyleSrc, value: []string{"'nonce-MTIzNDU2Nzg5MA=='"},
-			want: "source 1 is a hash or a nonce, which BlogFlow does not support. Move the styles to a file under static/, or add 'unsafe-inline'",
+			want: nonceMessage,
 		},
 		{
-			name: "check 6: a real padded sha256 hash",
-			list: CSPStyleSrc, value: []string{"'sha256-K7gNU3sdo+OL0wNhqoVWhr3g6s1xYv72ol/pe4BsQO0='"},
-			want: "source 1 is a hash or a nonce, which BlogFlow does not support. Move the styles to a file under static/, or add 'unsafe-inline'",
+			name: "check 6: a hash without its quotes",
+			list: CSPStyleSrc, value: []string{"sha256-K7gNU3sdo+OL0wNhqoVWhr3g6s1xYv72ol/pe4BsQO0="},
+			want: hashQuotesMessage,
 		},
 		{
-			name: "check 6: a sha384 hash",
-			list: CSPStyleSrc, value: []string{"'sha384-oqVuAfXRKap7fdgcCY5uykM6+R9GqQ8K/uxy9rx7HNQlGYl1kPzQho1wx4JwY8wC'"},
-			want: "source 1 is a hash or a nonce, which BlogFlow does not support. Move the styles to a file under static/, or add 'unsafe-inline'",
+			name: "check 6: a hash that is too short",
+			list: CSPStyleSrc, value: []string{"'sha256-K7gNU3sdo+OL0wNhqoVWhr3g6s1xYv72ol/pe4BsQ'"},
+			want: notAHashMessage,
 		},
 		{
 			name: "check 7: a keyword in the wrong case",
@@ -450,49 +450,108 @@ func isVocabulary(v string) bool {
 	return false
 }
 
-// check 5 and 6 message, used by the hash and nonce rows.
-const hashOrNonceMessage = "source 1 is a hash or a nonce, which BlogFlow does not support. Move the styles to a file under static/, or add 'unsafe-inline'"
+// The messages of check 5 and 6 and of the list with a hash, pinned here once.
+const (
+	nonceMessage      = "source 1 is a nonce, which BlogFlow does not support. Move the styles to a file under static/, or use the hash of the <style> block, or add 'unsafe-inline'"
+	hashQuotesMessage = "source 1 must be written with the single quotes around the hash. YAML and shells remove them unless double quotes go around the value"
+	notAHashMessage   = "source 1 is not a hash that BlogFlow accepts. Write 'sha256-, 'sha384- or 'sha512- (the name in lower case), the digest in base64 with + and /, and a closing quote, as Chrome's console prints it for a blocked style block"
+	hashAndInline     = "has 'unsafe-inline' and a hash, and browsers ignore 'unsafe-inline' next to a hash. Keep one of the two"
+)
 
-// A hash or a nonce is matched by its prefix, quoted or not and padded or not.
-// The unquoted forms are the common typo rather than an edge case: a shell
-// strips the quotes, so BLOGFLOW_SERVER_CSP_STYLE_SRC='sha256-abc=' (or the same
-// value in site.yaml without the inner quotes) is what actually arrives.
-func TestValidateCSPList_HashOrNonceQuotedOrNot(t *testing.T) {
+// One hash of each kind, as a browser's console prints it.
+const (
+	testSHA256 = "'sha256-K7gNU3sdo+OL0wNhqoVWhr3g6s1xYv72ol/pe4BsQO0='"
+	testSHA384 = "'sha384-oqVuAfXRKap7fdgcCY5uykM6+R9GqQ8K/uxy9rx7HNQlGYl1kPzQho1wx4JwY8wC'"
+	testSHA512 = "'sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg=='"
+)
+
+// A nonce is matched by its prefix, quoted or not, padded or not, in any case.
+func TestValidateCSPList_NonceQuotedOrNot(t *testing.T) {
 	t.Parallel()
 
 	for _, value := range []string{
-		// quoted, as the CSP syntax requires
-		"'sha256-K7gNU3sdo+OL0wNhqoVWhr3g6s1xYv72ol/pe4BsQO0='",
-		"'sha384-oqVuAfXRKap7fdgcCY5uykM6+R9GqQ8K/uxy9rx7HNQlGYl1kPzQho1wx4JwY8wC'",
-		"'sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg=='",
 		"'nonce-MTIzNDU2Nzg5MA=='",
-		// unquoted, which is what a shell or a careless paste produces
-		"sha256-K7gNU3sdo+OL0wNhqoVWhr3g6s1xYv72ol/pe4BsQO0=",
-		"sha384-oqVuAfXRKap7fdgcCY5uykM6+R9GqQ8K/uxy9rx7HNQlGYl1kPzQho1wx4JwY8wC",
-		"sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg==",
 		"nonce-MTIzNDU2Nzg5MA==",
-		// unpadded, quoted and not
-		"'sha256-K7gNU3sdo+OL0wNhqoVWhr3g6s1xYv72ol/pe4BsQO0'",
-		"sha256-K7gNU3sdo+OL0wNhqoVWhr3g6s1xYv72ol/pe4BsQO0",
-		// a nonce in the mixed case a paste can produce
 		"'Nonce-MTIzNDU2Nzg5MA=='",
 	} {
 		t.Run(value, func(t *testing.T) {
 			t.Parallel()
 			errs := ValidateCSPList(CSPStyleSrc, []string{value})
-			if len(errs) != 1 {
-				t.Fatalf("value %q: expected the hash-or-nonce error, got %v", value, errs)
-			}
-			if errs[0].Message != hashOrNonceMessage {
-				t.Errorf("value %q: message = %q, want %q", value, errs[0].Message, hashOrNonceMessage)
+			if len(errs) != 1 || errs[0].Message != nonceMessage {
+				t.Errorf("value %q: errors = %v, want %q", value, errs, nonceMessage)
 			}
 		})
 	}
 
 	// A host that merely begins with the letters is a host, not a hash.
 	for _, value := range []string{"https://sha256-cdn.example.com", "https://nonce-images.example.com"} {
-		if errs := ValidateCSPList(CSPImgSrc, []string{value}); len(errs) != 0 {
-			t.Errorf("host %q must be accepted, got %v", value, errs)
+		for _, list := range []CSPList{CSPImgSrc, CSPStyleSrc} {
+			if errs := ValidateCSPList(list, []string{value}); len(errs) != 0 {
+				t.Errorf("host %q must be accepted, got %v", value, errs)
+			}
+		}
+	}
+}
+
+// style_src accepts a quoted sha256, sha384 or sha512 source, padded or not, and
+// nothing that only looks like one. #426
+func TestValidateCSPList_Hashes(t *testing.T) {
+	t.Parallel()
+
+	unpadded := func(v, padding string) string { return strings.TrimSuffix(v, padding+"'") + "'" }
+	digest256 := strings.TrimSuffix(strings.TrimPrefix(testSHA256, "'sha256-"), "='")
+
+	for _, value := range []string{testSHA256, unpadded(testSHA256, "="), testSHA384, testSHA512, unpadded(testSHA512, "==")} {
+		if errs := ValidateCSPList(CSPStyleSrc, []string{"'self'", value}); len(errs) != 0 {
+			t.Errorf("%s must be accepted, got %v", value, errs)
+		}
+		for _, list := range []CSPList{CSPImgSrc, CSPFontSrc} {
+			if errs := ValidateCSPList(list, []string{"'self'", value}); len(errs) != 1 {
+				t.Errorf("%s: %s must be refused, got %v", list.field(), value, errs)
+			}
+		}
+	}
+
+	const oneSource = "source 1 must be a single source, without spaces, commas or semicolons. In site.yaml, write each source as its own list item. In the environment variable, put a comma between sources"
+	for _, tc := range []struct{ name, value, want string }{
+		{"sha256 with ==", "'sha256-" + digest256 + "=='", notAHashMessage},
+		{"sha384 with =", strings.TrimSuffix(testSHA384, "'") + "='", notAHashMessage},
+		{"sha512 with one =", unpadded(testSHA512, "="), notAHashMessage},
+		{"one character short", "'sha256-" + digest256[1:] + "='", notAHashMessage},
+		{"one character more", "'sha256-A" + digest256 + "='", notAHashMessage},
+		{"base64url", "'sha256-" + strings.NewReplacer("+", "-", "/", "_").Replace(digest256) + "='", notAHashMessage},
+		{"upper-case name", "'SHA256-" + digest256 + "='", notAHashMessage},
+		{"name of another length", "'sha512-" + digest256 + "='", notAHashMessage},
+		{"no quotes", strings.Trim(testSHA256, "'"), hashQuotesMessage},
+		{"no closing quote", strings.TrimSuffix(testSHA256, "'"), hashQuotesMessage},
+		{"no opening quote", strings.TrimPrefix(testSHA256, "'"), hashQuotesMessage},
+		{"text after the quote", testSHA256 + "x", hashQuotesMessage},
+		{"text before the quote", "x" + testSHA256, "source 1 contains a character that is not allowed, such as a double quote, a question mark or a letter outside ASCII. Use a form such as https://images.example.com"},
+		{"two hashes in one item", testSHA256 + " " + testSHA384, oneSource},
+		{"a hash and a host in one item", testSHA256 + " https://styles.example.com", oneSource},
+		{"a directive inside the quotes", strings.TrimSuffix(testSHA256, "'") + "; script-src *'", oneSource},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			errs := ValidateCSPList(CSPStyleSrc, []string{tc.value})
+			if len(errs) != 1 || errs[0].Message != tc.want {
+				t.Errorf("value %q: errors = %v, want %q", tc.value, errs, tc.want)
+			}
+		})
+	}
+
+	// 'unsafe-inline' and a hash do not go together; each of them goes with a host.
+	errs := ValidateCSPList(CSPStyleSrc, []string{"'self'", testSHA256, "'unsafe-inline'"})
+	if len(errs) != 1 || errs[0].Message != hashAndInline {
+		t.Errorf("hash and 'unsafe-inline': errors = %v, want %q", errs, hashAndInline)
+	}
+	for _, values := range [][]string{
+		{testSHA256},
+		{testSHA256, testSHA384, "https://styles.example.com"},
+		{"'unsafe-inline'", "https://styles.example.com"},
+	} {
+		if errs := ValidateCSPList(CSPStyleSrc, values); len(errs) != 0 {
+			t.Errorf("%q must be accepted, got %v", values, errs)
 		}
 	}
 }
@@ -729,7 +788,7 @@ func TestValidateCSPList_NoEcho(t *testing.T) {
 		"//cdn.x.com", "https://a.x:abc", "https://a.x/x//y", "data:image/png",
 		"cdn/img", "example", "https://a.x:70000/deep/path",
 		"htps:", "javascript:", "cdn.x:", "ws:", "'strict-dynamic'", "'SELF'",
-		"'unsafe-eval'", "sha256-abc=", "'nonce-abc=='", "'self',https:",
+		"'unsafe-eval'", "sha256-abc=", "'sha256-abc='", "'nonce-abc=='", "'self',https:",
 		"https://a.x data:", "https://a.x;script-src", "",
 	}
 	for _, value := range refused {

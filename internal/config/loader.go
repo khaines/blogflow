@@ -477,6 +477,10 @@ var envMap = map[string]func(*Config, string) error{
 		c.Server.CSP.StyleSrc = sources
 		return nil
 	},
+	"BLOGFLOW_SERVER_CROSS_ORIGIN_RESOURCE_POLICY": func(c *Config, v string) error {
+		c.Server.CrossOriginResourcePolicy = v
+		return nil
+	},
 	"BLOGFLOW_SERVER_OPS_HOST": func(c *Config, v string) error {
 		if strings.TrimSpace(v) == "" {
 			return errors.New("env var BLOGFLOW_SERVER_OPS_HOST is set but has no address. Remove it to use server.ops_host from site.yaml, or give it a value. If you remove it and BlogFlow finds no server.ops_host in site.yaml, the ops port is open on every address")
@@ -723,6 +727,13 @@ func Validate(cfg *Config) error {
 	// up in a response header, so anything that could terminate a directive
 	// (whitespace, ';', ',') or split the header is rejected here.
 	errs = append(errs, ValidateCSPSources(cfg.Server.CSP)...)
+
+	if cfg.Server.CrossOriginResourcePolicy != cfg.Server.StaticResourcePolicy() {
+		errs = append(errs, FieldError{
+			Field:   "server.cross_origin_resource_policy",
+			Message: "must be same-origin, same-site or cross-origin, in lower case. BLOGFLOW_SERVER_CROSS_ORIGIN_RESOURCE_POLICY, if it is set, replaces the value from site.yaml",
+		})
+	}
 
 	// Server timeouts: every value must be at least MinServerTimeout. A sub-second
 	// value is below any realistic request budget, and zero or negative values

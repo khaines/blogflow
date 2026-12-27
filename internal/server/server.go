@@ -300,7 +300,15 @@ func (s *Server) RegisterRoutes(opts RouteOptions) {
 	// directory listings or serving dotfiles under /static/ (issue #312).
 	if opts.StaticFS != nil {
 		static := newStaticHandler(opts.StaticFS)
-		s.mux.Handle("GET /static/", http.StripPrefix("/static/", static))
+		// Another site may load only these files, if the operator says so
+		// (server.cross_origin_resource_policy). No other route changes the
+		// value that securityHeadersMiddleware sets.
+		assets := http.StripPrefix("/static/", static)
+		policy := s.config.Server.StaticResourcePolicy()
+		s.mux.HandleFunc("GET /static/", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cross-Origin-Resource-Policy", policy)
+			assets.ServeHTTP(w, r)
+		})
 		// RFC 9116. The file is static/security.txt, under the same rules.
 		s.mux.Handle("GET /.well-known/security.txt", http.StripPrefix("/.well-known/", static))
 	}
@@ -521,6 +529,7 @@ func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// The /static/ route can widen Cross-Origin-Resource-Policy.
 func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")

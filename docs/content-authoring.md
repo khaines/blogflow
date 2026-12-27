@@ -585,6 +585,10 @@ server:
                                      # BlogFlow v0.5.0 and older do not start with this key.
                                      # Override: BLOGFLOW_SERVER_CSP_IMG_SRC, _FONT_SRC and
                                      # _STYLE_SRC (preferred, comma-separated)
+  # cross_origin_resource_policy: "same-origin"  # or same-site, cross-origin: which pages
+                                     # may load /static/ files. Restart after a change.
+                                     # BlogFlow 0.6.0 and older do not start with this key.
+                                     # Override: BLOGFLOW_SERVER_CROSS_ORIGIN_RESOURCE_POLICY
 
 # ─── Sync ─────────────────────────────────────────────────────
 sync:
@@ -619,6 +623,7 @@ feed:
 | `sync.webhook.secret`| ≥32 bytes (required when strategy is `webhook`) |
 | `feed.type`          | `atom` or `rss` (when `feed.enabled` is `true`) |
 | `feed.items`         | 1–100 (when `feed.enabled` is `true`)          |
+| `server.cross_origin_resource_policy` | `same-origin`, `same-site` or `cross-origin` |
 | `server.csp.*`       | see [Allowing other hosts](theme-development.md#allowing-other-hosts) |
 
 ### Settings without effect
@@ -653,6 +658,7 @@ All environment variables use the `BLOGFLOW_` prefix:
 | `BLOGFLOW_SERVER_READ_TIMEOUT`     | `server.read_timeout`        | duration (at least 1s) |
 | `BLOGFLOW_SERVER_WRITE_TIMEOUT`    | `server.write_timeout`       | duration (at least 1s) |
 | `BLOGFLOW_SERVER_IDLE_TIMEOUT`     | `server.idle_timeout`        | duration (at least 1s) |
+| `BLOGFLOW_SERVER_CROSS_ORIGIN_RESOURCE_POLICY` | `server.cross_origin_resource_policy` | `same-origin`, `same-site` or `cross-origin` |
 | `BLOGFLOW_SERVER_CSP_IMG_SRC`      | `server.csp.img_src`         | comma-separated sources |
 | `BLOGFLOW_SERVER_CSP_FONT_SRC`     | `server.csp.font_src`        | comma-separated sources |
 | `BLOGFLOW_SERVER_CSP_STYLE_SRC`    | `server.csp.style_src`       | comma-separated sources |

@@ -122,3 +122,19 @@ func TestReloadHandler_StartupScopedOpsHost(t *testing.T) {
 		{"added with the port", func(c *config.Config) { c.Server.OpsPort = 0 }, one(host("127.0.0.1")), []string{lineOpsPort + ` running_ops_port=0 config_ops_port=9090`}},
 	})
 }
+
+// The /static/ route keeps the header value it was built with. #425
+func TestReloadHandler_StartupScopedResourcePolicy(t *testing.T) {
+	const line = `level=WARN msg="server.cross_origin_resource_policy change ignored until restart — the header of /static/ is fixed at startup"`
+	policy := func(v string) func(*config.Config) {
+		return func(c *config.Config) { c.Server.CrossOriginResourcePolicy = v }
+	}
+	one := func(f func(*config.Config)) []func(*config.Config) { return []func(*config.Config){f} }
+
+	runStartupRows(t, func(*config.Config) {}, []startupRow{
+		{"changed, three reloads", nil, []func(*config.Config){policy("cross-origin"), policy("cross-origin"), policy("cross-origin")}, []string{line + ` running_cross_origin_resource_policy=same-origin config_cross_origin_resource_policy=cross-origin`}},
+		{"back to the default", policy("same-site"), one(nil), []string{line + ` running_cross_origin_resource_policy=same-site config_cross_origin_resource_policy=same-origin`}},
+		{"unchanged", policy("cross-origin"), one(policy("cross-origin")), nil},
+		{"unset against same-origin", policy(""), one(nil), nil},
+	})
+}

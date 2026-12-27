@@ -109,11 +109,13 @@ func serve(t *testing.T, s *Server, path string) *httptest.ResponseRecorder {
 // Every response shape carries the policy its class is documented to carry, and
 // the cross-origin headers are pinned per class: COOP is same-origin everywhere
 // except the static homepage, which allows its own pop-ups, and CORP is
-// same-origin on every response.
+// same-origin on every response in this table, also when
+// server.cross_origin_resource_policy opens /static/ (#425).
 func TestCSPPerPageClass(t *testing.T) {
 	t.Parallel()
 
 	cfg := defaultTestConfig()
+	cfg.Server.CrossOriginResourcePolicy = "cross-origin"
 	s := cspRoutes(t, cfg, "static:index.html")
 
 	staticPage := csp.Policy(cfg, csp.StaticPage)

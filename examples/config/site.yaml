@@ -83,6 +83,10 @@ server:
                               # BlogFlow v0.5.0 and older do not start with this key.
                               # Override: BLOGFLOW_SERVER_CSP_IMG_SRC, _FONT_SRC and
                               # _STYLE_SRC (preferred, comma-separated)
+  # cross_origin_resource_policy: "same-origin"  # or same-site, cross-origin: which pages
+                              # may load /static/ files. Restart after a change.
+                              # BlogFlow 0.6.0 and older do not start with this key.
+                              # Override: BLOGFLOW_SERVER_CROSS_ORIGIN_RESOURCE_POLICY
   read_timeout: "5s"          # Max time to read request (Go duration, min 1s)
   write_timeout: "10s"        # Max time to write response (min 1s)
   idle_timeout: "120s"        # Max time for idle keep-alive connections (min 1s)
