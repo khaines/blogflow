@@ -886,9 +886,11 @@ func TestWebhook_ReplayedBodyWithRotatedDeliveryIDsAndIPsIsBounded(t *testing.T)
 	if len(starts) == 0 {
 		t.Fatal("no pull ran at all: the gap must defer, not drop")
 	}
+	// The fake stamps a little after the worker's own stamp, so allow a small margin.
+	const tolerance = 5 * time.Millisecond
 	for i := 1; i < len(starts); i++ {
-		if d := starts[i].Sub(starts[i-1]); d < gap {
-			t.Fatalf("pull starts %d and %d are %s apart, want >= %s", i-1, i, d, gap)
+		if d := starts[i].Sub(starts[i-1]); d < gap-tolerance {
+			t.Fatalf("pull starts %d and %d are %s apart, want >= %s (tolerance %s)", i-1, i, d, gap, tolerance)
 		}
 	}
 }

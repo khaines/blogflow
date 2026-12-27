@@ -3,6 +3,7 @@ package server
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -185,15 +186,46 @@ func TestClientIP_TrustedProxy_MultipleXFFHeaderLines(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Client sends its own XFF line; the proxy adds a separate line with the
-	// real client address instead of appending to the existing one.
+	tests := []struct {
+		name  string
+		lines []string
+		want  string
+	}{
+		// The proxy adds a line of its own to the one that the client sent.
+		{"right-most untrusted across the lines", []string{"6.6.6.6", "203.0.113.9"}, "203.0.113.9"},
+		{"the walk stops across lines", []string{"6.6.6.6", "unknown"}, "10.0.0.5"},
+		{"trusted last line", []string{"203.0.113.9", "10.0.0.2"}, "203.0.113.9"},
+		{"empty line between two others", []string{"203.0.113.9", "", "10.0.0.2"}, "203.0.113.9"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = "10.0.0.5:1234"
+			for _, line := range tt.lines {
+				req.Header.Add("X-Forwarded-For", line)
+			}
+			if got := resolver.ClientIP(req); got != tt.want {
+				t.Fatalf("ClientIP(XFF=%q) = %q, want %q", tt.lines, got, tt.want)
+			}
+		})
+	}
+}
+
+// The sender chooses how many commas the header holds, so the walk must build no
+// list or joined copy from them; an empty entry costs no allocation. #435
+func TestClientIPDoesNotAllocatePerComma(t *testing.T) {
+	resolver, err := NewClientIPResolver([]string{"10.0.0.0/8"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.RemoteAddr = "10.0.0.5:1234"
-	req.Header.Add("X-Forwarded-For", "6.6.6.6")
-	req.Header.Add("X-Forwarded-For", "203.0.113.9")
-
-	if got := resolver.ClientIP(req); got != "203.0.113.9" {
-		t.Errorf("ClientIP = %q, want %q (must use right-most untrusted across all lines)", got, "203.0.113.9")
+	allocs := func() float64 { return testing.AllocsPerRun(100, func() { resolver.ClientIP(req) }) }
+	without := allocs()
+	req.Header.Add("X-Forwarded-For", strings.Repeat(",", 1024))
+	req.Header.Add("X-Forwarded-For", strings.Repeat(",", 1024))
+	if with := allocs(); with != without {
+		t.Fatalf("allocations with two lines of commas = %v, want %v as without the header", with, without)
 	}
 }
 

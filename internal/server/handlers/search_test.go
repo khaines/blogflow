@@ -243,3 +243,38 @@ func TestSearchHandler_PageOverflowExposesLastPage(t *testing.T) {
 		t.Errorf("overflow page should expose a previous link: %s", body)
 	}
 }
+
+// Every answer of the search handler may not be stored, whatever its status. #437
+func TestSearchHandlerCacheControl(t *testing.T) {
+	ready := searchDeps(t, true, sampleCorpus()...)
+	noIndex := searchDeps(t, false, sampleCorpus()...)
+	noTemplate := testDeps(t, nil, nil) // its theme has no search.html
+	terms := ""                         // 33 distinct words, over max_query_terms (32)
+	for i := range 33 {
+		terms += fmt.Sprintf("a%d+", i)
+	}
+	tests := []struct {
+		name   string
+		deps   *handlers.Deps
+		target string
+		status int
+	}{
+		{"landing form", ready, "/search", http.StatusOK},
+		{"result", ready, "/search?q=overlay", http.StatusOK},
+		{"over length", ready, "/search?q=" + strings.Repeat("x", 200), http.StatusBadRequest},
+		{"too many terms", ready, "/search?q=" + terms, http.StatusBadRequest},
+		{"no index", noIndex, "/search?q=go", http.StatusServiceUnavailable},
+		{"render failure", noTemplate, "/search?q=go", http.StatusInternalServerError},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := doSearch(t, tt.deps, tt.target)
+			if rec.Code != tt.status {
+				t.Fatalf("status = %d, want %d", rec.Code, tt.status)
+			}
+			if got := rec.Header().Get("Cache-Control"); got != "private, no-store" {
+				t.Errorf("Cache-Control = %q, want %q", got, "private, no-store")
+			}
+		})
+	}
+}
