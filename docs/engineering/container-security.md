@@ -263,8 +263,9 @@ that is not a prerelease.
   including those without a fix and those that were accepted. A failed report does not stop the run.
 - **After a red scan:** the image stays in the registry without a tag, and anyone who knows its digest
   can pull it. Use digests from green runs only.
-- **Pull requests:** CI applies the same rules for what blocks to the image that it builds, but only for
-  `linux/amd64`, and pushes nothing. The `linux/arm64` image is first scanned in Publish.
+- **Pull requests:** CI applies the same rules for what blocks to the `linux/amd64` image that it builds,
+  and pushes nothing. It also builds the `linux/arm64` image to check its binary, but does not scan it:
+  `linux/arm64` is first scanned in Publish, before any tag is set.
 
 ### Provenance, signatures and SBOM
 

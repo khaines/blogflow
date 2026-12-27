@@ -172,6 +172,7 @@ make docker       # Build container image
 make smoke-test   # Container smoke tests (health, feeds, metrics)
 make e2e          # Docker Compose end-to-end suite
 make k8s-lint     # Validate K8s manifests and Helm chart with kubeconform
+make helm-test    # Chart rules, and the same settings in examples, Compose and Azure
 make run          # Build and run locally (dev mode)
 make dev          # Build and run with local content
 make clean        # Remove build artifacts
