@@ -2056,7 +2056,7 @@ and `/readyz/content` stays green throughout, which is why the alert exists.
 |----------|-------|
 | `size` | the file is over the file cap, or its body is over the 10 MiB render cap, or the file grew past the cap while it was being read |
 | `read` | an I/O error, or a link that BlogFlow cannot follow |
-| `parse` | front matter that is not valid YAML, is over 64 KiB, is missing its closing `---`, gives a field a value of the wrong kind, or names a `slug`, `template` or `image` that is refused; or a post with no `date` |
+| `parse` | front matter that is not valid YAML, is over 64 KiB, has [too many keys, a YAML alias or a `%TAG` directive](content-authoring.md#front-matter-schema), is missing its closing `---`, gives a field a value of the wrong kind, or names a `slug`, `template` or `image` that is refused; or a post with no `date` |
 | `render` | the Markdown could not be rendered |
 | `slug` | the front matter `slug` is a single dot, or there is no `slug` and the filename cannot be used as a URL |
 
@@ -2379,7 +2379,9 @@ level=ERROR msg="failed to load configuration" error="config validation failed (
 The error names the `site.yaml` setting even if the value came from the environment
 variable, so check both. Raise the value to at least `1s`. You do not need to roll
 back. In `site.yaml`, a number without a unit, including a bare `0`, is refused
-earlier: the error then starts with `parsing site.yaml` and gives the line number.
+earlier: the error then starts with `parsing site.yaml` and gives the line number
+in a file up to 64 KiB.
+In a Kubernetes ConfigMap, line 1 is the first line below `site.yaml: |`.
 Write the value with a unit, such as `5s`.
 
 - **Kubernetes:** with the default rolling update, the new pod crash-loops, the

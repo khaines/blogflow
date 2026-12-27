@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"gopkg.in/yaml.v3"
+	"github.com/khaines/blogflow/internal/yamlsafe"
 )
 
 const (
@@ -73,9 +73,13 @@ func ParseFrontMatter(data []byte) (*FrontMatter, []byte, error) {
 		body = body[2:]
 	}
 
+	doc, err := yamlsafe.Parse(fmData)
+	if err != nil {
+		return nil, nil, describeRefusal(doc, err)
+	}
 	var fm FrontMatter
-	if err := guardYAML(func() error { return yaml.Unmarshal(fmData, &fm) }); err != nil {
-		return nil, nil, describeYAMLError(fmData)
+	if err := yamlsafe.Guard(func() error { return doc.Decode(&fm) }); err != nil {
+		return nil, nil, describeYAMLError(doc)
 	}
 
 	// The image is emitted literally by the template (no Markdown rendering),

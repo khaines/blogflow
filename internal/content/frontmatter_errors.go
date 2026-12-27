@@ -3,10 +3,9 @@ package content
 import (
 	"errors"
 	"fmt"
-	"regexp"
-	"strconv"
 	"strings"
 
+	"github.com/khaines/blogflow/internal/yamlsafe"
 	"gopkg.in/yaml.v3"
 )
 
@@ -29,47 +28,56 @@ var fieldRules = map[string]string{
 	"draft": "must be true or false, without quotes",
 }
 
-var errYAMLPanic = errors.New("yaml.v3 panicked")
-
-// guardYAML runs one yaml.v3 call and turns a panic into an error: yaml.v3 panics
-// on some input, such as a key that is itself a list or a mapping, next to "<<",
-// and one file must not end the process. The recovered value can hold file text, so it is dropped.
-func guardYAML(decode func() error) (err error) {
-	defer func() {
-		if recover() != nil {
-			err = errYAMLPanic
-		}
-	}()
-	return decode()
-}
-
 // maxFieldProblems bounds the log line: a 64 KiB block can hold thousands.
 const maxFieldProblems = 5
 
-// describeYAMLError explains why the front matter block could not be decoded. It
-// only explains: yaml.Unmarshal into FrontMatter has already refused the block.
-func describeYAMLError(fmData []byte) error {
-	var doc yaml.Node
-	if err := guardYAML(func() error { return yaml.Unmarshal(fmData, &doc) }); err != nil {
-		return describeSyntaxError(err)
+// describeRefusal explains why yamlsafe.Parse refused the block. doc is set only
+// for a block over the budget.
+func describeRefusal(doc *yaml.Node, err error) error {
+	var alias *yamlsafe.AliasError
+	switch {
+	case errors.As(err, &alias):
+		// A node line counts from the block, which starts on line 2 of the file.
+		return fmt.Errorf("front matter: line %d: YAML aliases (*name) are not allowed: write the value out in full", alias.Line+1)
+	case errors.Is(err, yamlsafe.ErrTagDirective):
+		return errors.New("front matter: a %TAG directive is not allowed: remove it")
+	case errors.Is(err, yamlsafe.ErrTooCostly):
+		// Keys used twice are still named. No value of such a block is decoded.
+		if problems := rootProblems(doc, false); len(problems) > 0 {
+			return joinProblems(problems)
+		}
+		return errors.New("front matter: too many keys, or one key too many times: keep only the fields that you need")
 	}
+	return describeSyntaxError(err)
+}
 
-	var problems []string
+// describeYAMLError explains why the parsed block could not be decoded. It only
+// explains: the decode into FrontMatter has already refused the block.
+func describeYAMLError(doc *yaml.Node) error {
+	if problems := rootProblems(doc, true); len(problems) > 0 {
+		return joinProblems(problems)
+	}
+	return errors.New("front matter: cannot be read: write one field per line, such as title: My post")
+}
+
+func rootProblems(doc *yaml.Node, decodeValues bool) []string {
 	if len(doc.Content) == 1 && doc.Content[0].Kind == yaml.MappingNode {
-		problems = fieldProblems(doc.Content[0].Content)
+		return fieldProblems(doc.Content[0].Content, decodeValues)
 	}
-	if len(problems) == 0 {
-		return errors.New("front matter: cannot be read: write one field per line, such as title: My post")
-	}
+	return nil
+}
+
+func joinProblems(problems []string) error {
 	if more := len(problems) - maxFieldProblems; more > 0 {
 		problems = append(problems[:maxFieldProblems], fmt.Sprintf("and %d more", more))
 	}
 	return errors.New("front matter: " + strings.Join(problems, "; "))
 }
 
-// fieldProblems reports, in the order of the file, the keys used twice and the
-// fields whose value cannot be decoded. pairs is the content of a mapping node.
-func fieldProblems(pairs []*yaml.Node) []string {
+// fieldProblems reports, in the order of the file, the keys used twice and, with
+// decodeValues, the fields whose value cannot be decoded. pairs is the content of
+// a mapping node.
+func fieldProblems(pairs []*yaml.Node, decodeValues bool) []string {
 	type key struct {
 		kind  yaml.Kind
 		value string
@@ -80,7 +88,6 @@ func fieldProblems(pairs []*yaml.Node) []string {
 		k := pairs[i]
 		// A node line counts from the block, which starts on line 2 of the file.
 		line := k.Line + 1
-		// The value of an alias key is the anchor's name, which is file text.
 		var rule string
 		var known bool
 		if k.Kind == yaml.ScalarNode {
@@ -96,44 +103,28 @@ func fieldProblems(pairs []*yaml.Node) []string {
 			continue
 		}
 		firstLine[id] = line
-		if !known {
+		if !known || !decodeValues {
 			continue
 		}
 		// Each field is decoded once, alone, into the type the struct gives it.
 		var fm FrontMatter
 		one := yaml.Node{Kind: yaml.MappingNode, Content: pairs[i : i+2]}
-		if guardYAML(func() error { return one.Decode(&fm) }) != nil {
+		if yamlsafe.Guard(func() error { return one.Decode(&fm) }) != nil {
 			problems = append(problems, fmt.Sprintf("line %d: %s %s", line, k.Value, rule))
 		}
 	}
 	return problems
 }
 
-var yamlLine = regexp.MustCompile(`^yaml: line (\d+): `)
-
 // describeSyntaxError restates an error of the yaml parser. Only the line number
 // is taken from it.
 func describeSyntaxError(err error) error {
-	msg := err.Error()
-	if strings.HasPrefix(msg, "yaml: unknown anchor") {
+	if strings.HasPrefix(err.Error(), "yaml: unknown anchor") {
 		return errors.New("front matter: a value starts with *, which YAML reads as a reference to an anchor that does not exist: put quotes around the value")
 	}
-	if m := yamlLine.FindStringSubmatch(msg); m != nil {
-		if line, convErr := strconv.Atoi(m[1]); convErr == nil {
-			line++ // the block starts on line 2 of the file
-			// yaml.v3 counts the lines of its parser errors (parserc.go) from 0.
-			// The one text left out, about <stream-start>: no input can cause it.
-			switch msg[len(m[0]):] {
-			case "did not find expected key", "did not find expected node content",
-				"did not find expected '-' indicator",
-				"did not find expected ',' or ']'", "did not find expected ',' or '}'",
-				"did not find expected <document start>", "found undefined tag handle",
-				"found duplicate %YAML directive", "found duplicate %TAG directive",
-				"found incompatible YAML document":
-				line++
-			}
-			return fmt.Errorf("front matter: not valid YAML near line %d (the cause can be above or below it): look for a missing quote or bracket, wrong indentation, a tab, or a value that needs quotes because it contains a colon followed by a space", line)
-		}
+	if line, ok := yamlsafe.SyntaxLine(err); ok {
+		line++ // the block starts on line 2 of the file
+		return fmt.Errorf("front matter: not valid YAML near line %d (the cause can be above or below it): look for a missing quote or bracket, wrong indentation, a tab, or a value that needs quotes because it contains a colon followed by a space", line)
 	}
 	return errors.New("front matter: not valid YAML: look in line 2 first for a missing quote or bracket, a tab, or a value that needs quotes because it contains a colon followed by a space; if line 2 is correct, save the file as UTF-8 without control characters")
 }

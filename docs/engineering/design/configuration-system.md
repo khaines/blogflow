@@ -644,7 +644,7 @@ If any pattern is detected, config loading fails with a `SecretInYAMLError` dire
 | # | Scenario | Input / Condition | Expected Behaviour |
 |---|----------|-------------------|--------------------|
 | 1 | Invalid YAML syntax | Malformed YAML (missing colon) | Return parse error with line number |
-| 2 | Unknown YAML field | `site.yaml` contains `servr: ...` (typo) | Return error: "unknown field `servr`" (strict unmarshalling) |
+| 2 | Unknown YAML field | `site.yaml` contains `servr: ...` (typo) | Return an error that names the line and the section, not the key (in a file up to 64 KiB) (strict unmarshalling) |
 | 3 | Invalid port number | `server.port: -1` | Return `FieldError{Field: "server.port", Message: "must be between 1 and 65535"}` |
 | 4 | Port out of range | `server.port: 70000` | Return `FieldError{Field: "server.port"}` |
 | 5 | Missing required field | `site.yaml` with no `site.title` and no default | Return `FieldError{Field: "site.title", Message: "required"}` |
@@ -681,6 +681,7 @@ If any pattern is detected, config loading fails with a `SecretInYAMLError` dire
 | 36 | Webhook settings changed on reload | `site.yaml` changes `sync.strategy` or, with the webhook strategy running, any value under `sync.webhook` (path, allowed_events, allowed_ips, branch_filter, rate_limit, max_body_size) | Reload succeeds and Get() returns the new values, but the running webhook handler keeps the ones it was built from. One WARN per changed value, once until the value changes again, and again after a value returns to the running one and changes away again: `sync.strategy change ignored until restart`, `sync.webhook.allowed_ips change ignored until restart` with no fields, and the twins for the other keys with `running_webhook_…` and `config_webhook_…`. The webhook rows appear only while both the running and the reloaded strategy are webhook; a reloaded configuration that names another strategy gives only the sync.strategy line, and the old webhook settings stay in force. Another spelling of the same address list, another order of the same events, a repeated event and `max_body_size: 0` against 1048576 do not warn |
 | 37 | Secret file rotated while running | `BLOGFLOW_WEBHOOK_SECRET_FILE` names a file whose contents were replaced | Reload succeeds and Get() returns the new secret, but the running handler keeps the old one: deliveries signed with the old secret are still `200` and deliveries signed with the new one are `401` until the process restarts. One WARN: `sync.webhook.secret change ignored until restart`, with no value, length or digest. A file that is missing, unreadable or shorter than 32 bytes after trimming fails the whole reload (`config reload failed`), the running configuration and secret stay, and no drift row fires |
 | 38 | Webhook allowlist variable without an address | `sync.strategy: webhook` and `BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS=` (or only commas and spaces) | Refused: startup exits 1, and a reload keeps the running configuration |
+| 39 | Costly or unsafe structure | A key that is a list or a mapping, an alias, or too many keys | Return an error, exit code 1; a reload keeps the running configuration |
 
 ### 3.3 Integration Test Boundaries
 
@@ -799,10 +800,11 @@ The config system does not handle authentication or authorization. It is an inte
 |-------|-------|---------------|-----------------|
 | 1 | File size limit | `len(bytes) ≤ 1 MB` before parsing | Resource exhaustion via large config |
 | 2 | Secret pattern scan | Regex scan of raw bytes before parsing | Accidental secret commit to config repo |
-| 3 | Strict unmarshalling | `yaml.Decoder.KnownFields(true)` | Typosquatting, unexpected field injection |
-| 4 | Struct tag validation | `validate:"required,min=1,max=65535"` etc. | Out-of-range values, missing required fields |
-| 5 | Semantic validation | Custom rules (e.g., `server.ops_port ≠ server.port`, `search.max_query_length ≥ search.min_query_length`) | Logically inconsistent configurations |
-| 6 | Repository transport and credential rule | `ValidateRepoURL` → `CheckRepoURLCredentials` over go-git's own `transport.NewEndpoint` | A git token or a URL credential sent over an unencrypted transport, and a URL that would silently be read as a local path |
+| 3 | Structure check on the parsed tree | `yamlsafe.Parse`: no alias, no `%TAG` directive, a budget on pairs of keys | Resource exhaustion while decoding |
+| 4 | Strict unmarshalling | `yaml.Decoder.KnownFields(true)` | Typosquatting, unexpected field injection |
+| 5 | Struct tag validation | `validate:"required,min=1,max=65535"` etc. | Out-of-range values, missing required fields |
+| 6 | Semantic validation | Custom rules (e.g., `server.ops_port ≠ server.port`, `search.max_query_length ≥ search.min_query_length`) | Logically inconsistent configurations |
+| 7 | Repository transport and credential rule | `ValidateRepoURL` → `CheckRepoURLCredentials` over go-git's own `transport.NewEndpoint` | A git token or a URL credential sent over an unencrypted transport, and a URL that would silently be read as a local path |
 
 **Repository URL guarantee.** `sync.repo`, `BLOGFLOW_SYNC_REPO` and
 `--content-repo` are governed by one decision (`CheckRepoURLCredentials`), used by
@@ -884,7 +886,7 @@ is what fails. No special case exists for it.
 
 **Config isolation from content/theme repos**: The most critical security property of the config system is that it reads ONLY from the config and defaults layers. A compromised content or theme repository cannot inject a `site.yaml` that changes the server port, disables webhook signature verification, or alters sync behavior. This is enforced architecturally — `NewLoader` constructs a 2-layer overlay, not a 4-layer overlay.
 
-**YAML anchor/alias rejection**: Config files containing YAML anchors (`&`) or aliases (`*`) are rejected during the pre-validation scan. The scan tokenizes raw YAML bytes and flags `&` and `*` only when they appear as the first non-whitespace character of a bare (unquoted) YAML scalar value. Characters inside single- or double-quoted strings (e.g., `branch_filter: "feature/*"`) are not rejected. Legitimate BlogFlow config files have no reason to use YAML anchors. This eliminates billion-laughs/alias expansion attacks entirely. The 1 MB file size limit provides an additional safeguard against oversized payloads.
+**YAML anchor/alias rejection**: Aliases (`*name`) in config files are refused: by the pre-validation scan of the raw bytes, and then by the check of the parsed tree, which sees the forms that the scan misses. The scan also refuses most anchors (`&name`); characters inside quoted strings (e.g., `branch_filter: "feature/*"`) are not rejected. The 1 MB file size limit and a budget on pairs of keys bound what is left to decode.
 
 **No template execution in config**: Config values are never passed through `text/template` or `html/template`. The `${BLOGFLOW_WEBHOOK_SECRET}` syntax in YAML is **not** variable interpolation — it is detected as a secret pattern and rejected. Env var values are applied programmatically, not via string substitution.
 
@@ -946,8 +948,8 @@ graph LR
 | **S**poofing | ❌ | Config system has no identity/auth — not applicable | N/A |
 | **T**ampering | ✅ | Attacker modifies `site.yaml` to change server behavior (e.g., disable webhook signature verification, change port to expose an unmonitored port) | Config volume mounted read-only in production; git-backed config with PR review; validation rejects dangerous combinations; env var overrides for critical settings |
 | **R**epudiation | ✅ | Config change goes unnoticed — operator denies responsibility | Config loaded from git-tracked file (audit trail); reload events logged with source and diff summary; metrics track reload count |
-| **I**nformation Disclosure | ✅ | Secrets accidentally committed to `site.yaml` and pushed to git | Secret pattern detection rejects config at load time; `WebhookConfig.Secret` uses `yaml:"-"` tag (never read from YAML); secret fields excluded from config dump/log output |
-| **D**enial of Service | ✅ | YAML bomb (alias expansion) or oversized config file exhausts memory/CPU | 1 MB file size limit enforced before parsing; strict unmarshalling bounds field count; YAML anchors (`&`) and aliases (`*`) rejected during pre-validation scan — eliminates alias expansion attacks entirely |
+| **I**nformation Disclosure | ✅ | Secrets accidentally committed to `site.yaml` and pushed to git | Secret pattern detection rejects config at load time; `WebhookConfig.Secret` uses `yaml:"-"` tag (never read from YAML); secret fields excluded from config dump/log output; a parse error for `site.yaml` holds no value from the file |
+| **D**enial of Service | ✅ | YAML bomb (alias expansion) or oversized config file exhausts memory/CPU | 1 MB file size limit enforced before parsing; aliases and `%TAG` directives refused; a budget on pairs of keys |
 | **E**levation of Privilege | ✅ | Content repo places `site.yaml` in content directory to override operator config | Config reads ONLY from config + defaults layers (2-layer overlay); content and theme layers excluded; architectural enforcement in `NewLoader` |
 
 ### 6.4 Mitigations & Residual Risks
@@ -956,7 +958,7 @@ graph LR
 |--------|-----------|---------------|
 | Config tampering via volume | Read-only volume mount; git-backed config; PR review | **Low** — if K8s RBAC compromised, attacker can remount volume writable. Mitigated by cluster-level controls. |
 | Secret in YAML | Pattern detection; `yaml:"-"` struct tag; load-time rejection | **Low** — patterns may miss novel secret formats. Mitigated by operator education and git pre-commit hooks. |
-| YAML bomb | 1 MB size limit; YAML anchors (`&`) and aliases (`*`) rejected during pre-validation scan | **Negligible** — anchor/alias rejection eliminates the alias expansion attack vector entirely. Size limit prevents oversized payloads. |
+| YAML bomb | 1 MB size limit; aliases and `%TAG` directives refused; a budget on pairs of keys | **Low** — the parse itself runs before the checks on the tree. |
 | Layer shadowing (EoP) | 2-layer overlay (config + defaults only) | **Negligible** — content and theme layers architecturally excluded from config loading path. |
 | Env var injection | Requires container-level access (K8s RBAC) | **Accepted** — if attacker has container access, they have broader capabilities. Config validation still applies to env-overridden values. |
 | Config reload with malicious file | Validation on reload; old config preserved on failure | **Low** — validated config only; invalid config never activates. |
@@ -979,12 +981,11 @@ All log entries include `component="config"` for filtering. Secret values are **
 
 | Log Level | When Used | Example |
 |-----------|-----------|---------|
-| ERROR | Validation failure at startup or reload | `"config validation failed" field="server.port" value=-1 error="must be between 1 and 65535"` |
+| WARN | Validation failure at startup or reload | `"config validation failed" error="config validation failed (1 errors): server.port: must be between 1 and 65535"` |
 | ERROR | Secret detected in YAML file | `"secret pattern detected in config file" field="sync.webhook.secret" pattern="ghp_*" action="load rejected"` |
 | ERROR | Config file exceeds size limit | `"config file exceeds size limit" path="site.yaml" size_bytes=2097152 limit_bytes=1048576` |
 | WARN | Environment variable override applied | `"env var override applied" var="BLOGFLOW_SERVER_PORT" field="server.port" old_value=8080 new_value=9090` |
 | WARN | Empty int, bool or duration env vars ignored, at each load | `"empty env vars ignored" count=1 vars=[BLOGFLOW_SERVER_OPS_PORT] hint="..."` |
-| WARN | Unknown YAML field rejected | `"unknown field in config file" field="servr" line=12` |
 | INFO | Config loaded successfully at startup | `"config loaded" source="/data/config/site.yaml" duration_ms=4 fields_overridden=2` |
 | INFO | Config loaded from embedded defaults | `"config loaded from embedded defaults" source="embed:defaults/config/defaults.yaml"` |
 | INFO | Config reloaded successfully | `"config reloaded" source="/data/config/site.yaml" changed_fields=["site.title","cache.ttl"]` |

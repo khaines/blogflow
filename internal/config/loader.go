@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/khaines/blogflow/internal/envfile"
-	"gopkg.in/yaml.v3"
 )
 
 const maxConfigFileSize = 1 << 20 // 1 MB
@@ -151,10 +150,8 @@ func (l *Loader) Load() (*Config, error) {
 		}
 
 		if len(bytes.TrimSpace(data)) > 0 {
-			dec := yaml.NewDecoder(bytes.NewReader(data))
-			dec.KnownFields(true)
-			if err := dec.Decode(cfg); err != nil {
-				return nil, fmt.Errorf("parsing site.yaml: %w", err)
+			if err := decodeSiteYAML(data, cfg); err != nil {
+				return nil, err
 			}
 		}
 

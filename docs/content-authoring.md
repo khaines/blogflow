@@ -24,6 +24,11 @@ when you need full control.
 
 Every post starts with a YAML front matter block delimited by `---`. BlogFlow
 parses front matter up to **64 KB**.
+BlogFlow also refuses a block with too many keys: more than about 1,400 in one
+mapping, or about 170 copies of one short key. Several large mappings count
+together. Normal front matter stays far below this. BlogFlow also refuses a YAML
+alias (`*name`), so write the value out in full, and a `%TAG` directive, so remove
+it.
 
 ```yaml
 ---
@@ -180,7 +185,7 @@ a URL. Every one of those is logged as `skipping file` with a `reason`:
 |----------|-------|-----|
 | `size` | file over the file cap or body over the 10 MiB render cap, or the file grew past the cap while it was being read | shorten the post; split long ones |
 | `read` | an I/O error, or a link that BlogFlow cannot follow | check the link and the content volume, then re-push |
-| `parse` | front matter that is not valid YAML, is over 64 KiB, is missing its closing `---`, gives a field a value of the wrong kind, or names a `slug`, `template` or `image` that is refused; or a post with no `date` | fix the front matter; add `date: YYYY-MM-DD`. The error in the log line says what is wrong and, in most cases, names the field or the line. It does not show the value. |
+| `parse` | front matter that is not valid YAML, is over 64 KiB, has [too many keys, a YAML alias or a `%TAG` directive](#front-matter-schema), is missing its closing `---`, gives a field a value of the wrong kind, or names a `slug`, `template` or `image` that is refused; or a post with no `date` | fix the front matter; add `date: YYYY-MM-DD`. The error in the log line says what is wrong and, in most cases, names the field or the line. It does not show the value. |
 | `render` | the Markdown could not be rendered | simplify that post; the log line carries the error |
 | `slug` | the front matter `slug` is a single dot, or there is no `slug` and the filename cannot be used as a URL (for example `my post.md` or `.md`) | set `slug` to a value such as `my-post`; if there is no `slug`, you can also rename the file |
 
@@ -763,6 +768,6 @@ BlogFlow enforces strict secret hygiene:
   [Repository URL rules](deployment-guide.md#repository-url-rules).
 - **YAML scanning**: BlogFlow scans YAML files for common secret patterns
   (tokens, keys, passwords) and rejects them before parsing.
-- **YAML safety**: Anchor/alias constructs are rejected to prevent
-  billion-laughs denial-of-service attacks.
+- **YAML safety**: aliases (`*name`) are refused in `site.yaml`, and so are most
+  anchors (`&name`), to prevent billion-laughs denial-of-service attacks.
 - **Config file size**: Limited to 1 MB.
