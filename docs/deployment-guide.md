@@ -2711,7 +2711,7 @@ Personal data includes the names and email addresses in the history in `.git`.
    find . -name .git -prune -o -type l -ls
    ```
 
-   These commands show only the links of today. To list every link in the history of the
+   These commands show only what is there today. To list every link in the history of the
    repository, with its target, run this in a full clone:
 
    ```bash
@@ -2734,9 +2734,35 @@ Personal data includes the names and email addresses in the history in `.git`.
    because the link could change while it was being opened, and one that a linked template,
    `.md` file or `static:` homepage led to, because its text could appear on a page.
 
-   What counts is what the target held while the link existed, even if the link or the
-   file is gone now. If you are not sure, treat it as public. Do steps 2 to 4 for
-   everything private that you find, and for `.git`.
+   To list every hidden file that was ever under a directory named `static`, also one that is
+   gone now, run this in the same full clone:
+
+   ```bash
+   git -c core.quotePath=false log --all -m --name-only --no-renames --format= |
+     grep -E '(^"?|/)static/(.*/)?\.' | sort -u
+   ```
+
+   No output means no such file in the commits of this clone. If you gave BlogFlow a directory
+   that has another name in the repository as its `static/`, search for that name too. A hidden
+   file that a link led to can be outside `static/`: check the targets from the list of links.
+
+   Look at every version of each file that can hold something private, not only the last one.
+   The path starts at the top of the repository:
+
+   ```bash
+   git log --all --full-history -m -p -- ':/static/.env'
+   ```
+
+   A hidden file was public if it was in the `static/` directory that v0.5.0 or older served
+   while it ran, for example because it was on the branch that BlogFlow pulled. If it was only
+   ever on branches that none of your BlogFlow sites used, test sites included, BlogFlow did not
+   publish it, unless a link led to `.git`, which can hold other branches too. But everyone who
+   can read the repository can read the file. So in a public repository, do steps 3 and 4 for it
+   in any case.
+
+   For a link, what counts is what the target held while the link existed. For both, it does not
+   matter that the link or the file is gone now. If you are not sure, treat it as public. Do
+   steps 2 to 4 for everything private that was public, and for `.git` if a link led to it.
 2. Handle each result. More than one row can apply:
 
    | Found | What to do |
