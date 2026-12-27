@@ -126,9 +126,6 @@ site:
 
 sync:
   strategy: "watch"
-
-cache:
-  enabled: false          # disable cache during development
 ```
 
 ### Volume strategy
@@ -209,8 +206,7 @@ The example manifests (Deployment, Service, ConfigMap, Namespace) are in
    limits, the other probes and the other volumes. In `readinessProbe`, change the path to
    `/readyz?strict=true`, so that a pod without posts gets no visitors.
 3. In `configmap.yaml`, replace the whole `site.yaml` with the one under
-   [Config](#config-siteyaml-1). BlogFlow does not start with the `theme.path` of the
-   example.
+   [Config](#config-siteyaml-1).
 4. Apply your copy:
 
    ```bash
@@ -427,10 +423,6 @@ server:
 
 sync:
   strategy: "sidecar"
-
-cache:
-  enabled: true
-  ttl: "1h"
 ```
 
 Deploy this as a ConfigMap:
@@ -746,10 +738,6 @@ sync:
     allowed_events:
       - push
     rate_limit: 10            # per client IP per minute: N rejected + N verified deliveries
-
-cache:
-  enabled: true
-  ttl: "5m"
 ```
 
 **Set `sync.branch` and `sync.webhook.branch_filter` to the same branch.** Both are `main` by
@@ -1446,10 +1434,6 @@ sync:
     allowed_events:
       - push
     rate_limit: 10
-
-cache:
-  enabled: true
-  ttl: "5m"
 ```
 
 ### Environment file
@@ -2476,7 +2460,7 @@ Key configuration areas:
 | `sync.strategy` | `watch`, `sidecar`, or `webhook` |
 | `sync.sidecar.*` | git-sync image, repo URL, branch, poll period, resources |
 | `sync.webhook.*` | Webhook path, secret, branch filter, rate limit |
-| `siteConfig` | Full `site.yaml` content (title, base URL, cache, feed, etc.) |
+| `siteConfig` | Full `site.yaml` content (title, base URL, feed, etc.) |
 | `persistence.*` | Volumes for content and theme, from claims that you create (off by default) |
 | `ingress` | Ingress class, TLS, hosts (disabled by default) |
 | `resources` | CPU/memory requests and limits |
@@ -2581,8 +2565,8 @@ before a restart.
 If you also move to the current `examples/k8s/webhook` manifest, check your existing
 ConfigMap first. The v0.5.0 manifest did not pass `--config`, so BlogFlow never read
 that file, and now it does. Raise low timeouts, and remove `theme.path: /data/theme`,
-which the v0.5.0 example contained: BlogFlow does not start with an absolute
-`theme.path`.
+which the v0.5.0 example contained: it has no effect, and BlogFlow 0.6.0 and older do
+not start with it.
 
 **Rolling back to v0.5.0 or older**
 
@@ -3627,7 +3611,10 @@ deployment, change settings in Git, because it can undo a change made by hand:
   `field allow_insecure_repo not found`, `field metrics_public not found`,
   `field ops_host not found` or `field csp not found`. `kubectl rollout undo` does not do this
   for you, because it does not restore ConfigMaps. The environment variables for all four can
-  stay, because those versions ignore them. For v0.5.0, these four keys are the only ones.
+  stay, because those versions ignore them. Of the keys that have an effect, v0.5.0 knows all but
+  these four. Also remove every setting that the log line `settings without effect
+  ignored` names, in `site.yaml` and in the environment: v0.5.0 does not start with some of their
+  values, such as `theme.path: /data/theme`.
   Versions before v0.5.0 also exit on
   other settings and arguments that they do not know, such as `server.ops_port` and
   `search`, and name them in the error. Before you go back that far, start the old version
@@ -3916,7 +3903,6 @@ an empty `BLOGFLOW_SERVER_CSP_*` or `BLOGFLOW_SERVER_OPS_HOST` variable or, with
 | `BLOGFLOW_SERVER_WRITE_TIMEOUT` | HTTP write timeout (Go duration, at least 1s) | `10s` | All patterns |
 | `BLOGFLOW_SERVER_IDLE_TIMEOUT` | HTTP idle timeout (Go duration, at least 1s) | `120s` | All patterns |
 | `BLOGFLOW_SITE_BASE_URL` | Canonical site URL | `http://localhost:8080` | All patterns |
-| `BLOGFLOW_CACHE_ENABLED` | Enable/disable render cache | `true` | All patterns |
 | `BLOGFLOW_SYNC_WEBHOOK_RATE_LIMIT` | Per-IP webhook budgets per minute (rejected and verified, counted separately) | `10` | Webhook patterns (3, 4) |
 | `BLOGFLOW_FEED_TYPE` | Feed format: `atom` or `rss` | `atom` | All patterns |
 | `OTEL_TRACES_EXPORTER` | Enable OTel tracing (set to `otlp`) | *(disabled)* | All patterns |

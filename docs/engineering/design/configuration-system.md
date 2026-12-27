@@ -11,7 +11,7 @@
 
 ### 1.1 What This Component Is
 
-The Configuration System (`internal/config`) is BlogFlow's centralized settings loader and validator. It reads site configuration from YAML files through the overlay filesystem's config and defaults layers, merges in environment variable overrides, validates the result, and exposes a typed, immutable `Config` struct to every other subsystem. It is the second component in the dependency chain — built on top of the overlay FS and consumed by the theme engine, content pipeline, HTTP server, and git-sync strategies.
+The Configuration System (`internal/config`) is BlogFlow's centralized settings loader and validator. It reads site configuration from YAML files through the overlay filesystem's config and defaults layers, merges in environment variable overrides, validates the result, and exposes a typed, immutable `Config` struct to every other subsystem. It is the second component in the dependency chain — built on top of the overlay FS and consumed by the content pipeline, HTTP server, and git-sync strategies.
 
 ### 1.2 Functionality It Provides
 
@@ -26,7 +26,7 @@ The Configuration System (`internal/config`) is BlogFlow's centralized settings 
 
 ### 1.3 Why It Is Important
 
-Every BlogFlow subsystem needs configuration — the HTTP server needs a port, the content pipeline needs directory paths, the theme engine needs a theme name, and the webhook handler needs rate limits and secrets. Without a centralized, validated configuration system, each subsystem would independently parse files and env vars, leading to inconsistent behavior, duplicated validation, and security blind spots. The configuration system provides a single source of truth that is validated once at startup and shared safely across goroutines.
+Every BlogFlow subsystem needs configuration — the HTTP server needs a port, the content pipeline needs directory paths, and the webhook handler needs rate limits and secrets. Without a centralized, validated configuration system, each subsystem would independently parse files and env vars, leading to inconsistent behavior, duplicated validation, and security blind spots. The configuration system provides a single source of truth that is validated once at startup and shared safely across goroutines.
 
 ### 1.4 Requirements Traceability
 
@@ -53,7 +53,6 @@ graph TB
     subgraph "BlogFlow Engine"
         direction TB
         Server["HTTP Server<br/>(internal/server)"]
-        Theme["Theme Engine<br/>(internal/theme)"]
         Content["Content Pipeline<br/>(internal/content)"]
         GitOps["Git Ops<br/>(internal/gitops)"]
         Config["<strong>Config System</strong><br/>(internal/config)"]
@@ -67,7 +66,6 @@ graph TB
     end
 
     Server --> Config
-    Theme --> Config
     Content --> Config
     GitOps --> Config
 
@@ -134,7 +132,7 @@ sequenceDiagram
     Cfg->>Cfg: ApplyEnvOverrides(Config struct)
     Cfg->>Cfg: Validate(Config struct)
     Cfg-->>Main: *Config, nil
-    Main->>Main: Pass Config to server, theme, content, gitops
+    Main->>Main: Pass Config to server, content, gitops
 ```
 
 #### Merge Strategy
@@ -210,7 +208,7 @@ type Config struct {
     Content ContentConfig `yaml:"content" validate:"required"`
     Theme   ThemeConfig   `yaml:"theme"   validate:"required"`
     Server  ServerConfig  `yaml:"server"  validate:"required"`
-    Cache   CacheConfig   `yaml:"cache"   validate:"required"`
+    Cache   retired       `yaml:"cache"`
     Sync    SyncConfig    `yaml:"sync"    validate:"required"`
     Feed    FeedConfig    `yaml:"feed"    validate:"required"`
 }
@@ -231,15 +229,15 @@ type AuthorConfig struct {
 type ContentConfig struct {
     PostsDir      string `yaml:"posts_dir"       validate:"required,relpath"`
     PagesDir      string `yaml:"pages_dir"       validate:"required,relpath"`
-    MediaDir      string `yaml:"media_dir"       validate:"required,relpath"`
+    MediaDir      retired `yaml:"media_dir"`
     PostsPerPage  int    `yaml:"posts_per_page"  validate:"required,min=1,max=100"`
     DateFormat    string `yaml:"date_format"     validate:"required"`
     SummaryLength int    `yaml:"summary_length"  validate:"required,min=50,max=1000"`
 }
 
 type ThemeConfig struct {
-    Name string `yaml:"name" validate:"required,min=1,max=100"`
-    Path string `yaml:"path" validate:"omitempty,relpath"` // empty = use embedded defaults
+    Name retired `yaml:"name"`
+    Path retired `yaml:"path"`
 }
 
 type ServerConfig struct {
@@ -262,12 +260,6 @@ type CSPConfig struct {
     ImgSrc   []string `yaml:"img_src"`   // default ["'self'", "https:", "data:"]
     FontSrc  []string `yaml:"font_src"`  // default ["'self'", "https:"]
     StyleSrc []string `yaml:"style_src"` // default ["'self'"]
-}
-
-type CacheConfig struct {
-    Enabled    bool          `yaml:"enabled"`
-    TTL        time.Duration `yaml:"ttl"          validate:"min=1s,max=24h"`
-    MaxEntries int           `yaml:"max_entries"  validate:"min=0,max=100000"`
 }
 
 type SyncConfig struct {
@@ -317,7 +309,9 @@ type FeedConfig struct {
 
 > **Logging redaction**: `Config`, `SyncConfig` and `WebhookConfig` implement `slog.LogValuer`. Logged as the value of a `slog` attribute, they show a webhook secret and a repository URL as `[REDACTED]`. `fmt`, `encoding/json`, and a value inside a slice, a map or another struct are not covered (`Config` masks its own `Sync`).
 
-> **Path validation**: Directory path fields (`PostsDir`, `PagesDir`, `MediaDir`) and `ThemeConfig.Path` use a custom `relpath` validator that rejects absolute paths (no leading `/`) and paths containing `..` components. The overlay FS provides ultimate containment, but schema-level validation provides defense in depth.
+> **Path validation**: Directory path fields (`PostsDir`, `PagesDir`) use a custom `relpath` validator that rejects absolute paths (no leading `/`) and paths containing `..` components. The overlay FS provides ultimate containment, but schema-level validation provides defense in depth.
+
+A retired key of `site.yaml` has the type `retired`: it is accepted with any value, and `Load` names it in the WARN `settings without effect ignored`, unless the value is null. A feature that is built later gets a new key with its own validation, because files in use still hold the retired one.
 
 #### YAML Schema — `site.yaml`
 
@@ -334,25 +328,15 @@ site:
 content:
   posts_dir: "posts"
   pages_dir: "pages"
-  media_dir: "media"
   posts_per_page: 10
   date_format: "January 2, 2006"
   summary_length: 200
-
-theme:
-  name: "default"
-  path: ""  # empty = use embedded defaults
 
 server:
   port: 8080
   read_timeout: "5s"
   write_timeout: "10s"
   idle_timeout: "120s"
-
-cache:
-  enabled: true
-  ttl: "1h"
-  max_entries: 1000
 
 sync:
   strategy: "watch"  # "webhook" | "sidecar" | "watch"
@@ -392,25 +376,15 @@ site:
 content:
   posts_dir: "posts"
   pages_dir: "pages"
-  media_dir: "media"
   posts_per_page: 10
   date_format: "January 2, 2006"
   summary_length: 200
-
-theme:
-  name: "default"
-  path: ""
 
 server:
   port: 8080
   read_timeout: "5s"
   write_timeout: "10s"
   idle_timeout: "120s"
-
-cache:
-  enabled: true
-  ttl: "1h"
-  max_entries: 1000
 
 sync:
   strategy: "watch"
@@ -539,7 +513,6 @@ Environment variables use a `BLOGFLOW_` prefix with underscore-separated paths f
 | `server.ops_host` (restart-scoped) | `BLOGFLOW_SERVER_OPS_HOST` | `BLOGFLOW_SERVER_OPS_HOST=127.0.0.1` |
 | `server.metrics_public` | `BLOGFLOW_SERVER_METRICS_PUBLIC` | `BLOGFLOW_SERVER_METRICS_PUBLIC=true` |
 | `server.metrics_port` (deprecated alias) | `BLOGFLOW_SERVER_METRICS_PORT` | `BLOGFLOW_SERVER_METRICS_PORT=9091` |
-| `cache.enabled` | `BLOGFLOW_CACHE_ENABLED` | `BLOGFLOW_CACHE_ENABLED=false` |
 | `sync.strategy` (startup-scoped) | `BLOGFLOW_SYNC_STRATEGY` | `BLOGFLOW_SYNC_STRATEGY=webhook` |
 | `sync.repo` (restart-scoped) | `BLOGFLOW_SYNC_REPO` | `BLOGFLOW_SYNC_REPO="git@github.com:org/content.git"` |
 | `sync.allow_insecure_repo` (restart-scoped) | `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO` | `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO=true` |
@@ -637,7 +610,7 @@ If any pattern is detected, config loading fails with a `SecretInYAMLError` dire
 | 5 | Env var overrides defaults | No `site.yaml` on disk, env has `BLOGFLOW_SITE_TITLE="Custom"` | `Load(ctx)` | `Config.Site.Title == "Custom"` |
 | 6 | Secret loaded from env | `BLOGFLOW_WEBHOOK_SECRET=whsec_abc` | `Load(ctx)` | `Config.Sync.Webhook.Secret == "whsec_abc"` |
 | 7 | Duration parsing | YAML has `read_timeout: "5s"` | `Load(ctx)` | `Config.Server.ReadTimeout == 5 * time.Second` |
-| 8 | Bool parsing from env | `BLOGFLOW_CACHE_ENABLED=false` | `Load(ctx)` | `Config.Cache.Enabled == false` |
+| 8 | Bool parsing from env | `BLOGFLOW_SYNC_ALLOW_INSECURE_REPO=true` | `Load(ctx)` | `Config.Sync.AllowInsecureRepo == true` |
 | 9 | Config reload success | Valid `site.yaml` changes on disk | `Reload(ctx)` | Returns new Config; subscribers notified |
 | 10 | Subscriber notification | Subscriber registered via `OnChange` | Successful `Reload(ctx)` | Subscriber callback invoked with new Config |
 | 11 | Get returns current config | Config loaded successfully | `Get()` | Returns same Config pointer loaded earlier |
@@ -660,7 +633,7 @@ If any pattern is detected, config loading fails with a `SecretInYAMLError` dire
 | 11 | Config file too large | `site.yaml` is 2 MB | Return error: "config file exceeds 1 MB limit" |
 | 12 | Config file is directory | Path resolves to a directory, not a file | Return error: "site.yaml is a directory" |
 | 13 | Invalid duration string | `read_timeout: "five seconds"` | Return parse error for duration field |
-| 14 | Negative duration | `ttl: "-1h"` | Return `FieldError{Field: "cache.ttl"}` |
+| 14 | Negative duration | `read_timeout: "-1s"` | Return `FieldError{Field: "server.read_timeout"}` |
 | 15 | Reload with invalid config | `site.yaml` changes to invalid content | `Reload` returns error; previous config remains active |
 | 16 | Reload with missing file | `site.yaml` deleted from disk | Falls back to embedded defaults; reload succeeds |
 | 17 | Invalid sync strategy | `strategy: "daemon"` | Return `FieldError{Field: "sync.strategy", Message: "must be one of: watch, webhook, sidecar, poll"}` |
@@ -920,7 +893,6 @@ graph LR
     end
     subgraph "Consumers — Internal"
         Server["HTTP Server"]
-        Theme["Theme Engine"]
         Content["Content Pipeline"]
         GitOps["Git Ops"]
     end
@@ -931,7 +903,6 @@ graph LR
     ThemeDir -.->|BLOCKED| CfgSys
     ContentDir -.->|BLOCKED| CfgSys
     CfgSys -->|validated *Config| Server
-    CfgSys -->|validated *Config| Theme
     CfgSys -->|validated *Config| Content
     CfgSys -->|validated *Config| GitOps
 ```
@@ -941,7 +912,7 @@ graph LR
 | Threat Actor | Attack Surface | Motivation |
 |-------------|----------------|------------|
 | Compromised content repo | Config layer namespace (blocked by isolation) | Override server settings, disable security features |
-| Compromised theme repo | Config layer namespace (blocked by isolation) | Alter cache TTL, change sync strategy |
+| Compromised theme repo | Config layer namespace (blocked by isolation) | Change sync strategy |
 | Malicious config author | `site.yaml` file content | Inject secrets into version-controlled file, misconfigure server |
 | Environment variable injection | Process environment | Override config with malicious values (requires container access) |
 | YAML bomb (DoS) | `site.yaml` file size and structure | Exhaust memory during YAML parsing |
@@ -992,9 +963,10 @@ All log entries include `component="config"` for filtering. Secret values are **
 | ERROR | Config file exceeds size limit | `"config file exceeds size limit" path="site.yaml" size_bytes=2097152 limit_bytes=1048576` |
 | WARN | Environment variable override applied | `"env var override applied" var="BLOGFLOW_SERVER_PORT" field="server.port" old_value=8080 new_value=9090` |
 | WARN | Empty int, bool or duration env vars ignored, at each load | `"empty env vars ignored" count=1 vars=[BLOGFLOW_SERVER_OPS_PORT] hint="..."` |
+| WARN | Retired settings found, at each load | `"settings without effect ignored" count=1 settings=[theme.path] hint="..."` |
 | INFO | Config loaded successfully at startup | `"config loaded" source="/data/config/site.yaml" duration_ms=4 fields_overridden=2` |
 | INFO | Config loaded from embedded defaults | `"config loaded from embedded defaults" source="embed:defaults/config/defaults.yaml"` |
-| INFO | Config reloaded successfully | `"config reloaded" source="/data/config/site.yaml" changed_fields=["site.title","cache.ttl"]` |
+| INFO | Config reloaded successfully | `"config reloaded" source="/data/config/site.yaml" changed_fields=["site.title"]` |
 | INFO | Server timeouts bound by the listeners, once per process | `"server timeouts effective" read_timeout=5s write_timeout=10s idle_timeout=2m0s minimum=1s` |
 | WARN | A reload changed a timeout the running listeners cannot adopt | `"server.read_timeout change ignored until restart — server timeouts are fixed at startup" running_read_timeout=5s config_read_timeout=40s` |
 | INFO | Reload failed, keeping previous config | `"config reload failed, keeping previous config" error="validation failed: 1 error"` |
@@ -1052,7 +1024,7 @@ The config system is a library component that ships as part of the BlogFlow bina
 2. **Phase 2 — Loader**: Implement `NewLoader`, `Load()`, `Get()` with 2-layer overlay FS integration. Binary works with zero external config.
 3. **Phase 3 — Env overrides**: Implement `BLOGFLOW_*` env var scanning and override logic. Secret-only variables supported.
 4. **Phase 4 — Reload**: Implement `Reload()`, `OnChange()`, and integration with fsnotify watcher.
-5. **Phase 5 — Integration**: Wire config into server, theme engine, content pipeline, and gitops. Each integration is a separate PR.
+5. **Phase 5 — Integration**: Wire config into server, content pipeline, and gitops. Each integration is a separate PR.
 
 ### 8.2 Rollback Plan
 
@@ -1076,7 +1048,7 @@ The config system is a library component that ships as part of the BlogFlow bina
 ```mermaid
 graph LR
     OFS["Overlay FS<br/>(must exist first)"] --> CFG["<strong>Config System</strong><br/>(this component)"]
-    CFG --> Theme["Theme Engine"]
+    OFS --> Theme["Theme Engine"]
     CFG --> Content["Content Pipeline"]
     CFG --> Server["HTTP Server"]
     CFG --> GitOps["Git Ops"]
@@ -1087,8 +1059,8 @@ graph LR
 **Deployment order:**
 1. **Overlay FS** — must be implemented first (see [overlay-filesystem.md](overlay-filesystem.md))
 2. **Config System** ← this component
-3. **Theme engine** — depends on config for theme name/path
-4. **Content pipeline** — depends on config for directory paths, pagination, date format
+3. **Theme engine** — takes its directory from `--theme`, not from config
+4. **Content pipeline** — depends on config for directory paths, pagination
 5. **Git ops** — depends on config for sync strategy, webhook settings
 6. **HTTP server** — depends on config for port, timeouts + all of the above
 
@@ -1128,7 +1100,7 @@ graph LR
 
 | # | Question | Status | Resolution |
 |---|----------|--------|------------|
-| 1 | Should config support multiple YAML files (e.g., `site.yaml` + `theme.yaml`) or a single file? | ✅ Resolved | Single file (`site.yaml`). Keeps the schema simple and avoids merge-order ambiguity. Theme-specific settings live under the `theme:` key. |
+| 1 | Should config support multiple YAML files (e.g., `site.yaml` + `theme.yaml`) or a single file? | ✅ Resolved | Single file (`site.yaml`). Keeps the schema simple and avoids merge-order ambiguity. |
 | 2 | Should env var overrides use flat naming (`BLOGFLOW_SERVER_PORT`) or nested (`BLOGFLOW_SERVER__PORT`)? | ✅ Resolved | Flat underscore naming: `BLOGFLOW_SERVER_PORT`. Double-underscore is error-prone and unusual. Flat works because the YAML schema has no ambiguous paths. |
 | 3 | Should the config system support `.env` file loading? | ✅ Resolved | No. `.env` files are a development convenience handled by the shell or Docker Compose. The config system reads only `os.Getenv()`. Operators who want `.env` support use `direnv`, `dotenv`, or K8s `envFrom`. |
 | 4 | Should `Reload()` diff the old and new config and only notify subscribers of changed sections? | ✅ Resolved | Yes — `Reload()` computes a changed-fields diff (field paths only, no values) and includes it in the INFO log and reload trace span. All subscribers still receive the full new Config (granular per-section notification deferred). See §7.1 for the diff algorithm. |

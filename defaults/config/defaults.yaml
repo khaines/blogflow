@@ -17,14 +17,9 @@ site:
 content:
   posts_dir: "posts"
   pages_dir: "pages"
-  media_dir: "media"
   posts_per_page: 10
-  date_format: "January 2, 2006"
+  date_format: "January 2, 2006"  # no effect yet
   summary_length: 200
-
-theme:
-  name: "default"
-  path: ""
 
 server:
   port: 8080
@@ -54,11 +49,6 @@ server:
   #   img_src: ["'self'", "https:", "data:"]
   #   font_src: ["'self'", "https:"]
   #   style_src: ["'self'"]
-
-cache:
-  enabled: true
-  ttl: "1h"
-  max_entries: 1000
 
 sync:
   strategy: "watch"

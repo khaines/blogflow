@@ -87,7 +87,6 @@ graph TB
     OFS --> Config
     Theme --> Server
     Content --> Server
-    Config --> Theme
     Config --> Content
 ```
 
@@ -277,7 +276,6 @@ content:
   enable_tags: true
 
 theme:
-  name: "default"
   syntax_highlighting: true
   syntax_theme: "monokai"      # Chroma style name
 
@@ -427,15 +425,15 @@ var Defaults fs.FS
 
 ### 4.1 Expected Load Profile
 
-Embedded default assets are on the hot path during initial startup (template parsing, config loading) and on cache misses. In steady state, the rendered HTML cache and HTTP cache headers absorb the majority of reads. The embedded `fs.FS` is backed by in-memory data compiled into the binary, so reads are memory-speed with no disk I/O.
+Embedded default assets are on the hot path during initial startup (template parsing, config loading) and at each reload. Default templates and content are then kept in memory; default files under `/static/` are read on each request. The embedded `fs.FS` is backed by in-memory data compiled into the binary, so reads are memory-speed with no disk I/O.
 
 | Blog Tier | Daily Visitors | Default Asset Reads/sec (steady) | Default Asset Reads/sec (peak) |
 |-----------|:--------------:|:--------------------------------:|:------------------------------:|
-| Small (defaults only) | ~100 | 0 (all cached after startup) | ~10 (startup burst) |
-| Medium (partial override) | ~5,000 | < 1 (defaults for non-overridden partials) | ~20 (cache rebuild) |
+| Small (defaults only) | ~100 | < 1 (default `/static/` files) | ~10 (startup burst) |
+| Medium (partial override) | ~5,000 | < 1 (default `/static/` files that are not overridden) | ~20 (reload) |
 | High-traffic (full theme) | ~50,000+ | 0 (all assets overridden by theme layer) | ~5 (fallback on theme layer error) |
 
-**Key insight**: For zero-config deployments, embedded assets are read once at startup (template parsing) and once per cache rebuild. The `embed.FS` is in-process memory — there is no disk I/O, no network call, no filesystem stat. Performance is dominated by downstream template rendering, not asset resolution.
+**Key insight**: For zero-config deployments, embedded templates and content are read once at startup (template parsing) and once per reload. The `embed.FS` is in-process memory — there is no disk I/O, no network call, no filesystem stat. Performance is dominated by downstream template rendering, not asset resolution.
 
 ### 4.2 Latency Targets
 
@@ -449,7 +447,7 @@ These targets are dramatically faster than disk-backed layers because `embed.FS`
 
 ### 4.3 Throughput Targets
 
-- **Sustained**: Not applicable — embedded assets are read at startup and on cache rebuilds, not per-request.
+- **Sustained**: Not applicable — embedded templates and content are read at startup and on reloads, not per request.
 - **Burst (startup)**: ~50 file reads in < 10 ms (all templates + config + static asset manifest).
 - **Bottleneck**: None — `embed.FS` is in-memory and lock-free for concurrent reads.
 
@@ -738,7 +736,6 @@ graph LR
     EDA --> Theme["Theme Engine<br/>(parses default templates)"]
     EDA --> Content["Content Pipeline<br/>(renders about.md)"]
     EDA --> Server["HTTP Server<br/>(serves static assets)"]
-    Config --> Theme
     Config --> Content
 
     style EDA fill:#f9f,stroke:#333,stroke-width:2px

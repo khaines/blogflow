@@ -50,14 +50,6 @@ my-theme/
 blogflow --content ./content --theme ./my-theme
 ```
 
-Or in `site.yaml`:
-
-```yaml
-theme:
-  name: "my-theme"
-  path: "./my-theme"
-```
-
 ---
 
 ## 2. Go html/template Syntax Basics

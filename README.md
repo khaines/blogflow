@@ -36,7 +36,6 @@ docker run -p 8080:8080 \
 - **Overlay FS** — external files override embedded defaults via a layered `io/fs.FS`
 - **Goldmark renderer** — GitHub Flavored Markdown with tables, task lists, footnotes, and link sanitization
 - **Chroma syntax highlighting** — fenced code blocks rendered with CSS classes
-- **Render cache** — in-memory LRU with configurable TTL and max entries
 - **Atom / RSS feeds** — auto-generated at `/feed.xml` with configurable item count
 - **Sitemap** — auto-generated `sitemap.xml`
 
@@ -105,7 +104,6 @@ See [`examples/config/site.yaml`](examples/config/site.yaml) for a fully annotat
 | `BLOGFLOW_SERVER_PORT` | HTTP listen port (default `8080`) |
 | `BLOGFLOW_SERVER_OPS_PORT` | Separate port for `/metrics` and health checks. No authentication: do not expose it |
 | `BLOGFLOW_SERVER_METRICS_PUBLIC` | Serve `/metrics` on the main port, to everyone who can reach the site (default `false`; set an ops port instead) |
-| `BLOGFLOW_CACHE_ENABLED` | Enable render cache (`true` / `false`) |
 | `BLOGFLOW_SYNC_STRATEGY` | Sync strategy: `watch`, `webhook`, `sidecar`, `poll` |
 | `BLOGFLOW_WEBHOOK_SECRET` | Webhook HMAC secret (≥ 32 bytes — **never in YAML**) |
 | `BLOGFLOW_WEBHOOK_SECRET_FILE` | Path to secret file (`_FILE` convention) |
@@ -224,7 +222,7 @@ External theme → External content → External config → Embedded defaults
 **Content pipeline**:
 
 ```
-Markdown → YAML front matter + Goldmark → Go html/template → Render cache → HTTP response
+Markdown → YAML front matter + Goldmark → Go html/template → HTTP response
 ```
 
 Design documents and ADRs are in [`docs/engineering/design/`](docs/engineering/design/).

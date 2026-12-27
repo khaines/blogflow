@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
-	"time"
 
 	"github.com/khaines/blogflow/internal/config"
 	"github.com/khaines/blogflow/internal/content"
@@ -73,62 +72,6 @@ func (s *switchableFS) Open(name string) (fs.File, error) {
 	return s.inner.Open(name)
 }
 
-func TestContentReloaderFlushesCache(t *testing.T) {
-	t.Parallel()
-
-	cache := content.NewCache(config.CacheConfig{
-		Enabled:    true,
-		TTL:        time.Hour,
-		MaxEntries: 100,
-	})
-	cache.Set("post:hello", []byte("<p>stale</p>"))
-	cache.Set("post:world", []byte("<p>also stale</p>"))
-	if cache.Len() != 2 {
-		t.Fatalf("expected 2 cache entries, got %d", cache.Len())
-	}
-
-	contentFS := testFS()
-	renderer := content.NewRenderer()
-	scanner := content.NewScanner(renderer, "posts", "pages", 200, nil)
-
-	idx, err := scanner.Scan(contentFS)
-	if err != nil {
-		t.Fatalf("initial scan: %v", err)
-	}
-
-	deps := handlers.NewDeps(nil, idx, nil)
-	reloader := newContentReloader(scanner, contentFS, deps, cache, nil, nil, slog.Default())
-
-	if err := reloader(); err != nil {
-		t.Fatalf("reloader returned error: %v", err)
-	}
-
-	if cache.Len() != 0 {
-		t.Errorf("expected cache to be empty after reload, got %d entries", cache.Len())
-	}
-}
-
-func TestContentReloaderNilCache(t *testing.T) {
-	t.Parallel()
-
-	contentFS := testFS()
-	renderer := content.NewRenderer()
-	scanner := content.NewScanner(renderer, "posts", "pages", 200, nil)
-
-	idx, err := scanner.Scan(contentFS)
-	if err != nil {
-		t.Fatalf("initial scan: %v", err)
-	}
-
-	deps := handlers.NewDeps(nil, idx, nil)
-	reloader := newContentReloader(scanner, contentFS, deps, nil, nil, nil, slog.Default())
-
-	// Must not panic with nil cache.
-	if err := reloader(); err != nil {
-		t.Fatalf("reloader returned error: %v", err)
-	}
-}
-
 func TestContentReloaderUpdatesIndex(t *testing.T) {
 	t.Parallel()
 
@@ -142,7 +85,7 @@ func TestContentReloaderUpdatesIndex(t *testing.T) {
 	}
 
 	deps := handlers.NewDeps(nil, idx, nil)
-	reloader := newContentReloader(scanner, contentFS, deps, nil, nil, nil, slog.Default())
+	reloader := newContentReloader(scanner, contentFS, deps, nil, nil, slog.Default())
 
 	if err := reloader(); err != nil {
 		t.Fatalf("reloader returned error: %v", err)
@@ -174,7 +117,7 @@ func TestContentReloaderTriggersThemeReload(t *testing.T) {
 	}
 
 	deps := handlers.NewDeps(nil, idx, engine)
-	reloader := newContentReloader(scanner, combined, deps, nil, nil, engine, slog.Default())
+	reloader := newContentReloader(scanner, combined, deps, nil, engine, slog.Default())
 
 	// Theme reload should succeed without error.
 	if err := reloader(); err != nil {
@@ -200,7 +143,7 @@ func TestContentReloaderTriggersConfigReload(t *testing.T) {
 	}
 
 	deps := handlers.NewDeps(loader.Get(), idx, nil)
-	reloader := newContentReloader(scanner, contentFS, deps, nil, loader, nil, slog.Default())
+	reloader := newContentReloader(scanner, contentFS, deps, loader, nil, slog.Default())
 
 	if err := reloader(); err != nil {
 		t.Fatalf("reloader returned error: %v", err)
@@ -236,7 +179,7 @@ func TestContentReloaderThemeFailureDoesNotBlockContentScan(t *testing.T) {
 	}
 
 	deps := handlers.NewDeps(nil, idx, engine)
-	reloader := newContentReloader(scanner, contentFS, deps, nil, nil, engine, slog.Default())
+	reloader := newContentReloader(scanner, contentFS, deps, nil, engine, slog.Default())
 
 	// Reloader must NOT return an error — theme failure is logged, not propagated.
 	if err := reloader(); err != nil {
@@ -270,7 +213,7 @@ func TestContentReloaderConfigFailureDoesNotBlockContentScan(t *testing.T) {
 	}
 
 	deps := handlers.NewDeps(loader.Get(), idx, nil)
-	reloader := newContentReloader(scanner, contentFS, deps, nil, loader, nil, slog.Default())
+	reloader := newContentReloader(scanner, contentFS, deps, loader, nil, slog.Default())
 
 	// Reloader must NOT return an error — config failure is logged, not propagated.
 	if err := reloader(); err != nil {
@@ -331,7 +274,7 @@ func TestContentReloaderInvalidatesOverlayNegativeCache(t *testing.T) {
 	}
 	deps := handlers.NewDeps(nil, idx, nil)
 
-	reloader := newContentReloader(scanner, overlay, deps, nil, nil, nil, slog.Default())
+	reloader := newContentReloader(scanner, overlay, deps, nil, nil, slog.Default())
 	if reloadErr := reloader(); reloadErr != nil {
 		t.Fatalf("reloader returned error: %v", reloadErr)
 	}
@@ -356,7 +299,7 @@ func TestContentReloaderWarnsWhenInvalidationUnsupported(t *testing.T) {
 	}
 	deps := handlers.NewDeps(nil, idx, nil)
 
-	_ = newContentReloader(scanner, contentFS, deps, nil, nil, nil, logger)
+	_ = newContentReloader(scanner, contentFS, deps, nil, nil, logger)
 
 	if !strings.Contains(logs.String(), "cache invalidation") {
 		t.Errorf("expected a warning about the missing invalidation, got: %s", logs.String())

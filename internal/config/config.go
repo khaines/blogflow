@@ -18,7 +18,7 @@ type Config struct {
 	Content ContentConfig `yaml:"content"`
 	Theme   ThemeConfig   `yaml:"theme"`
 	Server  ServerConfig  `yaml:"server"`
-	Cache   CacheConfig   `yaml:"cache"`
+	Cache   retired       `yaml:"cache"`
 	Sync    SyncConfig    `yaml:"sync"`
 	Feed    FeedConfig    `yaml:"feed"`
 	Search  SearchConfig  `yaml:"search"`
@@ -48,18 +48,18 @@ type AuthorConfig struct {
 
 // ContentConfig holds content directory and display settings.
 type ContentConfig struct {
-	PostsDir      string `yaml:"posts_dir"`
-	PagesDir      string `yaml:"pages_dir"`
-	MediaDir      string `yaml:"media_dir"`
-	PostsPerPage  int    `yaml:"posts_per_page"`
-	DateFormat    string `yaml:"date_format"`
-	SummaryLength int    `yaml:"summary_length"`
+	PostsDir      string  `yaml:"posts_dir"`
+	PagesDir      string  `yaml:"pages_dir"`
+	MediaDir      retired `yaml:"media_dir"`
+	PostsPerPage  int     `yaml:"posts_per_page"`
+	DateFormat    string  `yaml:"date_format"`
+	SummaryLength int     `yaml:"summary_length"`
 }
 
 // ThemeConfig holds theme selection settings.
 type ThemeConfig struct {
-	Name string `yaml:"name"`
-	Path string `yaml:"path"`
+	Name retired `yaml:"name"`
+	Path retired `yaml:"path"`
 }
 
 // ServerConfig holds HTTP server settings.
@@ -187,13 +187,6 @@ func (s ServerConfig) OpsBindHost() string {
 		return ""
 	}
 	return a.String()
-}
-
-// CacheConfig holds rendered content cache settings.
-type CacheConfig struct {
-	Enabled    bool          `yaml:"enabled"`
-	TTL        time.Duration `yaml:"ttl"`
-	MaxEntries int           `yaml:"max_entries"`
 }
 
 // SyncConfig holds content sync strategy settings.
@@ -327,13 +320,9 @@ func Default() *Config {
 		Content: ContentConfig{
 			PostsDir:      "posts",
 			PagesDir:      "pages",
-			MediaDir:      "media",
 			PostsPerPage:  10,
 			DateFormat:    "January 2, 2006",
 			SummaryLength: 200,
-		},
-		Theme: ThemeConfig{
-			Name: "default",
 		},
 		Server: ServerConfig{
 			Port:          8080,
@@ -347,11 +336,6 @@ func Default() *Config {
 				FontSrc:  []string{"'self'", "https:"},
 				StyleSrc: []string{"'self'"},
 			},
-		},
-		Cache: CacheConfig{
-			Enabled:    true,
-			TTL:        1 * time.Hour,
-			MaxEntries: 1000,
 		},
 		Sync: SyncConfig{
 			Strategy:   "watch",

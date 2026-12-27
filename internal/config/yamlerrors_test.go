@@ -32,7 +32,7 @@ func TestLoad_SiteYAMLErrorsHoldNoValue(t *testing.T) {
 		{"a setting that has no key", "sync:\n  webhook:\n    \"-\": canary9\n", parsing + "line 3: unknown key under sync.webhook" + unknownHint},
 		{"whole number", "server:\n  port: canary9\n", parsing + "line 2: server.port" + numberRule},
 		{"large whole number", "sync:\n  webhook:\n    max_body_size: canary9\n", parsing + "line 3: sync.webhook.max_body_size" + numberRule},
-		{"true or false", "cache:\n  enabled: canary9\n", parsing + "line 2: cache.enabled must be true or false, without quotes"},
+		{"true or false", "search:\n  enabled: canary9\n", parsing + "line 2: search.enabled must be true or false, without quotes"},
 		{"duration", "server:\n  read_timeout: canary9\n", parsing + "line 2: server.read_timeout must be a duration with a unit, such as 5s"},
 		{"text", "site:\n  title: [canary9]\n", parsing + "line 2: site.title" + textRule},
 		{"custom tag", "server:\n  port: !canary9 x\n", parsing + "line 2: server.port" + numberRule},

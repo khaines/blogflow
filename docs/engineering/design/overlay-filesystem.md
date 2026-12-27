@@ -93,7 +93,6 @@ graph TB
 | Markdown parsing and HTML generation | ❌ | `internal/content` |
 | YAML config loading and validation | ❌ | `internal/config` |
 | Git clone/pull operations | ❌ | `internal/gitops` |
-| Rendered HTML cache | ❌ | `internal/content` |
 | fsnotify watch setup | ❌ | `internal/gitops` |
 | HTTP routing and response writing | ❌ | `internal/server` |
 
@@ -640,15 +639,15 @@ listed in §6.4.
 
 ### 4.1 Expected Load Profile
 
-The overlay FS sits on the hot path for every HTTP request that requires file resolution. However, in production, a rendered HTML cache in the content pipeline absorbs the majority of reads — the overlay is only hit on cache misses and cache rebuilds.
+The overlay FS sits on the hot path for every HTTP request that requires file resolution. BlogFlow reads posts, pages and templates at the start and at each reload and keeps them in memory, so a request for a post or page looks up no file. A request under `/static/` does.
 
 | Blog Tier | Daily Visitors | Overlay Reads/sec (steady) | Overlay Reads/sec (peak) |
 |-----------|:--------------:|:--------------------------:|:------------------------:|
-| Small | ~100 | < 1 (most cached) | ~10 (after content update) |
-| Medium | ~5,000 | ~5 (cache misses + partials) | ~50 (full cache rebuild) |
-| High-traffic | ~50,000+ | ~20 (cache misses) | ~200 (full cache rebuild) |
+| Small | ~100 | < 1 | ~10 (after content update) |
+| Medium | ~5,000 | ~5 | ~50 (full reload) |
+| High-traffic | ~50,000+ | ~20 | ~200 (full reload) |
 
-The peak scenario is a full cache rebuild triggered by a content or theme update. During rebuild, every template + content file is read once through the overlay. For a blog with 500 posts and 20 templates, this is ~520 file reads in a burst.
+The peak scenario is a full reload triggered by a content or theme update. During a reload, every template + content file is read once through the overlay. For a blog with 500 posts and 20 templates, this is ~520 file reads in a burst.
 
 ### 4.2 Latency Targets
 
@@ -658,17 +657,17 @@ The peak scenario is a full cache rebuild triggered by a content or theme update
 | p95 | ≤ 200 µs | `OverlayFS.Open()` including disk I/O on miss |
 | p99 | ≤ 1 ms | `OverlayFS.Open()` worst case (4 layers, cold cache) |
 
-These are per-file-operation latencies. End-to-end HTTP request latency is governed by the content pipeline and rendered HTML cache, not the overlay FS.
+These are per-file-operation latencies. For posts and pages, request latency is governed by template execution, not the overlay FS.
 
 On a directory layer, the p50 target was met up to depth 2 and missed at depth 5 and through
 a Kubernetes mount, as measured on macOS (§4.6). It was not measured on Linux.
 
-**NFS caveat**: Targets assume local-disk PVC (SSD/NVMe). For NFS-backed volumes (EFS, GCP Filestore), cold stat() calls take 10–50ms; p99 target is 50–200ms per layer. Negative cache warm-up after first rebuild is critical. Recommend local-disk StorageClass for production.
+**NFS caveat**: Targets assume local-disk PVC (SSD/NVMe). For NFS-backed volumes (EFS, GCP Filestore), cold stat() calls take 10–50ms; p99 target is 50–200ms per layer. Negative cache warm-up after the start and after each reload is critical. Recommend local-disk StorageClass for production.
 
 ### 4.3 Throughput Targets
 
 - **Sustained**: 1,000 file operations/sec on a single core (dominated by OS filesystem cache)
-- **Burst**: 5,000 file operations/sec during a full cache rebuild
+- **Burst**: 5,000 file operations/sec during a reload
 - **Bottleneck**: disk I/O on cache-cold reads; mitigated by OS page cache and negative caching
 
 ### 4.4 Scaling Strategy
@@ -850,7 +849,7 @@ graph LR
 | **T**ampering | ✅ | Attacker modifies files in a disk layer to alter rendered output (e.g., inject `<script>` in a template) | Templates from user-controlled layers (theme, content) are treated as semi-trusted input. `html/template` auto-escaping protects data values injected INTO templates but does NOT protect against a malicious template itself. Actual mitigations: (a) operator controls which theme repo is mounted, (b) git commit signing recommended for theme repos (REQ-OFS-009), (c) template function allowlist — only safe functions registered (no functions returning `template.HTML`, `template.JS`, or `template.URL` types), (d) monitoring for unexpected template changes. |
 | **R**epudiation | ✅ | Attacker modifies content and denies responsibility | Git history provides audit trail. Overlay FS logs layer resolution at DEBUG level. |
 | **I**nformation Disclosure | ✅ | Path traversal escapes overlay root to read sensitive files (`/etc/passwd`, secrets mount); in-root symlink to `.git/config` publishes the git remote URL | `fs.ValidPath()` + the walk and `os.Root` confinement (§2.7) + `filepath.EvalSymlinks` on the base paths at construction. When BlogFlow follows git-sync's link, it resolves the content path again and checks the target before it uses it (§5.4). VCS metadata exclusion (§5.3) refuses any path that leads to or through `.git`. Templates never served raw — only rendered output. |
-| **D**enial of Service | ✅ | Flood of requests for nonexistent paths causes a storm of lookups across all 4 layers | The limits in §2.7 bound the cost of one lookup. A name that no layer has is not cached, so each request for it goes through every layer. Rendered HTML cache absorbs repeated page hits. BlogFlow limits the request rate only for the webhook; a proxy must do it for pages and `/static/`. |
+| **D**enial of Service | ✅ | Flood of requests for nonexistent paths causes a storm of lookups across all 4 layers | The limits in §2.7 bound the cost of one lookup. A name that no layer has is not cached, so each request for it goes through every layer. Posts and pages are rendered at the scan and kept in memory: a request for one, or for one that does not exist, looks up no file, but it still runs the page template. Requests under `/static/` do look up files, and so does `/` while the file of a `static:` homepage is missing or refused. BlogFlow limits the request rate only for the webhook; a proxy must do it for pages and `/static/`. |
 | **E**levation of Privilege | ✅ | Attacker places a file in a higher-priority layer to shadow a safe default (e.g., override `base.html` to remove CSP headers) | Layer priority is explicit and documented. **Namespace partitioning**: the config loader reads ONLY from the config and defaults layers (bypassing theme and content layers). This prevents content repo authors from shadowing operator config. Template and content resolution uses all layers. Operators control which directories are mounted. Monitoring alerts on unexpected theme/config changes. |
 
 ### 6.4 Mitigations & Residual Risks
@@ -860,7 +859,7 @@ graph LR
 | Path traversal | `fs.ValidPath()` + the walk + `os.Root` | **Low**: relies on the Go standard library and on the walk's tests |
 | Template injection | `html/template` auto-escaping; raw HTML disabled in goldmark | **Medium** — Attacker who controls theme templates can inject arbitrary HTML/JS. Mitigated by operator mount control and recommended commit signing, but no technical enforcement in the overlay FS itself. |
 | Layer shadowing (EoP) | Documented layer priority; operator controls mounts | **Medium** — if attacker gains write to theme volume, they can shadow defaults. Mitigated by read-only mounts where possible and monitoring. |
-| DoS via stat storm | Limits on one lookup (§2.7); rendered HTML cache; rate limiting in a proxy | **Low**: one request costs a bounded number of system calls, but BlogFlow does not limit how many requests arrive |
+| DoS via stat storm | Limits on one lookup (§2.7); requests for posts and pages look up no file; rate limiting in a proxy | **Low**: one request costs a bounded number of system calls, but BlogFlow does not limit how many requests arrive |
 | Symlink escape | The walk refuses the link; `os.Root` refuses to leave the directory it holds (§2.7) | **Low**: an operator can still mount a directory that itself holds private files |
 | In-root symlink to `.git` | VCS metadata exclusion on every directory layer (§5.3), checked at every element before it is opened | **Low**: the rule is about names. A hard link to a `.git` file, or a renamed `.git`, is not recognized. Both need write access to the volume |
 | In-root symlink to a hidden file under `/static/` | `PublicSub` refuses a resolved path with a dot-prefixed element, except one Kubernetes atomic-writer timestamp directory (§2.7) | **Low** — a dotfile, a `.git` file, an editor swap file and a listing are unreachable, but a *public-named* file of any type is still served: `static/backup.sql`, `static/server.pem` and `static/id_rsa` are one URL away from disclosure, and only a file-type policy closes that (#416). A link to another public name in the layer is published on purpose (scenario 34) |
@@ -977,7 +976,7 @@ Since this is a library, there is no canary or blue-green deployment. Quality is
 
 | Risk | Likelihood | Impact | Mitigation |
 |------|:----------:|:------:|------------|
-| Performance regression from stat storms (a failed lookup in each of 4 layers) | Medium | Medium | Negative cache for names that a lower layer answers; rendered HTML cache absorbs repeated page hits; benchmarks run by hand (§4.6) |
+| Performance regression from stat storms (a failed lookup in each of 4 layers) | Medium | Medium | Negative cache for names that a lower layer answers; requests for posts and pages look up no file; benchmarks run by hand (§4.6) |
 | Symlink handling differences across OS (Linux vs. macOS vs. Windows) | Low | Medium | One walk on every platform (§2.7); CI tests on Linux, the production OS; macOS tested in dev |
 | Race condition during hot-reload (read during layer swap) | Low | High | `sync.RWMutex` protects layer slice; negative cache cleared atomically on invalidation |
 | Negative cache goes stale (file added to upper layer but cache says "not there") | Medium | Low | Invalidation signal from file watcher clears cache; cache bounded by maxNegCacheEntries (default 100K) |
@@ -994,7 +993,6 @@ graph LR
     OFS["Overlay FS<br/>(this component)"] --> Config["Config System<br/>(reads site.yaml via overlay)"]
     OFS --> Theme["Theme Engine<br/>(reads templates via overlay)"]
     OFS --> Content["Content Pipeline<br/>(reads .md files via overlay)"]
-    Config --> Theme
     Config --> Content
     Theme --> Server["HTTP Server"]
     Content --> Server
@@ -1005,7 +1003,7 @@ graph LR
 **Deployment order:**
 1. **Overlay FS** ← must be implemented first (this document)
 2. **Config system** — depends on overlay FS for reading `site.yaml` and `defaults.yaml`
-3. **Theme engine** — depends on overlay FS for template resolution + config for theme settings
+3. **Theme engine** — depends on overlay FS for template resolution
 4. **Content pipeline** — depends on overlay FS for `.md` file discovery + config for rendering settings
 5. **HTTP server** — depends on all of the above
 

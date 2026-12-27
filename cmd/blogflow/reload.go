@@ -106,7 +106,7 @@ type contentInvalidator interface {
 }
 
 // newContentReloader builds a ContentReloader that reloads config, theme
-// templates, and content (in that order), then flushes the render cache.
+// templates, and content (in that order).
 // Config and theme reload failures are logged but do not prevent content
 // from being served — partial reload is better than no reload.
 //
@@ -116,7 +116,6 @@ func newContentReloader(
 	scanner *content.Scanner,
 	fsys fs.FS,
 	deps *handlers.Deps,
-	cache *content.Cache,
 	cfgLoader *config.Loader,
 	themeEngine *theme.Engine,
 	logger *slog.Logger,
@@ -185,12 +184,6 @@ func newContentReloader(
 		}
 		publishContentSnapshot(context.Background(), deps, newIdx, deps.SearchEnabled(), searchCfg, logger)
 		logger.Info("content reloaded", "posts", len(newIdx.Posts), "pages", len(newIdx.Pages))
-
-		// 5. Cache flush.
-		if cache != nil {
-			cache.InvalidateAll()
-			logger.Info("render cache flushed after content reload")
-		}
 		return nil
 	}
 }

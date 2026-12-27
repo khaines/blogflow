@@ -153,18 +153,6 @@ sync:
 	}
 }
 
-func TestEnvOverrideInvalidBool(t *testing.T) {
-	t.Setenv("BLOGFLOW_CACHE_ENABLED", "yes")
-	fsys := fstest.MapFS{}
-	loader := NewLoader(fsys)
-	_, err := loader.Load()
-	if err == nil {
-		t.Error("expected error for non-boolean cache.enabled, got nil")
-	} else {
-		t.Logf("got expected error: %v", err)
-	}
-}
-
 // Env overrides feed Validate, so they cannot smuggle in a timeout below the
 // 1s floor, including one at or below zero. Regression test for #326.
 func TestEnvOverrideServerTimeoutBelowMinimum(t *testing.T) {
