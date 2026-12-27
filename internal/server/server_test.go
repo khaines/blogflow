@@ -484,8 +484,9 @@ func TestCSPHeader(t *testing.T) {
 		t.Errorf("CSP script-src must not contain 'unsafe-inline': %s", csp)
 	}
 	// The default theme ships its CSS in /static/css/main.css, so themed pages
-	// must not need inline styles. Pages that render Mermaid upgrade this
-	// per-response (see handlers.renderTemplate).
+	// must not need inline styles. For pages that show a Mermaid diagram from a
+	// post or page, the handler widens this per response (see
+	// handlers.renderTemplate).
 	if strings.Contains(csp, "'unsafe-inline'") {
 		t.Errorf("CSP must not allow 'unsafe-inline' by default: %s", csp)
 	}

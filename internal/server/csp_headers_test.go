@@ -275,52 +275,72 @@ func countLines(out, want string) int {
 	return n
 }
 
-// A theme can emit the Mermaid markup itself, and theme-development.md documents
-// class="mermaid" as a recognised form. Such a response must widen, because the
-// diagram will be drawn there too.
-func TestCSPThemeEmittedMermaidMarkupWidens(t *testing.T) {
+// Only a diagram from a post or page allows inline styles (#428): Mermaid markup
+// that a template writes does not, and a list does only if it prints the body of
+// a diagram post. Real scanner, real handlers, real middleware.
+func TestCSPMermaidFollowsTheContent(t *testing.T) {
 	t.Parallel()
 
-	cfg := defaultTestConfig()
-	cfg.Feed.Enabled = false
-	cfg.Site.Homepage = "post_list"
-
-	idx := &content.Index{
-		BySlug:     make(map[string]*content.Post),
-		ByTag:      make(map[string][]*content.Post),
-		ByYear:     make(map[int][]*content.Post),
-		PageBySlug: make(map[string]*content.Post),
-	}
-	post := &content.Post{
-		FrontMatter: content.FrontMatter{Title: "Diagram", Date: time.Now()},
-		Slug:        "diagram",
-		Content:     template.HTML("<p>body</p>"), //nolint:gosec // test data
-	}
-	idx.Posts = append(idx.Posts, post)
-	idx.BySlug[post.Slug] = post
-
-	eng, err := theme.NewEngine(fstest.MapFS{
-		"templates/base.html": &fstest.MapFile{
-			Data: []byte(`<!DOCTYPE html><html><head></head><body>{{block "content" .}}{{end}}</body></html>`),
-		},
-		// The theme, not the renderer, writes the class here.
-		"templates/post.html": &fstest.MapFile{
-			Data: []byte(`{{define "content"}}<div class="mermaid">graph TD; A--&gt;B;</div>{{end}}`),
-		},
+	const fence = "```mermaid\ngraph TD; A-->B;\n```\n"
+	idx, err := content.NewScanner(content.NewRenderer(), "posts", "pages", 200, nil).Scan(fstest.MapFS{
+		"posts/plain.md":   {Data: []byte("---\ntitle: P\ndate: 2026-01-02\n---\ntext\n")},
+		"posts/diagram.md": {Data: []byte("---\ntitle: D\ndate: 2026-01-01\n---\n" + fence)},
+		"pages/about.md":   {Data: []byte("---\ntitle: A\n---\n" + fence)},
 	})
 	if err != nil {
-		t.Fatalf("creating theme engine: %v", err)
+		t.Fatalf("scanning: %v", err)
 	}
 
-	deps := handlers.NewDeps(cfg, idx, eng)
-	s := New(cfg, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
-	opts := testRouteOptions()
-	opts.PostHandler = handlers.PostHandler(deps)
-	s.RegisterRoutes(opts)
+	const markup = `<h2 class="mermaid">h</h2><p data-x='class="language-mermaid"'>p</p>` +
+		`<div class="mermaid">graph TD</div><pre><code class="language-mermaid">graph TD</code></pre>`
+	const summaries = `{{define "content"}}` + markup + `{{range .Posts}}{{.Summary}}{{end}}{{end}}`
+	const fullPosts = `{{define "content"}}{{range .Posts}}{{.Content}}{{end}}{{end}}`
 
-	got := serve(t, s, "/posts/diagram").Header().Get("Content-Security-Policy")
-	if want := csp.Policy(cfg, csp.InlineStyles); got != want {
-		t.Errorf("a theme-emitted class=\"mermaid\" must widen the policy:\n  %s\nwant\n  %s", got, want)
+	for _, tc := range []struct {
+		list, homepage, path string
+		perPage              int
+		diagram              bool
+	}{
+		{summaries, "post_list", "/posts/plain", 1, false},
+		{summaries, "post_list", "/posts/diagram", 1, true},
+		{summaries, "post_list", "/pages/about", 1, true},
+		{summaries, "page:about", "/", 1, true},
+		{summaries, "post_list", "/page/2", 1, false}, // lists the diagram post
+		{summaries, "post_list", "/posts/missing", 1, false},
+		{fullPosts, "post_list", "/", 1, false}, // prints the plain post
+		{fullPosts, "post_list", "/page/2", 1, true},
+		{fullPosts, "post_list", "/", 10, true}, // the diagram post is listed second
+	} {
+		cfg := defaultTestConfig()
+		cfg.Site.Homepage = tc.homepage
+		cfg.Content.PostsPerPage = tc.perPage
+		eng, err := theme.NewEngine(fstest.MapFS{
+			"templates/base.html": {Data: []byte(`<!DOCTYPE html><html><head></head><body>{{block "content" .}}{{end}}</body></html>`)},
+			"templates/post.html": {Data: []byte(`{{define "content"}}` + markup + `{{.Post.Content}}{{end}}`)},
+			"templates/page.html": {Data: []byte(`{{define "content"}}` + markup + `{{.Page.Content}}{{end}}`)},
+			"templates/404.html":  {Data: []byte(`{{define "content"}}` + markup + `{{end}}`)},
+			"templates/list.html": {Data: []byte(tc.list)},
+		})
+		if err != nil {
+			t.Fatalf("creating theme engine: %v", err)
+		}
+		deps := handlers.NewDeps(cfg, idx, eng)
+		s := New(cfg, slog.New(slog.DiscardHandler))
+		opts := testRouteOptions()
+		opts.HomeHandler = handlers.HomeHandler(deps)
+		opts.ListHandler = handlers.ListHandler(deps)
+		opts.PostHandler = handlers.PostHandler(deps)
+		opts.PageHandler = handlers.PageHandler(deps)
+		s.RegisterRoutes(opts)
+
+		want := csp.Policy(cfg, csp.Strict)
+		if tc.diagram {
+			want = csp.Policy(cfg, csp.InlineStyles)
+		}
+		if got := serve(t, s, tc.path).Header().Get("Content-Security-Policy"); got != want {
+			t.Errorf("%s (homepage %s, full posts %v, %d per page): Content-Security-Policy =\n  %s\nwant\n  %s",
+				tc.path, tc.homepage, tc.list == fullPosts, tc.perPage, got, want)
+		}
 	}
 }
 

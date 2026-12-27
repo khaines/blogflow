@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"path"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -45,6 +46,17 @@ type Post struct {
 // default), which is cheaper than holding every body for the life of the index.
 func (p *Post) PlainText() string {
 	return stripHTML(string(p.Content))
+}
+
+// mermaidBlock matches the opening tags that the renderer writes for a code
+// block that mermaid-init.js draws (pre code.language-mermaid).
+var mermaidBlock = regexp.MustCompile(`<pre><code class="(?:[^"]*[\t\n\f\r ])?language-mermaid[\t\n\f\r "]`)
+
+// HasMermaid reports whether the post body holds a Mermaid diagram. The first
+// test is there because the expression is slow on a large page of code blocks.
+func (p *Post) HasMermaid() bool {
+	body := string(p.Content)
+	return strings.Contains(body, "language-mermaid") && mermaidBlock.MatchString(body)
 }
 
 // Index is the in-memory content index, built by scanning the content directory.

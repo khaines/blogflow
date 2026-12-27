@@ -2981,7 +2981,8 @@ load. You can change three lists:
 | `server.csp.font_src` | `BLOGFLOW_SERVER_CSP_FONT_SRC` | `'self',https:` | Fonts |
 | `server.csp.style_src` | `BLOGFLOW_SERVER_CSP_STYLE_SRC` | `'self'` | CSS files. Add the hash of a `<style>` block, or `'unsafe-inline'` to allow all inline styles |
 
-Pages with a Mermaid diagram and a `static:` homepage always allow inline styles.
+Pages that show a Mermaid diagram from your Markdown, and a `static:` homepage, always
+allow inline styles.
 [Theme development](theme-development.md#content-security-policy) shows the whole policy.
 
 **If you still run v0.5.0 or older**, go to "Upgrading from v0.5.0 or older" below before
@@ -3075,6 +3076,7 @@ These things work on v0.5.0 and **break with the upgrade**:
 | You have | After the upgrade | What to do |
 |---|---|---|
 | A theme with inline styles (`<style>` or `style="..."`) | The browser ignores them | Move them to a file in `static/css/`, which also works on v0.5.0. Or set `BLOGFLOW_SERVER_CSP_STYLE_SRC` to `'self','unsafe-inline'` together with the version |
+| A theme template that writes a Mermaid diagram itself, such as `<pre><code class="language-mermaid">`. The search in step 1 does not look for these: search your templates for `mermaid`, and ignore lines that only load `mermaid-init.js` | The diagram shows black shapes | Move the diagram into a post or page, which also works on v0.5.0. Or set `BLOGFLOW_SERVER_CSP_STYLE_SRC` as in the first row |
 | A theme that has its own `main.css`, or whose pages do not load `/static/css/main.css`, and tables with centered or right-aligned columns | The columns are left-aligned | Add the [table alignment rules](theme-development.md#table-alignment) to the theme's CSS. You can do this first |
 | A `static:` homepage | It had no policy, and now has one. Scripts and styles written in the page still work, and so does most content from `https://` addresses. Other things can stop working, for example files from `http://` addresses on other sites, `data:` fonts, scripts that use `eval`, `<object>` and `<embed>`, and some sign-in and payment pop-ups | Read [Static homepages](theme-development.md#static-homepages), which says what the page can use. Then test it as in step 3. Also send its forms and use its pop-ups, because a lost pop-up connection shows no error |
 | An HTML or SVG file under `/static/` that people open directly, or that a `static:` homepage shows in a frame | Its inline styles are ignored. An SVG shown with `<img>` is not affected | Same as the first row |

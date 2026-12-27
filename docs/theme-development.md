@@ -668,11 +668,12 @@ styles and scripts.
 Where the table gives no setting, there is none. v0.5.0 blocked the same things, except
 inline styles and the last row, which it allowed.
 
-A page with a Mermaid diagram also gets `'unsafe-inline'` in `style-src`, because Mermaid
-adds its styles in the browser. BlogFlow recognizes the diagram by
-`class="language-mermaid"` or `class="mermaid"`, with no other class in the attribute. The
-search page does not get this exception, so diagrams do not work there unless you
-[allow inline styles](#allowing-inline-styles) on every page.
+A page that shows a Mermaid diagram from your Markdown also gets `'unsafe-inline'` in
+`style-src`, because Mermaid adds its styles in the browser. Write the diagram as a
+```` ```mermaid ```` code block in a post or page. A list that prints the `.Content` of such a
+post gets the exception too. Mermaid markup that a template writes does not get it, and
+neither does the search page: a diagram there shows black shapes. To draw it with its
+styles, [allow every inline style](#allowing-inline-styles) on every page.
 
 An HTML or SVG file under `/static/` gets the same policy as a theme page when you open it
 directly, or when a `static:` homepage shows it in a frame. Its inline styles then do not
@@ -755,8 +756,8 @@ When the block changes, replace its hash. Take the hash from the console, not fr
 template: the served text can differ, for example because BlogFlow removes CSS comments.
 
 A hash does not allow `style="..."` attributes. If a script changes the text of a block, the
-hash no longer fits. Pages with a Mermaid diagram and a `static:` homepage allow all inline
-styles, so BlogFlow leaves the hashes out of their policy.
+hash no longer fits. Pages that show a Mermaid diagram from your Markdown, and a `static:`
+homepage, allow all inline styles, so BlogFlow leaves the hashes out of their policy.
 
 BlogFlow 0.6.0 does not start with a hash, so
 [remove it before you go back](deployment-guide.md#content-security-policy-rules).
