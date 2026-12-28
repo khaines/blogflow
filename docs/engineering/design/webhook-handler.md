@@ -75,9 +75,13 @@ a captured delivery again. `X-GitHub-Event` and `X-GitHub-Delivery` are not sign
 neither the event filter nor a list of delivery IDs would stop a repeat.
 
 **G5.** The branch filter compares the `ref` in the body with
-`refs/heads/<branch_filter>`. An empty filter skips the check. Nothing compares
-`branch_filter` with `sync.branch`: if both are set and differ, a push to `sync.branch`
-gets `202`, and that delivery starts no pull.
+`refs/heads/<branch_filter>`. An empty filter skips the check. When BlogFlow
+pulls from git, a `branch_filter` that is set and differs from the branch it
+pulls is reported as one WARN at startup; the check is not relaxed: when a
+delivery reaches it, a push to a branch other than `branch_filter` still gets
+`202`, and that delivery starts no pull. The guide's
+[Set `sync.branch` and `sync.webhook.branch_filter` to the same branch](../../deployment-guide.md#pattern-3-kubernetes--webhook--go-git-pull)
+says what that costs in each case.
 
 **G6.** Each process keeps two budgets per client address and minute. Refusals from the
 client address check to the signature check use the rejected budget; past it, the answer
@@ -151,8 +155,8 @@ Other pulls do not check the files, so BlogFlow does not notice changes to them.
 ## 3 · Functional Test Scenarios
 
 Each test named goes red when the part of the guarantee in its row is removed. A guarantee, or a
-part of one, that has no row here is not claimed to be tested;
-[#464](https://github.com/khaines/blogflow/issues/464) lists four gaps.
+part of one, that has no row here is not claimed to be tested. The four handler behaviours that
+[#464](https://github.com/khaines/blogflow/issues/464) listed as untested now have rows.
 
 | What the test proves | Test |
 |---|---|
@@ -160,6 +164,10 @@ part of one, that has no row here is not claimed to be tested;
 | G3: the header shape, and `max_body_size` | `TestWebhookHandler_MalformedSignatureSkipsBodyRead`, `TestWebhookHandler_BodyTooLarge` |
 | G1: the client address before the signature header, and the verified budget after the filters; G6: both budgets, the verified one per address, and the WARN bound | `TestWebhookHandler_ForbiddenIPUsesFailureBudget`, `TestWebhookHandler_FilteredDeliveriesSkipVerifiedBudget`, `TestWebhook_VerifiedBudget429EnqueuesNothing`, `TestWebhookHandler_XForwardedFor`, `TestWebhookHandler_WarnLineBound` |
 | G7: the enqueue only | `TestWebhookWorker_HandlerEnqueuesOnly` |
+| G7: the answer does not wait for the pull, within seconds rather than at the pull's limit | `TestWebhookHandler_AnswerDoesNotWaitForThePull` |
+| G1: the method check before the address check; G6: the rejected budget per address, and no WARN past it | `TestWebhookHandler_MethodCheckedFirst`, `TestWebhookHandler_FailureBudgetIsPerAddress`, `TestWebhookHandler_OverBudgetLogsNoWarn` |
+| G5: the startup WARN when `branch_filter` differs from the pulled branch, in the webhook arm with a puller only | `TestBuildSyncStrategy_BranchFilterMismatch` |
+| G5, §5.2: the `202` answer, its header and the DEBUG line carry a cleaned ref (printable runes only, at most 256 bytes, valid UTF-8), and the shared helper cleans the other echoed values too | `TestWebhookHandler_SkippedBranchEcho`, `TestWebhookHandler_EchoHelperCleansEventName`, `TestWebhookHandler_DeliveryIDIsCleaned`, `TestPanicTextIsCleaned` |
 | G9: coalescing, the gap, and the interval after the end of a run | `TestWebhookWorker_CoalescesConcurrentDeliveries`, `TestWebhookWorker_GapBetweenPullStarts`, `TestSyncWorker_Schedule`, `TestSyncWorker_DeliveryAndTickAtOnce` |
 | G10: the next delivery or the next interval rescans | `TestWebhookWorker_ReloadPending`, `TestSyncWorker_WhatRescansNext`, `TestSyncWorker_Schedule` |
 | G11: a failed pull rescans nothing | `TestWebhookWorker_PullErrorSkipsRescan` |
@@ -211,7 +219,7 @@ other is configured.
 
 | Data | Class | Handling |
 |---|---|---|
-| Delivery body | Can contain contributors' names and e-mail addresses | Held in memory for the request only, except a skipped `ref`, which the `202` answer and a DEBUG line repeat. Only `ref` is read from it, and only when a branch filter is set |
+| Delivery body | Can contain contributors' names and e-mail addresses | Held in memory for the request only, except a skipped `ref`, which the `202` body, the `X-Blogflow-Branch-Skipped` header and a DEBUG line repeat. Only `ref` is read from it, and only when a branch filter is set. The echoed `ref` is cleaned before it is used: non-printable runes are dropped, an invalid UTF-8 byte becomes U+FFFD, and the text is cut at 256 bytes on a UTF-8 rune boundary |
 | Signature and secret | Secret | Never logged |
 | Client IP | Normally personal data | Used for the allowlist and the budgets, and held in memory for the budgets. Written to the log: see the guide, [Visitor data in logs and traces](../../deployment-guide.md#visitor-data-in-logs-and-traces) |
 | Checkout | Can be private. Its `.git` holds contributors' names and e-mail addresses | Stays on the content volume, one for each replica. A removed post can remain on each of them and in the repository's history |
@@ -233,7 +241,7 @@ other is configured.
 | Weakness | What the operator sees | Issue |
 |---|---|---|
 | Unpacking ignores the limit | A pull can take longer than the limit | [#397](https://github.com/khaines/blogflow/issues/397) |
-| `branch_filter` differs from `sync.branch` | 202 with the ref, and `outcome="branch_skipped"` | [#457](https://github.com/khaines/blogflow/issues/457) |
+| `branch_filter` differs from the branch BlogFlow pulls: a push to the pulled branch starts no pull | One WARN at startup in the webhook arm with a puller, naming `branch_filter` and the pulled branch; none with no puller, or when the pulled branch (the `--content-branch` value, else `sync.branch`) equals `branch_filter`. A push the branch filter skips gets `202` with the ref and `outcome="branch_skipped"`; an `allowed_events` list without `push` refuses the push first: `403`, `outcome="event_rejected"` | Accepted: see the guide, [Set `sync.branch` and `sync.webhook.branch_filter` to the same branch](../../deployment-guide.md#pattern-3-kubernetes--webhook--go-git-pull) |
 | After a kill, a crash or a failed reset (full disk, missing permission, a file that BlogFlow cannot delete), the checkout stays half-updated until a pull succeeds | `pull failed` in the log; the site can show removed posts and, after a restart, a mix of old and new content | Accepted: see the guide, [BlogFlow overwrites the content directory](../../deployment-guide.md#blogflow-overwrites-the-content-directory), [#516](https://github.com/khaines/blogflow/issues/516) |
 | With `poll`, a removed post stays online while a pull or a rescan fails, for example because the disk is full or two posts in the new commit have the same slug | `poll sync:` with `pull failed`, `rescan failed` or `panicked` at each interval, counted as `pull_failed` or `reload_failed` with `trigger="poll"` | [#458](https://github.com/khaines/blogflow/issues/458) |
 | With the webhook strategy and a puller, a removed post stays online if the startup pull, a later pull or the rescan fails, until a later rescan publishes the removal. Without `sync.poll_interval`, only a delivery or a restart tries again | `content bootstrap: pull failed` at a start, otherwise `pull_failed` or `reload_failed`; the provider shows 200 | [#442](https://github.com/khaines/blogflow/issues/442) |
@@ -295,6 +303,7 @@ rules](../../deployment-guide.md#repository-url-rules).
 | D-3 | Two request budgets plus one log budget | An unauthenticated caller sharing an address with the provider must not be able to starve a real delivery (G6) |
 | D-4 | Settings and the secret are applied at startup only | A read at reload cannot deliver a rotation: the delivery that would load the new secret is signed with it and refused before the read (G17) |
 | D-5 | A failed configuration or theme reload does not fail the delivery | Publishing content is worth more than withholding it for a configuration error, and the old configuration is still valid (G12) |
+| D-6 | A verified delivery over the budget still gets `429` and starts no pull | The verified budget is charged only for signature-verified deliveries that pass the event and branch filters; past it the answer is `429`, no pull starts, and BlogFlow logs at most one WARN per address and minute, counted as `outcome="verified_budget_exceeded"` (G6). When BlogFlow pulls, the 10-second minimum gap between pull starts allows at most six delivery-triggered starts per minute, so with the default `rate_limit` (10 per minute) the budget is a tripwire rather than a rate limit; with `rate_limit` set to six per minute or less the budget is the effective cap. Without a puller it is the only per-address cap on synchronous rescans, which a leaked secret could otherwise repeat at will. Accepted cost: GitHub does not automatically redeliver failed webhook deliveries, so a push whose delivery got `429` goes online at the next accepted delivery, once the pull or rescan it starts succeeds, at a restart, at a manual redelivery (which can itself get a `429`) within GitHub's 3-day window, or at a later successful pull on `sync.poll_interval` when a puller is wired and the interval is set (a failed pull rescans nothing; G10). The guide's [Pattern 3 security notes](../../deployment-guide.md#pattern-3-kubernetes--webhook--go-git-pull) hold the operator recovery |
 
 ## 10 · References
 

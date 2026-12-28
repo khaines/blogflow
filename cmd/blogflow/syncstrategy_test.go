@@ -366,6 +366,74 @@ func TestBuildSyncStrategy_PollIntervalIgnored(t *testing.T) {
 	}
 }
 
+// A branch_filter that differs from the branch BlogFlow pulls gets one WARN
+// at startup, with the two effect texts; every arm without a puller, and
+// every configuration that matches, gets none.
+func TestBuildSyncStrategy_BranchFilterMismatch(t *testing.T) {
+	const repo = "https://github.com/org/content.git"
+	const noInterval = "a push to the pulled branch starts no pull, so the site shows it only after a restart or a delivery that starts a pull"
+	const withInterval = "a push to the pulled branch starts no pull; BlogFlow picks it up on the next pull on sync.poll_interval that succeeds, which can be more than one interval later"
+
+	for _, tc := range []struct {
+		name, strategy, repo, interval, filter, branch string
+		puller, cfgBranchDiffers                       bool
+		effect                                         string // empty: no WARN
+	}{
+		{name: "mismatch without an interval", strategy: "webhook", repo: repo, filter: "main", branch: "trunk", puller: true, effect: noInterval},
+		{name: "mismatch with an interval", strategy: "webhook", repo: repo, interval: "5m", filter: "main", branch: "trunk", puller: true, effect: withInterval},
+		{name: "equal values", strategy: "webhook", repo: repo, filter: "trunk", branch: "trunk", puller: true},
+		{name: "empty filter", strategy: "webhook", repo: repo, filter: "", branch: "trunk", puller: true},
+		{name: "no puller", strategy: "webhook", repo: repo, filter: "main", branch: "trunk"},
+		{name: "no repo", strategy: "webhook", filter: "main", branch: "trunk", puller: true},
+		{name: "poll strategy", strategy: "poll", repo: repo, interval: "5m", filter: "main", branch: "trunk", puller: true},
+		// The comparison uses the branch that is really pulled, not cfg.Sync.Branch:
+		// the file names trunk, the pull target is main, and the filter matches the
+		// pull target.
+		{name: "file branch differs, filter matches the pulled branch", strategy: "webhook", repo: repo, filter: "main", branch: "main", puller: true, cfgBranchDiffers: true},
+		// A flag-driven match does not warn: --content-branch wins, and the filter
+		// equals the flag value.
+		{name: "flag-driven match", strategy: "webhook", repo: repo, filter: "develop", branch: "develop", puller: true},
+		{name: "flag-driven mismatch", strategy: "webhook", repo: repo, filter: "main", branch: "develop", puller: true, effect: noInterval},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := builderConfig(tc.strategy, tc.repo)
+			cfg.Sync.PollInterval = tc.interval
+			cfg.Sync.Webhook.BranchFilter = tc.filter
+			if tc.cfgBranchDiffers {
+				cfg.Sync.Branch = "trunk"
+			}
+			var puller gitops.PullExecutor
+			if tc.puller {
+				puller = newBuilderPuller()
+			}
+			logs := newLogBuffer()
+
+			if _, err := buildSyncStrategy(cfg, func() error { return nil }, nil, "", puller, tc.branch, "/data/content", "/data/content", builderIP{}, builderLogger(logs)); err != nil {
+				t.Fatalf("buildSyncStrategy: %v", err)
+			}
+
+			var lines []string
+			for line := range strings.Lines(logs.String()) {
+				if strings.Contains(line, "sync.webhook.branch_filter differs from the branch BlogFlow pulls") {
+					lines = append(lines, line)
+				}
+			}
+			if tc.effect == "" {
+				if len(lines) != 0 {
+					t.Errorf("unexpected WARN:\n%s", logs.String())
+				}
+
+				return
+			}
+			want := `level=WARN msg="sync.webhook.branch_filter differs from the branch BlogFlow pulls" strategy=` +
+				tc.strategy + ` branch_filter=` + tc.filter + ` branch=` + tc.branch + ` effect="` + tc.effect + `"`
+			if len(lines) != 1 || !strings.Contains(lines[0], want) {
+				t.Errorf("lines = %q, want one with %q", lines, want)
+			}
+		})
+	}
+}
+
 // With sync.poll_interval, the wired webhook strategy pulls without a delivery,
 // and its start line says how often.
 func TestBuildSyncStrategy_WebhookPullsOnInterval(t *testing.T) {

@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/khaines/blogflow/internal/config"
 )
@@ -148,16 +150,39 @@ const (
 	warnReasonOverBudget    = "verified_budget"
 )
 
-// maxEchoedRefLen bounds the payload ref echoed back for a skipped branch.
+// maxEchoedRefLen bounds a request-supplied value that the handler echoes in
+// an answer or repeats in a log line: the skipped ref, an event name, a
+// delivery ID and a panic message.
 const maxEchoedRefLen = 256
 
-// truncatedEcho shortens a request-supplied value that a log line echoes.
+// truncatedEcho cleans a request-supplied value that the handler echoes in an
+// answer or repeats in a log line. It keeps only printable runes, so control
+// and format characters (terminal escapes, bidi overrides, zero-width
+// joiners) never reach the line or the header, and an invalid UTF-8 byte
+// becomes U+FFFD; then it cuts the result to at most maxEchoedRefLen bytes on
+// a UTF-8 rune boundary. The result holds printable runes only, is valid
+// UTF-8, and is at most 256 bytes. The cleaning runs before the cut, so the
+// cut never splits a character.
 func truncatedEcho(value string) string {
-	if len(value) > maxEchoedRefLen {
-		return value[:maxEchoedRefLen]
+	var b strings.Builder
+	b.Grow(len(value))
+	for _, r := range value {
+		if unicode.IsPrint(r) {
+			b.WriteRune(r)
+		}
 	}
 
-	return value
+	s := b.String()
+	if len(s) <= maxEchoedRefLen {
+		return s
+	}
+
+	cut := maxEchoedRefLen
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+
+	return s[:cut]
 }
 
 func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
@@ -286,10 +311,11 @@ func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
 			expectedRef := "refs/heads/" + w.config.BranchFilter
 			if payload.Ref != expectedRef {
 				webhookRequestsTotal.WithLabelValues(outcomeBranchSkipped).Inc()
-				w.logger.Debug("ignoring push to non-matching branch",
-					"ref", payload.Ref, "filter", w.config.BranchFilter)
 				ref := truncatedEcho(payload.Ref)
+				w.logger.Debug("ignoring push to non-matching branch",
+					"ref", ref, "filter", w.config.BranchFilter)
 				rw.Header().Set("X-Blogflow-Branch-Skipped", ref)
+				rw.Header().Set("Content-Type", "text/plain; charset=utf-8")
 				rw.WriteHeader(http.StatusAccepted)
 				_, _ = fmt.Fprintf(rw, "%s (no action)", ref)
 				return
