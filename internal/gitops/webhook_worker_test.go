@@ -14,10 +14,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/khaines/blogflow/internal/config"
@@ -826,59 +828,55 @@ func TestWebhookWorker_GapBetweenPullStarts(t *testing.T) {
 }
 
 // TestWebhook_ReplayedBodyWithRotatedDeliveryIDsAndIPsIsBounded pins the F13
-// ruling: one captured signed body replayed with a fresh delivery ID and IP each
-// time still cannot drive more than one pull per webhookMinPullGap.
+// ruling: one captured signed body replayed with a fresh delivery ID and IP
+// each time still cannot drive more than one pull per webhookMinPullGap.
+// The run is on the fake clock, so the bound is deterministic.
 func TestWebhook_ReplayedBodyWithRotatedDeliveryIDsAndIPsIsBounded(t *testing.T) {
 	const gap = 200 * time.Millisecond
 	setWebhookGap(t, gap)
 
-	h := newWorkerHarness(t)
-	h.start(t)
+	synctest.Test(t, func(t *testing.T) {
+		w := startTimed(t, "webhook", "", takes(50*time.Millisecond, false), nil)
+		defer w.stop()
 
-	const replays = 5
-	begin := time.Now()
-	for i := range replays {
-		// A new delivery ID and a new source IP each time: nothing in the handler
-		// distinguishes a replay from a real push.
-		payload, _ := json.Marshal(map[string]string{"ref": "refs/heads/main"})
-		req := httptest.NewRequest(http.MethodPost, "/hooks/git", bytes.NewReader(payload))
-		req.Header.Set("X-Hub-Signature-256", signWorkerPayload(payload))
-		req.Header.Set("X-GitHub-Event", "push")
-		req.Header.Set("X-GitHub-Delivery", fmt.Sprintf("replay-%d", i))
-		req.RemoteAddr = fmt.Sprintf("198.51.100.%d:5555", i+1)
+		// A new delivery ID and a new source IP each time: nothing in the
+		// handler distinguishes a replay from a real push.
+		replay := func(i int) {
+			t.Helper()
 
-		rec := httptest.NewRecorder()
-		h.ws.Handler().ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("replay %d status = %d, want 200", i, rec.Code)
+			payload, err := json.Marshal(map[string]string{"ref": "refs/heads/main"})
+			must(t, err)
+			req := httptest.NewRequest(http.MethodPost, "/hooks/git", bytes.NewReader(payload))
+			req.Header.Set("X-Hub-Signature-256", signWorkerPayload(payload))
+			req.Header.Set("X-GitHub-Event", "push")
+			req.Header.Set("X-GitHub-Delivery", fmt.Sprintf("replay-%d", i))
+			req.RemoteAddr = fmt.Sprintf("198.51.100.%d:5555", i+1)
+
+			rec := httptest.NewRecorder()
+			w.hook.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Errorf("replay %d status = %d, want 200", i, rec.Code)
+			}
 		}
-	}
-	elapsed := time.Since(begin)
 
-	// Let the last deferred pull run.
-	time.Sleep(gap)
-	h.ws.mu.Lock()
-	cancel := h.ws.cancel
-	h.ws.mu.Unlock()
-	cancel()
-	<-h.ws.done
-
-	starts := h.puller.started()
-	// The bound: a pull per gap, plus the one that may start immediately.
-	limit := int(elapsed/gap) + 2
-	if len(starts) > limit {
-		t.Fatalf("%d pull starts for %d replays over %s with a %s gap, want at most %d", len(starts), replays, elapsed, gap, limit)
-	}
-	if len(starts) == 0 {
-		t.Fatal("no pull ran at all: the gap must defer, not drop")
-	}
-	// The fake stamps a little after the worker's own stamp, so allow a small margin.
-	const tolerance = 5 * time.Millisecond
-	for i := 1; i < len(starts); i++ {
-		if d := starts[i].Sub(starts[i-1]); d < gap-tolerance {
-			t.Fatalf("pull starts %d and %d are %s apart, want >= %s (tolerance %s)", i-1, i, d, gap, tolerance)
+		replay(0)
+		w.at(10 * time.Millisecond) // the first pull starts and is gated open
+		for i := 1; i < 5; i++ {
+			replay(i) // within the gap: they fold into the pull after it
 		}
-	}
+		w.at(2 * time.Second)
+
+		w.mu.Lock()
+		starts := slices.Clone(w.starts)
+		w.mu.Unlock()
+		if len(starts) != 2 {
+			t.Fatalf("%d pull starts for 5 replays on the fake clock, want 2: %v",
+				len(starts), starts)
+		}
+		if d := starts[1] - starts[0]; d < gap {
+			t.Fatalf("pull starts are %s apart, want at least %s (the gap must defer, not drop)", d, gap)
+		}
+	})
 }
 
 // TestWebhook_VerifiedBudget429EnqueuesNothing pins I6's budget arm.

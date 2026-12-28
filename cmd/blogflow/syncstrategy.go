@@ -57,6 +57,7 @@ func buildSyncStrategy(
 		warnWebhookAllowlistWithoutProxy(cfg, logger)
 		if p := wirePullTarget(cfg, puller, branch, dest, contentPath, logger); p != nil {
 			s.SetPuller(p, cfg.Sync.Repo, branch, dest)
+			warnBranchFilterMismatch(cfg, branch, logger)
 		} else {
 			warnIgnoredPollInterval(cfg, "BlogFlow does not pull from git: sync.repo or --content is not set, or the git credentials could not be loaded", logger)
 		}
@@ -87,6 +88,37 @@ func warnIgnoredPollInterval(cfg *config.Config, effect string, logger *slog.Log
 	logger.Warn("sync.poll_interval is ignored",
 		"strategy", cfg.Sync.Strategy,
 		"poll_interval", cfg.Sync.PollInterval,
+		"effect", effect,
+	)
+}
+
+// The two effects of a branch_filter that differs from the branch BlogFlow
+// pulls, one per setup. The deployment guide carries the operator rule and
+// quotes both; syncstrategy_test.go asserts them verbatim.
+const (
+	branchFilterNoPullEffect   = "a push to the pulled branch starts no pull, so the site shows it only after a restart or a delivery that starts a pull"
+	branchFilterIntervalEffect = "a push to the pulled branch starts no pull; BlogFlow picks it up on the next pull on sync.poll_interval that succeeds, which can be more than one interval later"
+)
+
+// warnBranchFilterMismatch says, once at startup, that the webhook branch
+// filter is set and differs from the branch BlogFlow pulls: a push to the
+// pulled branch then starts no pull. It runs only where a puller is wired;
+// the no-pull arms already warn through wirePullTarget, and with no repo
+// there is no sync.branch to differ from.
+func warnBranchFilterMismatch(cfg *config.Config, branch string, logger *slog.Logger) {
+	filter := cfg.Sync.Webhook.BranchFilter
+	if filter == "" || filter == branch {
+		return
+	}
+
+	effect := branchFilterNoPullEffect
+	if cfg.Sync.PollInterval != "" {
+		effect = branchFilterIntervalEffect
+	}
+	logger.Warn("sync.webhook.branch_filter differs from the branch BlogFlow pulls",
+		"strategy", cfg.Sync.Strategy,
+		"branch_filter", filter,
+		"branch", branch,
 		"effect", effect,
 	)
 }

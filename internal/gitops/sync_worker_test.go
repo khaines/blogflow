@@ -67,7 +67,7 @@ type timedWorker struct {
 
 func (w *timedWorker) CloneOrPull(ctx context.Context, _, _, _ string) (bool, error) {
 	w.mu.Lock()
-	w.starts = append(w.starts, time.Since(w.begin).Round(time.Second))
+	w.starts = append(w.starts, time.Since(w.begin))
 	call := int64(len(w.starts))
 	w.running++
 	w.overlap = w.overlap || w.running > 1

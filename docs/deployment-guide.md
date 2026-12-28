@@ -743,9 +743,23 @@ sync:
 
 **Set `sync.branch` and `sync.webhook.branch_filter` to the same branch.** Both are `main` by
 default, so if your content is on another branch, set both. If `branch_filter` is set and
-differs, BlogFlow answers a push to `sync.branch` with `202` and does not pull it. With
-`sync.poll_interval`, BlogFlow still publishes that push when it next pulls by itself. It logs no
-warning, but `blogflow_webhook_requests_total{outcome="branch_skipped"}` counts the delivery.
+differs from the branch BlogFlow pulls — the `--content-branch` value if you set it, otherwise
+`sync.branch` — BlogFlow starts no pull for a push to that branch. In the webhook strategy,
+when BlogFlow pulls from git, it logs one WARN at startup, `sync.webhook.branch_filter differs
+from the branch BlogFlow pulls`, with the value of each, and the WARN's `effect` field says
+what that means in your setup. Without `sync.poll_interval`, a push to the pulled branch starts
+no pull, so the site shows it only after a restart or a delivery that starts a pull. With
+`sync.poll_interval`, a push to the pulled branch starts no pull; BlogFlow picks it up on the
+next pull on `sync.poll_interval` that succeeds, which can be more than one interval later. The
+interval counts from the end of the last run, a pull and its rescan, so a push that arrives
+while BlogFlow is pulling waits longer, and a failed pull is followed by another pull one
+interval later. A push to `branch_filter` starts a pull of the pulled branch too, when
+`allowed_events` allows `push` and the verified budget has room. The metric
+`blogflow_webhook_requests_total{outcome="branch_skipped"}` counts a delivery that the branch
+filter skips. Without `sync.poll_interval`, correcting `branch_filter` is what lets a push to
+the pulled branch start a pull; with it, correcting `branch_filter` is optional, because the
+pull on the interval publishes such a push once a pull succeeds. 0.6.0 and older log no
+warning for it.
 
 ### GitHub Webhook Setup
 
@@ -1165,8 +1179,11 @@ defaults to `AuthNone`.
   - **Verified deliveries** — correctly signed deliveries that pass the
     event and branch filters (the ones that would reload content). Past
     this budget they get 429. Pushes to other branches and filtered events
-    do not use it up. A 429 here means that push was not applied; content
-    catches up on the next pull, so alert on
+    do not use it up. A 429 here means that push was not applied. It goes online at the next
+    accepted delivery, once the pull or rescan it starts succeeds, at a restart, at a manual
+    redelivery (which can itself get a `429`) within GitHub's 3-day window, or, when BlogFlow
+    pulls and `sync.poll_interval` is set, at a later pull on the interval that succeeds;
+    GitHub does not automatically redeliver failed deliveries. Alert on
     `verified_budget_exceeded` and raise `rate_limit` if it fires.
 
     For requests that pass the signature check and are then refused, for their event, their
@@ -1308,7 +1325,7 @@ for full setup instructions.
 
 This needs a version after 0.6.0. With `sync.strategy: webhook`, you can also set
 `sync.poll_interval`. BlogFlow then pulls after a delivery, and also by itself when this time
-has passed since the end of its last pull.
+has passed since the end of the last run.
 
 - **With one replica,** BlogFlow tries a failed pull or reload again without a new delivery.
 - **With several replicas,** those that did not receive the delivery follow the repository
@@ -4059,8 +4076,12 @@ delivery IDs would stop nobody.
   client address limits them. Let only your sender's addresses reach the webhook path.
 - **What it can block:** repeats use up the budget of the address they come from. If your Git
   provider reaches BlogFlow from the same address, for example behind a proxy that is not in
-  `server.trusted_proxy_cidrs`, a real push can get `429`. It is then not published until the
-  next pull. List the proxy, and after a `429` push again.
+  `server.trusted_proxy_cidrs`, a real push can get `429`. A 429 here means that push was not
+  applied. It goes online at the next accepted delivery, once the pull or rescan it starts
+  succeeds, at a restart, at a manual redelivery (which can itself get a `429`) within GitHub's
+  3-day window, or, when BlogFlow pulls and `sync.poll_interval` is set, at a later pull on the
+  interval that succeeds; GitHub does not automatically redeliver failed deliveries. List the
+  proxy, and after a `429` push again.
 - **If you think that somebody captured a delivery,**
   [replace the secret](#replace-the-webhook-secret).
 
