@@ -88,14 +88,19 @@ files, swap files, and `.git` paths are ignored.
 A directory with such a file that you create in or move into the content directory
 also triggers a reload. A link to a directory, or a directory with an ignored name such
 as `node_modules`, `vendor` or `dist`, starts no reload.
-If you move a whole directory of posts out of the content directory, no reload
-starts, and its posts stay online. This includes moving it to the Trash in a file
-manager. To take them offline, restart BlogFlow, then check that each
-`/posts/<slug>` answers `404`.
+Moving a whole directory that holds such a file out of the content directory also
+triggers a reload, and its posts answer `404` afterwards — including moving it to the
+Trash in a file manager. Renaming a directory that has subdirectories needs no restart,
+also on Linux.
 
-On Linux, restart BlogFlow after you rename a directory that has subdirectories. Until
-then, a directory that you create in, or move into, one of those subdirectories starts no
-reload.
+If the content directory itself is a link, BlogFlow follows it when it starts and
+watches the directory it leads to, and the start log names both. Replacing that link
+later needs a restart. A link that git-sync manages belongs to the
+[sidecar strategy](#pattern-2-kubernetes--git-sync-sidecar), which follows its swaps.
+
+If a reload fails, the previous content stays online, and BlogFlow tries again when the
+next change to a watched file arrives — a `.md`, `.html`, `.css` or `.yaml` file, not a
+temporary or swap file — or when it restarts.
 
 ### Option A: docker compose
 

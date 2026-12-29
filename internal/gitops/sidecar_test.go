@@ -7,12 +7,14 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 func sidecarTestLogger() *slog.Logger {
@@ -183,5 +185,95 @@ func TestSidecarStrategy_ReloadMovesFreshnessGauge(t *testing.T) {
 	s2.reload(time.Now(), false, false, false)
 	if got := gaugeValue(t, "sidecar"); got != after {
 		t.Errorf("the freshness gauge moved from %v to %v on a failed reload", after, got)
+	}
+}
+
+// A panic during a sidecar reload is recovered for that reload: it is counted
+// as a failed reload, tried again after the wait, and the log carries the
+// redacted panic value and the stack on the ERROR line only. The test binary
+// itself fails if the recover is removed.
+func TestSidecarStrategy_ReloadPanicIsRecoveredCountedAndRetried(t *testing.T) {
+	var calls atomic.Int32
+	logger, buf := sidecarBufferLogger()
+	s := NewSidecarStrategy(func() error {
+		calls.Add(1)
+		panic("rescan failed for https://u:secret@host/p?token=abc123")
+	}, logger)
+	s.SetDir("/data/content/current")
+	stub := &relinkStub{}
+	stub.set("/data/content/.worktrees/"+sidecarCommitB, true, nil)
+	s.SetRelinker(stub.relinker, sidecarCommitA)
+
+	now := time.Now()
+	failedBefore := testutil.ToFloat64(syncReloadTotal.WithLabelValues("sidecar", reloadOutcomeReloadFailed))
+
+	s.step(now, false) // the layer changed: the reload panics
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("the panicking reload ran %d times, want 1", got)
+	}
+	line := buf.String()
+	for _, want := range []string{"action=reload_panicked", "stage=reload", "[REDACTED]", "stack="} {
+		if !strings.Contains(line, want) {
+			t.Errorf("the panic line lacks %q: %s", want, line)
+		}
+	}
+	for _, forbidden := range []string{"secret@host", "token=abc123"} {
+		if strings.Contains(line, forbidden) {
+			t.Errorf("the log carries %q unredacted: %s", forbidden, line)
+		}
+	}
+	if got := testutil.ToFloat64(syncReloadTotal.WithLabelValues("sidecar", reloadOutcomeReloadFailed)) - failedBefore; got != 1 {
+		t.Errorf("the panic was counted %v times, want 1", got)
+	}
+
+	// An event during a lasting panic is a new failure: the stored failureLog
+	// is reset, so the same panic logs at ERROR again and counts again.
+	s.step(now.Add(time.Second), true)
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("the in-place event did not reload after the panic; %d reloads, want 2", got)
+	}
+	line = buf.String()
+	if got := strings.Count(line, "level=ERROR"); got != 2 {
+		t.Errorf("the in-place panic was logged at ERROR %d times, want 2: %s", got, line)
+	}
+	if got := strings.Count(line, "action=reload_panicked"); got != 2 {
+		t.Errorf("the in-place panic line lacks action=reload_panicked %d times, want 2: %s", got, line)
+	}
+	if got := testutil.ToFloat64(syncReloadTotal.WithLabelValues("sidecar", reloadOutcomeReloadFailed)) - failedBefore; got != 2 {
+		t.Errorf("the in-place panic was counted %v times, want 2", got)
+	}
+
+	// Inside the wait, the same directory is not tried again. The layer is
+	// where the last check left it: only the wait stands between now and a
+	// retry.
+	stub.set("/data/content/.worktrees/"+sidecarCommitB, false, nil)
+	s.step(now.Add(10*time.Second), false)
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("the same directory was retried after 10 s; %d reloads, want 2", got)
+	}
+
+	// After the wait it is tried again: the same panic is paced like any other
+	// failure, and the DEBUG repeat carries the stored, redacted reason only.
+	s.step(now.Add(sidecarRetryEvery+time.Second), false)
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("the wait did not end in a retry; %d reloads, want 3", got)
+	}
+	line = buf.String()
+	if got := strings.Count(line, "level=ERROR"); got != 2 {
+		t.Errorf("the repeated panic was logged at ERROR %d times, want 2: %s", got, line)
+	}
+	if !strings.Contains(line, "content reload still failing") {
+		t.Errorf("the repeat was not logged at DEBUG: %s", line)
+	}
+	if !strings.Contains(line, "https://[REDACTED]@host/p?[REDACTED]") {
+		t.Errorf("the stored reason is not the redacted panic text: %s", line)
+	}
+	for _, forbidden := range []string{"secret@host", "token=abc123"} {
+		if strings.Contains(line, forbidden) {
+			t.Errorf("the log carries %q unredacted: %s", forbidden, line)
+		}
+	}
+	if got := testutil.ToFloat64(syncReloadTotal.WithLabelValues("sidecar", reloadOutcomeReloadFailed)) - failedBefore; got != 3 {
+		t.Errorf("the retried panic was counted %v times in total, want 3", got)
 	}
 }
