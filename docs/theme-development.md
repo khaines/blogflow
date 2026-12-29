@@ -479,9 +479,12 @@ files can return an error 500. See
 - **Lookup cache**: a lower layer's answer is remembered (up to 100,000 names) and skips
   the layers above, so an overriding file appears only after a content reload or a restart
 - **Hot reload**: a content reload reads the templates again. With the `sidecar` strategy,
-  BlogFlow also follows git-sync's link in `--content`
-  ([Pattern 2](deployment-guide.md#key-sidecar-excerpt)). If you point any other link to a
-  theme, content or config directory at another directory, restart BlogFlow
+  BlogFlow also follows git-sync's links in `--content`, `--theme` and `--config` under the
+  same rules: another full commit hash in the same place, or nothing
+  ([What BlogFlow follows](deployment-guide.md#what-blogflow-follows)). Following the
+  `--theme` and `--config` links needs a version after 0.6.0; 0.6.0 and older read those
+  two paths only when they start. If you point a link in any of the three paths at another
+  directory, restart BlogFlow after each switch
 
 ---
 

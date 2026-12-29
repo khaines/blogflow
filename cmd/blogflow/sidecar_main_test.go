@@ -235,6 +235,81 @@ func TestMainSidecarFollowsTheLink(t *testing.T) {
 	}
 }
 
+// sidecarFullVolume builds a content volume whose checkouts hold content,
+// configuration and theme, as one repository that serves all three would, and
+// a link that names the first checkout.
+func sidecarFullVolume(t *testing.T) string {
+	t.Helper()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	volume := filepath.Join(base, "content")
+	for commit, body := range map[string]string{sidecarMainCommitA: "A", sidecarMainCommitB: "B"} {
+		root := filepath.Join(volume, ".worktrees", commit)
+		for _, dir := range []string{"posts", "config", "theme/static/css", "theme/templates/partials"} {
+			if err := os.MkdirAll(filepath.Join(root, dir), 0o750); err != nil {
+				t.Fatal(err)
+			}
+		}
+		files := map[string]string{
+			"posts/hello.md":                          "---\ntitle: \"Hello " + body + "\"\nslug: \"hello\"\ndate: 2026-01-01\n---\n\n" + body + "\n",
+			"config/site.yaml":                        "site:\n  title: \"Config " + body + "\"\n  base_url: \"http://localhost:8080\"\n  homepage: static:home.html\ncontent:\n  posts_dir: posts\n",
+			"config/home.html":                        "<p>Home " + body + "</p>\n",
+			"theme/static/css/theme.css":              "/* theme " + body + " */\n",
+			"theme/templates/partials/post-meta.html": "{{define \"post-meta\"}}<div class=\"post-meta\">meta " + body + "</div>{{end}}\n",
+		}
+		for name, content := range files {
+			if err := os.WriteFile(filepath.Join(root, name), []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := os.Symlink(".worktrees/"+sidecarMainCommitA, filepath.Join(volume, "current")); err != nil {
+		t.Fatal(err)
+	}
+	return volume
+}
+
+// TestMainSidecarFollowsThemeAndConfigLinks is the production wiring end to end
+// for #440: one git-sync link feeds --content, --theme and --config, and one
+// switch moves every layer without a restart. The replaced checkout stays, so a
+// stale value cannot be confused with a layer that fell back to a lower one.
+func TestMainSidecarFollowsThemeAndConfigLinks(t *testing.T) {
+	if testing.Short() {
+		t.Skip("subprocess test")
+	}
+	bin := buildBlogflowBinary(t)
+	volume := sidecarFullVolume(t)
+	content := filepath.Join(volume, "current")
+	_, port, log := sidecarMainStart(t, bin,
+		[]string{"--content", content, "--theme", filepath.Join(content, "theme"), "--config", filepath.Join(content, "config")},
+		[]string{"BLOGFLOW_SYNC_STRATEGY=sidecar"})
+
+	// Each row names the layer it proves: the post body (content), the page
+	// title (site.yaml through the configuration overlay), the post-meta marker
+	// (the theme layer, re-parsed), the static homepage (the configuration
+	// layer of the content overlay, per request) and the theme's static file
+	// (the theme layer, per request).
+	rows := func(body string) []struct{ path, want string } {
+		return []struct{ path, want string }{
+			{"/posts/hello", "Hello " + body},
+			{"/posts/hello", "Config " + body},
+			{"/posts/hello", "meta " + body},
+			{"/", "Home " + body},
+			{"/static/css/theme.css", "theme " + body},
+		}
+	}
+	for _, row := range rows("A") {
+		sidecarMainWaitFor(t, port, row.path, row.want, log)
+	}
+
+	sidecarMainPublish(t, volume, sidecarMainCommitB, "")
+	for _, row := range rows("B") {
+		sidecarMainWaitFor(t, port, row.path, row.want, log)
+	}
+}
+
 // TestMainSidecarReloadMetrics scrapes the real binary's ops port: the three
 // outcomes exist at 0 from the start, and a switch counts one published reload.
 func TestMainSidecarReloadMetrics(t *testing.T) {
@@ -347,11 +422,13 @@ func TestMainSidecarWithoutContentLogsAnError(t *testing.T) {
 	}
 }
 
-// TestMainWarnsAboutLinksThatAreNotFollowed pins the two startup warnings that say
-// a path keeps the directory it has: a theme or config path inside a checkout, and
-// a link in the --content path that names no checkout.
+// TestMainWarnsAboutLinksThatAreNotFollowed pins the startup warnings that say
+// a path keeps the directory it has: a link in the --content path that names no
+// checkout, and — only when the sidecar has no --content, so no relinker is
+// wired and no link is followed — a theme or config path inside a checkout.
 //
-// A healthy git-sync link and every other strategy log neither of them.
+// A healthy git-sync link, a followed theme or config link, and every other
+// strategy log neither of them.
 func TestMainWarnsAboutLinksThatAreNotFollowed(t *testing.T) {
 	if testing.Short() {
 		t.Skip("subprocess test")
@@ -408,14 +485,23 @@ func TestMainWarnsAboutLinksThatAreNotFollowed(t *testing.T) {
 			"the theme inside a checkout",
 			[]string{"--content", filepath.Join(volume, "current"), "--theme", filepath.Join(volume, "current", "theme"), "--config", cfg},
 			[]string{"BLOGFLOW_SYNC_STRATEGY=sidecar"},
-			[]string{checkoutWarn, "flag=--theme", "dir=" + filepath.Join(volume, "current", "theme")},
-			[]string{contentWarn},
+			nil,
+			[]string{checkoutWarn, contentWarn},
 		},
 		{
 			"the config inside a checkout",
 			[]string{"--content", filepath.Join(volume, "current"), "--config", filepath.Join(volume, "current", "config")},
 			[]string{"BLOGFLOW_SYNC_STRATEGY=sidecar"},
-			[]string{checkoutWarn, "flag=--config"},
+			nil,
+			[]string{checkoutWarn, contentWarn},
+		},
+		{
+			// No --content: buildSyncStrategy wires no relinker, so nothing is
+			// followed and the theme inside a checkout is still reported.
+			"the sidecar without --content does not follow the theme",
+			[]string{"--theme", filepath.Join(volume, "current", "theme")},
+			[]string{"BLOGFLOW_SYNC_STRATEGY=sidecar"},
+			[]string{checkoutWarn, "flag=--theme", "dir=" + filepath.Join(volume, "current", "theme")},
 			[]string{contentWarn},
 		},
 		{
