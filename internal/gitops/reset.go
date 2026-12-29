@@ -225,7 +225,10 @@ func fetchRefSpec(branch string) gitconfig.RefSpec {
 // set, a directory above one or the directory of a submodule in it. The names to
 // remove come from the disk, never the index; symlinks are not followed. At the
 // top level .git, in any case, and the reserved namespace stay. It goes on after
-// a failure. left holds failed removals only; unread says that it could not look.
+// a failure. left holds failed removals only; unread says that it could not
+// look. Both are bounded: a message names at most maxCleanupEntriesNamed of the
+// failures plus the total, so thousands of failures cost no megabyte message
+// and no seconds of joining (#512).
 func (p *Puller) cleanCheckout(repo *git.Repository, destPath string) (left, unread error) {
 	idx, err := repo.Storer.Index()
 	if err != nil {
@@ -253,10 +256,13 @@ func (p *Puller) cleanCheckout(repo *git.Repository, destPath string) (left, unr
 		}
 	}
 
+	var leftErrs, unreadErrs []error
 	var clean func(rel string)
 	clean = func(rel string) {
 		entries, err := os.ReadDir(filepath.Join(destPath, rel))
-		unread = errors.Join(unread, err)
+		if err != nil {
+			unreadErrs = append(unreadErrs, fmt.Errorf("read %s: %w", filepath.Join(destPath, rel), err))
+		}
 		for _, e := range entries {
 			if rel == "" && (strings.EqualFold(e.Name(), ".git") || hasReservedPrefix(e.Name())) {
 				continue
@@ -271,14 +277,56 @@ func (p *Puller) cleanCheckout(repo *git.Repository, destPath string) (left, unr
 				// Not in the index: left to the reset.
 			default:
 				if err := vfs.removeAll(filepath.Join(destPath, name)); err != nil {
-					left = errors.Join(left, fmt.Errorf("remove %s: %w", name, err))
+					leftErrs = append(leftErrs, fmt.Errorf("remove %s: %w", name, err))
 				}
 			}
 		}
 	}
 	clean("")
-	return left, unread
+	return boundedCleanupErrors(leftErrs), boundedCleanupErrors(unreadErrs)
 }
+
+// maxCleanupEntriesNamed is how many cleanup failures a message names; the
+// rest are counted. A mount point or one bad folder gives a single error;
+// thousands of failures must not build a megabyte message, or spend seconds
+// joining them one at a time (#512).
+const maxCleanupEntriesNamed = 5
+
+// boundedCleanupErrors stores at most maxCleanupEntriesNamed of the collected
+// failures and the total, so building and rendering the message stay cheap
+// however many entries failed. An empty list is nil.
+func boundedCleanupErrors(errs []error) error {
+	if len(errs) == 0 {
+		return nil
+	}
+	shown := errs
+	if len(shown) > maxCleanupEntriesNamed {
+		shown = shown[:maxCleanupEntriesNamed]
+	}
+
+	return &boundedCleanupError{shown: shown, total: len(errs)}
+}
+
+type boundedCleanupError struct {
+	shown []error
+	total int
+}
+
+func (e *boundedCleanupError) Error() string {
+	parts := make([]string, 0, len(e.shown))
+	for _, err := range e.shown {
+		parts = append(parts, err.Error())
+	}
+	msg := strings.Join(parts, "; ")
+	if more := e.total - len(e.shown); more > 0 {
+		msg += fmt.Sprintf("; and %d more", more)
+	}
+
+	return msg
+}
+
+// Unwrap keeps errors.Is and errors.As working over the named failures.
+func (e *boundedCleanupError) Unwrap() []error { return e.shown }
 
 // markSynced trusts a complete clone, or resets it first if the directory held
 // files: a clone keeps them, and one may be a post that was removed since.

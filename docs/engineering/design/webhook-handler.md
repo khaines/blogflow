@@ -106,6 +106,15 @@ from the end of the last pull and its rescan, whatever started them.
 and, if `sync.poll_interval` is set, at the latest when the interval has passed. Without the
 interval, it does not try again by itself. The first of these pulls that succeeds is followed
 by a rescan, even if it finds no new commit. Nothing limits how long the failures can last.
+A download that fails repeatedly — the first clone, or a re-clone — is instead retried with
+exponential back-off, one minute doubling to a cap of one hour (guide,
+[Volume strategy](../../deployment-guide.md#volume-strategy)): a sync inside the window is acked
+like any other delivery and skips the clone or re-clone download — a first clone is skipped outright; on the
+re-clone path the tick attempts the pull first (which may rewrite `.git/config` and may attempt a
+fetch), and a pull that fails with a local repository error again skips the re-clone; the sync counts as `pull_failed` and logs `action=download_deferred`, which names the
+next attempt. Without the interval, nothing retries
+when the window closes: push again after that time, or restart. A successful sync, a restart, or
+a call with a different repository URL, branch or content directory clears the back-off.
 
 **G11.** After a failed pull or rescan, the posts, pages and search index of the last
 successful rescan stay online, including posts that a newer commit has removed.

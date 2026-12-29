@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/go-git/go-git/v5"
 	gitconfig "github.com/go-git/go-git/v5/config"
@@ -30,6 +31,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // ErrRepoURLRefused is returned by CloneOrPull when it refuses the repository
@@ -75,6 +77,19 @@ type Puller struct {
 	// foreignScaffoldingWarn warns once that the content repo commits reserved
 	// paths, which the engine never serves and never removes.
 	foreignScaffoldingWarn sync.Once
+
+	// Download back-off: consecutive failed download attempts (a first clone or
+	// a re-clone) are spaced out, from downloadBackoffBase doubling to
+	// downloadBackoffCap. Guarded by mu, with everything else CloneOrPull
+	// holds. A Puller constructed directly (as a test does) has a nil now and
+	// falls back to time.Now through p.clock().
+	now         func() time.Time
+	dlFails     int
+	dlNotBefore time.Time
+	dlRepoURL   string
+	dlBranch    string
+	dlDest      string
+	dlReason    string // redacted text of the last failed attempt
 }
 
 // PullerOption configures optional Puller behaviour.
@@ -118,7 +133,7 @@ func NewPuller(authCfg *AuthConfig, logger *slog.Logger, opts ...PullerOption) (
 		auth = nil // public repos
 	}
 
-	p := &Puller{auth: auth, logger: logger, depth: 1}
+	p := &Puller{auth: auth, logger: logger, depth: 1, now: time.Now}
 	for _, opt := range opts {
 		opt(p)
 	}
@@ -146,6 +161,16 @@ func NewPuller(authCfg *AuthConfig, logger *slog.Logger, opts ...PullerOption) (
 // authentication and remote-side failures leave the files untouched. A reset
 // that fails halfway can leave a mix of two commits on disk; the next successful
 // call resets again.
+//
+// A download that fails repeatedly — a first clone or a re-clone — is retried
+// with exponential back-off (60 s, doubling to a one-hour cap). Inside the
+// window a call for the same repository, branch and destination returns an
+// error naming the next attempt: a deferred download skips the clone or the
+// re-clone. On the re-clone path the pull attempt still runs first — it may
+// rewrite the saved remote in `.git/config` and may attempt a fetch — and the
+// interrupted-re-clone sweep and partial-pack cleanup still run. Any successful
+// call, a restart, or a changed repository URL, branch or destination clears
+// the back-off.
 //
 // CloneOrPull is serialised per Puller: callers must not sync the same content
 // volume concurrently, and every sync path (bootstrap, poll, webhook) must go
@@ -226,6 +251,9 @@ func (p *Puller) CloneOrPull(ctx context.Context, repoURL, branch, destPath stri
 		span.SetAttributes(attribute.String("gitops.operation", "pull"))
 		changed, pullErr := p.pull(ctx, repoURL, branch, destPath, last)
 		if pullErr == nil {
+			// A healthy sync proves the download path is not the problem: a stale
+			// count would otherwise accelerate the next, unrelated deferral.
+			p.clearDownloadBackoffLocked()
 			return changed, nil
 		}
 		// pullErr is already redacted: pull()'s deferred redactError is the single
@@ -249,20 +277,34 @@ func (p *Puller) CloneOrPull(ctx context.Context, repoURL, branch, destPath stri
 			return false, keepErr
 		}
 
+		// A re-clone that has already failed repeatedly is deferred inside the
+		// back-off window. The sweep and the partial-pack cleanup above ran: a
+		// deferral never skips housekeeping.
+		if defErr := p.downloadDeferredLocked(repoURL, branch, destPath); defErr != nil {
+			return false, p.deferDownload(span, defErr)
+		}
 		span.SetAttributes(attribute.Bool("gitops.recloned", true))
 		p.logger.Warn("pull failed with a local repository error, re-cloning",
 			"dest", destPath, "error", pullErr)
 		recloneErr := redactError(p.reclone(ctx, repoURL, branch, destPath))
 		if recloneErr != nil {
+			p.recordDownloadFailureLocked(repoURL, branch, destPath, p.clock(), recloneErr)
 			span.SetStatus(codes.Error, recloneErr.Error())
 			span.RecordError(recloneErr)
 			return false, recloneErr
 		}
 		_ = p.markSynced(span, destPath, branch, false) // no error without a reset
+		p.clearDownloadBackoffLocked()
 		return true, nil
 	}
 
 	span.SetAttributes(attribute.String("gitops.operation", "clone"))
+	// A pre-flight refusal above is never deferred: a refused URL or a bad
+	// branch name is a config error, cheap to repeat, and must reach the caller
+	// as itself.
+	if defErr := p.downloadDeferredLocked(repoURL, branch, destPath); defErr != nil {
+		return false, p.deferDownload(span, defErr)
+	}
 	had, _ := os.ReadDir(destPath) // an error means that there is nothing to keep
 	cloneErr := p.clone(ctx, repoURL, branch, destPath)
 	if cloneErr == nil {
@@ -271,8 +313,13 @@ func (p *Puller) CloneOrPull(ctx context.Context, repoURL, branch, destPath stri
 	}
 	cloneErr = p.acceptLeftovers(span, destPath, cloneErr) // after markSynced, which a leftover must not reach
 	if cloneErr = redactError(cloneErr); cloneErr != nil {
+		// The whole first-clone attempt failed — the download, or the reset after
+		// it: back the next attempt off, like a failed re-clone.
+		p.recordDownloadFailureLocked(repoURL, branch, destPath, p.clock(), cloneErr)
 		span.SetStatus(codes.Error, cloneErr.Error())
 		span.RecordError(cloneErr)
+	} else {
+		p.clearDownloadBackoffLocked()
 	}
 	return cloneErr == nil, cloneErr
 }
@@ -1299,6 +1346,127 @@ func (p *Puller) warnIfRecloneNoSpace(destPath string, err error) {
 			"size the claim backing the content volume (or resources.requests.ephemeral-storage for the default emptyDir) for at least twice the checkout",
 			"dest", destPath, "error", err)
 	})
+}
+
+// Download back-off (#376): a download that fails repeatedly — a first clone
+// or a re-clone against an unreachable remote, a content volume that is full,
+// or a clone cut off at the time limit — is retried with exponential back-off
+// instead of on every tick. The wait is measured from the END of the failed
+// attempt, so a clone that hit the time limit then waits one minute, not one
+// minute from its start. One writer per content volume needs no jitter.
+const (
+	downloadBackoffBase = 60 * time.Second
+	downloadBackoffCap  = time.Hour
+
+	// maxBackoffExponent clamps the shift so the schedule saturates at the cap
+	// without overflowing time.Duration.
+	maxBackoffExponent = 7
+)
+
+// errDownloadDeferred marks a sync whose download (a first clone or a re-clone)
+// BlogFlow skipped inside a back-off window left by repeated download
+// failures. The error names the next attempt. The gate sits after the
+// housekeeping and, on the re-clone path, after the pull attempt: leftover
+// scaffolding and cut-download files may still be removed, and `.git/config`
+// may be rewritten before a deferral.
+var errDownloadDeferred = errors.New("gitops: download deferred after repeated failures")
+
+// downloadDeferredError is the deferral a gated download returns. The last
+// reason is already redacted and travels as text, never as a wrapped chain: a
+// wrapped chain would let errors.Is see the old failure's sentinels through a
+// call that downloaded nothing, and a later errors.As would re-expose it.
+type downloadDeferredError struct {
+	reason  string
+	nextTry time.Time
+	wait    time.Duration
+}
+
+func (e *downloadDeferredError) Error() string {
+	return fmt.Sprintf("%v: last attempt failed: %s; next attempt no earlier than %s",
+		errDownloadDeferred, e.reason, e.nextTry.UTC().Format(time.RFC3339))
+}
+
+func (e *downloadDeferredError) Is(target error) bool { return target == errDownloadDeferred }
+
+// clock reads the time seam. NewPuller sets p.now; a Puller constructed
+// directly (as deadline_test.go does) falls back to time.Now.
+func (p *Puller) clock() time.Time {
+	if p.now != nil {
+		return p.now()
+	}
+	return time.Now()
+}
+
+// downloadDeferredLocked reports whether the next download of this exact
+// (repoURL, branch, destPath) falls inside a back-off window left by failed
+// attempts. It changes no state, except that it clears a window a different
+// repository, branch or destination has made irrelevant. A deferred call
+// neither counts as a failure nor moves the window: only the attempts the gate
+// lets through can do that.
+func (p *Puller) downloadDeferredLocked(repoURL, branch, destPath string) error {
+	if p.dlNotBefore.IsZero() {
+		return nil
+	}
+	if repoURL != p.dlRepoURL || branch != p.dlBranch || destPath != p.dlDest {
+		p.clearDownloadBackoffLocked()
+		return nil
+	}
+	if !p.clock().Before(p.dlNotBefore) {
+		return nil // the window has expired: attempt
+	}
+	return &downloadDeferredError{
+		reason:  p.dlReason,
+		nextTry: p.dlNotBefore,
+		wait:    p.dlNotBefore.Sub(p.clock()),
+	}
+}
+
+// recordDownloadFailureLocked backs the download of this exact
+// (repoURL, branch, destPath) off from the end of the failed attempt. err is
+// redacted here, at the one place the reason is stored: every deferred tick
+// repeats it. A different repository, branch or destination is a different
+// download, so its failure starts a fresh count.
+func (p *Puller) recordDownloadFailureLocked(repoURL, branch, destPath string, end time.Time, err error) {
+	if repoURL != p.dlRepoURL || branch != p.dlBranch || destPath != p.dlDest {
+		p.dlFails = 0
+	}
+	p.dlFails++
+	p.dlRepoURL, p.dlBranch, p.dlDest = repoURL, branch, destPath
+	p.dlReason = redactError(err).Error()
+	exp := p.dlFails - 1
+	if exp > maxBackoffExponent {
+		exp = maxBackoffExponent
+	}
+	wait := downloadBackoffBase << uint(exp)
+	if wait > downloadBackoffCap {
+		wait = downloadBackoffCap
+	}
+	p.dlNotBefore = end.Add(wait)
+}
+
+// clearDownloadBackoffLocked resets the back-off after a successful call.
+func (p *Puller) clearDownloadBackoffLocked() {
+	p.dlFails = 0
+	p.dlNotBefore = time.Time{}
+	p.dlReason = ""
+}
+
+// deferDownload reports a deferred download on the span and returns the error
+// to hand back. The stored reason is already redacted; redactError runs again
+// here as defence in depth. The span carries numbers only: the reason travels
+// in the error, which the caller's log line prints.
+func (p *Puller) deferDownload(span trace.Span, err error) error {
+	var deferred *downloadDeferredError
+	if errors.As(err, &deferred) {
+		span.SetAttributes(
+			attribute.Bool("gitops.download_deferred", true),
+			attribute.Int64("gitops.download_deferred_wait_ms", deferred.wait.Milliseconds()),
+		)
+	}
+	err = redactError(err)
+	span.SetStatus(codes.Error, err.Error())
+	span.RecordError(err)
+	return err
 }
 
 // reclone replaces the checkout at destPath with a fresh clone, without ever

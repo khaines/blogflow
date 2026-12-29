@@ -16,7 +16,11 @@ func TestGitopsMutationsGoThroughTheSeam(t *testing.T) {
 
 	// fsops.go is where the seam is implemented; tests may use os.* freely.
 	allowed := map[string]bool{"fsops.go": true}
-	forbidden := []string{"os.Rename(", "os.Remove(", "os.RemoveAll(", "os.MkdirTemp("}
+	forbidden := []string{
+		"os.Rename(", "os.Remove(", "os.RemoveAll(", "os.MkdirTemp(",
+		"os.WriteFile(", "os.OpenFile(", "os.Mkdir(", "os.MkdirAll(",
+		"os.Symlink(", "os.Create(", "os.Chmod(",
+	}
 
 	entries, err := os.ReadDir(".")
 	if err != nil {

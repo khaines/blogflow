@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"math/rand"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
@@ -728,5 +730,129 @@ func TestCloneOrPull_SparseCloneHoldsOnlyTheSet(t *testing.T) {
 	pull(t, p, url, "main", dest)
 	if len(removed) != 0 {
 		t.Errorf("removed after the reset: %v", removed)
+	}
+}
+
+// #512: building the error of a cleanup in which many entries fail must not
+// cost more than the named few: the message names at most the first five and
+// carries the total.
+func TestBoundedCleanupErrors_BoundedBuild(t *testing.T) {
+	errs := make([]error, 20000)
+	for i := range errs {
+		errs[i] = fmt.Errorf("remove entry%05d: injected", i)
+	}
+	start := time.Now()
+	err := boundedCleanupErrors(errs)
+	msg := err.Error()
+	build := time.Since(start)
+	if build >= 100*time.Millisecond {
+		t.Errorf("building the error for 20,000 failures took %v, want under 100 ms", build)
+	}
+	if len(msg) > 1024 {
+		t.Errorf("the message is %d bytes, want a bounded message", len(msg))
+	}
+	for _, name := range []string{"entry00000", "entry00004"} {
+		if !strings.Contains(msg, name) {
+			t.Errorf("the message does not name %s: %s", name, msg)
+		}
+	}
+	if strings.Contains(msg, "entry00005") {
+		t.Errorf("the message names more than the first five: %s", msg)
+	}
+	if !strings.Contains(msg, "and 19995 more") {
+		t.Errorf("the message does not carry the total: %s", msg)
+	}
+}
+
+// #512: a full checkout in which the first cleanup's removal fails and the
+// reset after it succeeds: the leftover is accepted, and the ERROR names the
+// entry the cleanup could not remove. The commit's other file is updated.
+func TestPull_LeftoverWhenRemovalFailsInFullCheckout(t *testing.T) {
+	up, url, dest, _ := upstreamAndCheckout(t, tree{"posts/a.md": "a", "posts/x": "f"}, 1)
+	p, logs := loggedPuller(t, 1)
+	commitTree(t, up, "main", tree{
+		"posts/a.md": "a2", "posts/x": "submodule",
+		".gitmodules": "[submodule \"posts/x\"]\n\tpath = posts/x\n\turl = ../x\n",
+	})
+	// The removal fails on BlogFlow's seam only; go-git's own calls still
+	// replace the entry, so the reset succeeds and the leftover is accepted.
+	stick(t, "x")
+
+	if !pull(t, p, url, "main", dest) {
+		t.Fatal("the accepted leftover must still publish the update")
+	}
+	out := logs.String()
+	if !strings.Contains(out, "cleanup_incomplete") {
+		t.Errorf("the leftover must be reported at ERROR:\n%s", out)
+	}
+	if !strings.Contains(out, "posts/x") {
+		t.Errorf("the error must name the entry the cleanup could not remove:\n%s", out)
+	}
+	data, err := os.ReadFile(filepath.Join(dest, "posts", "a.md")) //nolint:gosec // G304: fixture path inside the test's own temp dir
+	must(t, err)
+	if got, want := string(data), "a2"; got != want {
+		t.Errorf("posts/a.md = %q, want %q: the commit's file was not updated", got, want)
+	}
+}
+
+// #512 on a real checkout with seven failed removals: the cleanup's error
+// goes through the bounded helper and names the first five plus the total.
+func TestCleanCheckout_BoundedMessageSevenFailures(t *testing.T) {
+	files := tree{"README.md": "r"}
+	for i := range 7 {
+		files[fmt.Sprintf("x%d", i)] = "f"
+	}
+	_, _, dest, p := upstreamAndCheckout(t, files, 1)
+	// The xN entries are out of the sparse set, so the cleanup removes them.
+	p.SparseDirs = []string{"posts"}
+	var names []string
+	for i := range 7 {
+		names = append(names, fmt.Sprintf("x%d", i))
+	}
+	stick(t, names...)
+
+	repo, err := git.PlainOpen(dest)
+	must(t, err)
+	left, unread := p.cleanCheckout(repo, dest)
+	if left == nil {
+		t.Fatal("the seven stuck removals must be reported")
+	}
+	if unread != nil {
+		t.Errorf("unexpected unread error: %v", unread)
+	}
+	msg := left.Error()
+	for _, name := range []string{"x0", "x4", "and 2 more"} {
+		if !strings.Contains(msg, name) {
+			t.Errorf("the message does not carry %q: %s", name, msg)
+		}
+	}
+	for _, name := range []string{"x5", "x6"} {
+		if strings.Contains(msg, name) {
+			t.Errorf("the message names %q beyond the first five: %s", name, msg)
+		}
+	}
+}
+
+// #512: a directory the cleanup cannot read is reported. The reset itself
+// also fails on any unreadable directory (go-git's diff walk cannot list it),
+// so the reporting is pinned here, at the cleanup: a dropped error of reading
+// a directory fails this test.
+func TestCleanCheckout_UnreadableDir(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any directory; the fixture needs a non-root process")
+	}
+	_, _, dest, p := upstreamAndCheckout(t, tree{"posts/a.md": "a", "README.md": "r"}, 1)
+	repo, err := git.PlainOpen(dest)
+	must(t, err)
+	// Traversable but not readable: the cleanup's ReadDir fails.
+	must(t, os.Chmod(filepath.Join(dest, "posts"), 0o111))                  //nolint:gosec // G302: the test makes the directory traversable-but-unreadable
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(dest, "posts"), 0o750) }) //nolint:gosec // G302: the cleanup restores the directory's mode
+
+	left, unread := p.cleanCheckout(repo, dest)
+	if unread == nil {
+		t.Fatal("the unreadable directory must be reported")
+	}
+	if left != nil {
+		t.Errorf("nothing was removed, so no failed removal is expected: %v", left)
 	}
 }

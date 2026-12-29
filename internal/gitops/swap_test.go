@@ -1232,10 +1232,37 @@ func TestCloneOrPull_KeepsRecordWhenRemovalFails(t *testing.T) {
 		}))
 		before := servedSignature(t, destDir)
 
-		restore := injectRemoveAllFailure(t, stagingName)
+		// Fail-once injection: the sweep retries a failed removal within the same
+		// sync (the disposable-names pass), so an every-time failure would let the
+		// retry mask a swallowed first error. Failing once pins the first sync's
+		// own outcome (#378).
+		origRemoveAll := vfs.removeAll
+		var failedOnce bool
+		vfs.removeAll = func(path string) error {
+			if !failedOnce && strings.Contains(filepath.Base(path), stagingName) {
+				failedOnce = true
+				return errors.New("injected removeAll failure")
+			}
+
+			return origRemoveAll(path)
+		}
+		t.Cleanup(func() { vfs.removeAll = origRemoveAll })
 		_, err = p.CloneOrPull(context.Background(), repo, "master", destDir)
+
+		// #378: the restore route reports the failed removal instead of swallowing
+		// it. The record went first on this route, so it is already gone; the
+		// staging dir stays for the next sync, which reclaims it as a disposable
+		// shape (a staging .git with no record).
+		if err == nil {
+			t.Fatal("the first sync must report the failed removal, not converge silently")
+		}
 		assertNoRefusal(t, err, "restore route removal failure")
-		restore()
+		if _, statErr := os.Lstat(filepath.Join(staging, ".git", swapRecordName)); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Fatalf("the record must be gone after the first sync: %v", statErr)
+		}
+		if _, statErr := os.Lstat(staging); statErr != nil {
+			t.Fatalf("the staging dir must survive the first sync for the next one to reclaim: %v", statErr)
+		}
 
 		// The record went first on this route, so the leftovers are the disposable
 		// shapes: the next sync removes them.

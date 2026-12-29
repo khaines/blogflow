@@ -2,6 +2,7 @@ package gitops
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -275,6 +276,34 @@ func (w *syncWorker) runOnce(ctx context.Context, trigger string) {
 				"branch", w.branch,
 				"error", err,
 			)
+
+			return
+		}
+
+		// A download BlogFlow skipped inside a back-off window: the line names
+		// the next attempt instead of promising a retry within sync.poll_interval.
+		var deferred *downloadDeferredError
+		if errors.As(err, &deferred) {
+			w.reloadPending = true
+			recordSyncPull(trigger, syncOutcomePullFailed, pullDur)
+			checkoutPresent := w.checkoutPresent()
+			args := []any{
+				"outcome", syncOutcomePullFailed,
+				"trigger", trigger,
+				"action", "download_deferred",
+				"duration_ms", pullDur.Milliseconds(),
+				"checkout_present", checkoutPresent,
+				"next_attempt", deferred.nextTry.UTC().Format(time.RFC3339),
+				"retry_in_ms", deferred.wait.Milliseconds(),
+				"repo", repo,
+				"branch", w.branch,
+				"error", err,
+			}
+			if checkoutPresent {
+				w.logger.WarnContext(ctx, w.name+" sync: download deferred after repeated failures — still serving the current content; push again after the time named, or restart BlogFlow to retry at once", args...)
+			} else {
+				w.logger.ErrorContext(ctx, w.name+" sync: download deferred after repeated failures and there is no checkout to serve; check the remote, the credentials and the content volume, then push again after the time named or restart BlogFlow to retry at once", args...)
+			}
 
 			return
 		}
