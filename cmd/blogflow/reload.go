@@ -146,6 +146,7 @@ func newContentReloader(
 		// 1. Config reload — may affect content scanning behaviour.
 		if cfgLoader != nil {
 			if _, err := cfgLoader.Reload(); err != nil {
+				gitops.RecordReloadError("config")
 				logger.Error("config reload failed", "error", err)
 			} else {
 				logger.Info("config reloaded")
@@ -155,6 +156,7 @@ func newContentReloader(
 		// 2. Theme reload — re-parse templates from the overlay FS.
 		if themeEngine != nil {
 			if err := themeEngine.Reload(); err != nil {
+				gitops.RecordReloadError("theme")
 				logger.Error("theme reload failed", "error", err)
 			} else {
 				logger.Info("theme reloaded")

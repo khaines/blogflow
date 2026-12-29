@@ -2,6 +2,7 @@ package gitops
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -422,4 +423,50 @@ func TestWatchStrategy_ConcurrentStartStop(t *testing.T) {
 	}()
 	_ = w.Stop(context.Background())
 	<-done
+}
+
+// A successful watch reload moves the freshness gauge; a failed one does not.
+// Not parallel: the gauge is global.
+func TestWatchStrategy_ReloadMovesFreshnessGauge(t *testing.T) {
+	before := gaugeValue(t, "watch")
+	dir := t.TempDir()
+
+	// The first reload succeeds and the second fails, so one test drives both arms.
+	var calls atomic.Int32
+	w := NewWatchStrategy(ContentReloader(func() error {
+		if calls.Add(1) > 1 {
+			return errors.New("boom")
+		}
+		return nil
+	}), watchTestLogger(), dir)
+	w.debounce = 50 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if err := w.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Stop(context.Background()) }()
+
+	time.Sleep(100 * time.Millisecond)
+
+	if err := os.WriteFile(filepath.Join(dir, "post.md"), []byte("# Hello"), 0o644); err != nil { //nolint:gosec // G306: test files
+		t.Fatal(err)
+	}
+	waitForCalls(t, &calls, 1)
+
+	after := gaugeValue(t, "watch")
+	if !(after > before) {
+		t.Errorf("the freshness gauge is %v after a successful reload, want more than %v", after, before)
+	}
+
+	// The failed reload does not move it: the record is on the success arm only.
+	if err := os.WriteFile(filepath.Join(dir, "second.md"), []byte("# Second"), 0o644); err != nil { //nolint:gosec // G306: test files
+		t.Fatal(err)
+	}
+	waitForCalls(t, &calls, 2)
+	if got := gaugeValue(t, "watch"); got != after {
+		t.Errorf("the freshness gauge moved from %v to %v on a failed reload", after, got)
+	}
 }

@@ -369,6 +369,7 @@ func (w *SidecarStrategy) reload(now time.Time, afterSwitch, afterFailure, fresh
 	w.pending = false
 	w.retryAt = time.Time{}
 	recordReload(reloadOutcomeOK)
+	RecordSyncSuccess("sidecar")
 
 	revision := overlayfs.CheckoutRevision(w.dir, w.currentDir)
 	switch {

@@ -84,6 +84,10 @@ func bootstrapContent(cfg *config.Config, contentPath string, logger *slog.Logge
 		return p, branch, dest, nil
 	}
 
+	// The startup pull is not counted in the pull counters, but it did publish
+	// content: record it on the freshness gauge before the log line.
+	gitops.RecordSyncSuccess(cfg.Sync.Strategy)
+
 	if noCheckout != nil {
 		logger.Info("content bootstrap: repository cloned successfully", "repo", safeRepoURL(repoURL), "branch", branch)
 	} else {

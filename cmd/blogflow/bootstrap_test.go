@@ -488,3 +488,77 @@ func TestBootstrapContent_FailedAuthLoadStaysNonFatal(t *testing.T) {
 		t.Errorf("got branch=%q dest=%q, want main and %q", branch, dest, destDir)
 	}
 }
+
+// TestBootstrapContent_FreshnessGauge: a startup pull that succeeds sets the
+// freshness gauge for the configured strategy — checked with two strategies —
+// and leaves the pull counters alone; one that fails leaves the gauge absent.
+// Not parallel: the gauge and the counters are global.
+func TestBootstrapContent_FreshnessGauge(t *testing.T) {
+	gauge := func(strategy string) (float64, bool) {
+		return syncSeries(t, "blogflow_sync_last_success_timestamp_seconds", map[string]string{"strategy": strategy})
+	}
+	pullCount := func(outcome string) float64 {
+		v, ok := syncSeries(t, "blogflow_sync_pull_total", map[string]string{"trigger": "poll", "outcome": outcome})
+		if !ok {
+			t.Fatalf("no series for outcome %q", outcome)
+		}
+		return v
+	}
+
+	// A startup pull that succeeds: the gauge for the configured strategy moves,
+	// the counters do not.
+	cfgSuccess := config.Default()
+	cfgSuccess.Sync.Repo = newLocalBareRepo(t)
+	cfgSuccess.Sync.Branch = "master"
+	cfgSuccess.Sync.Strategy = "poll"
+
+	changedBefore, unchangedBefore := pullCount("changed"), pullCount("unchanged")
+	pollBefore, _ := gauge("poll")
+	if _, _, _, err := bootstrapContent(cfgSuccess, filepath.Join(t.TempDir(), "content"), slog.Default()); err != nil {
+		t.Fatalf("bootstrapContent returned an error: %v", err)
+	}
+	v, ok := gauge("poll")
+	if !ok || v <= pollBefore {
+		t.Fatal("a successful startup pull did not move the poll gauge")
+	}
+	if now := float64(time.Now().Unix()); v < now-60 || v > now+60 {
+		t.Errorf("the gauge is %v, not within 60 s of now", v)
+	}
+	if changedBefore != pullCount("changed") || unchangedBefore != pullCount("unchanged") {
+		t.Error("the startup pull moved the pull counters")
+	}
+
+	// The record names the configured strategy: a second startup pull with
+	// another strategy moves that strategy's gauge and leaves the poll gauge alone.
+	cfgSidecar := config.Default()
+	cfgSidecar.Sync.Repo = newLocalBareRepo(t)
+	cfgSidecar.Sync.Branch = "master"
+	cfgSidecar.Sync.Strategy = "sidecar"
+	sidecarBefore, _ := gauge("sidecar")
+	if _, _, _, err := bootstrapContent(cfgSidecar, filepath.Join(t.TempDir(), "content"), slog.Default()); err != nil {
+		t.Fatalf("bootstrapContent returned an error: %v", err)
+	}
+	v2, ok := gauge("sidecar")
+	if !ok || v2 <= sidecarBefore {
+		t.Fatal("a successful startup pull did not move the sidecar gauge")
+	}
+	if got, _ := gauge("poll"); got != v {
+		t.Errorf("the poll gauge moved to %v, want %v", got, v)
+	}
+
+	// A startup pull that fails moves no gauge. The source is a path that does
+	// not exist, so the failure needs no network, and the comparison is before
+	// and after, not an existence check: other tests bootstrap with the default
+	// strategy and move gauges of their own.
+	cfgFailed := config.Default()
+	cfgFailed.Sync.Repo = filepath.Join(t.TempDir(), "does-not-exist")
+	cfgFailed.Sync.Branch = "main"
+	cfgFailed.Sync.Strategy = "webhook"
+	failedBefore, _ := gauge("webhook")
+	if _, _, _, err := bootstrapContent(cfgFailed, filepath.Join(t.TempDir(), "content"), slog.Default()); err != nil {
+		t.Fatalf("a failed clone must stay non-fatal, got: %v", err)
+	}
+	if got, _ := gauge("webhook"); got != failedBefore {
+		t.Errorf("a failed startup pull moved the gauge to %v, want %v", got, failedBefore)
+	}
+}

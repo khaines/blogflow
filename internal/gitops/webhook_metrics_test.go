@@ -256,3 +256,41 @@ func TestWebhookHandler_FilteredDeliveriesSkipVerifiedBudget(t *testing.T) {
 		t.Fatalf("main push after filtered pushes: got %d, want 200", code)
 	}
 }
+
+// The inline rescan of a delivery without a puller moves the freshness gauge;
+// a failed inline rescan does not. Not parallel: the gauge is global.
+func TestWebhookHandler_InlineReloadMovesFreshnessGauge(t *testing.T) {
+	const secret = "test-secret-min-32-bytes-long!!!!"
+	body := []byte(`{"ref":"refs/heads/main"}`)
+
+	send := func(reload func() error) int {
+		ws, err := NewWebhookStrategy(config.WebhookConfig{Path: "/hook", Secret: secret}, reload,
+			slog.New(slog.DiscardHandler), fixedIP("192.0.2.90"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/hook", bytes.NewReader(body))
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write(body)
+		req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+		rec := httptest.NewRecorder()
+		ws.Handler().ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	before := gaugeValue(t, "webhook")
+	if code := send(func() error { return nil }); code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", code, http.StatusOK)
+	}
+	after := gaugeValue(t, "webhook")
+	if !(after > before) {
+		t.Errorf("the freshness gauge is %v after an inline reload, want more than %v", after, before)
+	}
+
+	if code := send(func() error { return errors.New("boom") }); code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want %d", code, http.StatusInternalServerError)
+	}
+	if got := gaugeValue(t, "webhook"); got != after {
+		t.Errorf("the freshness gauge moved from %v to %v on a failed inline reload", after, got)
+	}
+}
