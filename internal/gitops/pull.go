@@ -780,7 +780,7 @@ func (p *Puller) clone(ctx context.Context, repoURL, branch, destPath string) (r
 		NoCheckout:    sparse,
 	}
 
-	proxyOpts, release := bindSSH(ctx, cloneURL)
+	proxyOpts, release, fetchCap := bindSSH(ctx, cloneURL)
 	defer release()
 	opts.ProxyOptions = proxyOpts
 
@@ -795,6 +795,7 @@ func (p *Puller) clone(ctx context.Context, repoURL, branch, destPath string) (r
 	_, gitBefore := os.Stat(filepath.Join(destPath, ".git"))
 	repo, err := git.PlainCloneContext(ctx, destPath, false, opts)
 	err = pullEnded(ctx, err)
+	err = fetchCap.ended(err) // #397: name the limit if the SSH data cap was passed
 	if err != nil {
 		if gitBefore != nil && errors.Is(gitBefore, fs.ErrNotExist) {
 			if rmErr := vfs.removeAll(filepath.Join(destPath, ".git")); rmErr != nil {
@@ -802,6 +803,9 @@ func (p *Puller) clone(ctx context.Context, repoURL, branch, destPath string) (r
 					"dest", destPath, "error", rmErr)
 			}
 		}
+		// No partial-pack cleanup is needed here: CloneOrPull only reaches the
+		// clone path when .git is absent, so the stub removal above always runs
+		// on a failed clone and takes any partial pack with it.
 		return fmt.Errorf("gitops: clone %s: %w", SanitizeURL(repoURL), err)
 	}
 
@@ -899,7 +903,7 @@ func (p *Puller) pull(ctx context.Context, repoURL, branch, destPath string, las
 	if plan.warnMoved {
 		span.SetAttributes(attribute.Bool("gitops.remote_override", true))
 	}
-	proxyOpts, release := bindSSH(ctx, plan.fetchURL)
+	proxyOpts, release, fetchCap := bindSSH(ctx, plan.fetchURL)
 	defer release()
 	fetchErr := pullFetch(repo, ctx, &git.FetchOptions{
 		RemoteURL:    plan.fetchURL,
@@ -926,7 +930,14 @@ func (p *Puller) pull(ctx context.Context, repoURL, branch, destPath string, las
 		// media are read from it on every request, so removing it would take the
 		// site's content offline until a later clone succeeded, and with the poll
 		// strategy that would repeat on every tick.
-		return false, pullEnded(ctx, fetchErr)
+		fetchErr = pullEnded(ctx, fetchErr)
+		fetchErr = fetchCap.ended(fetchErr) // #397: name the limit if the SSH data cap was passed
+		if errors.Is(fetchErr, errFetchDataLimit) {
+			// The aborted fetch left a partial pack in the kept checkout; clear it
+			// now instead of leaving it for the next sync.
+			p.removePartialPacks(destPath)
+		}
+		return false, fetchErr
 	}
 
 	// Resolve the remote tracking ref and hard-reset the worktree.
@@ -1263,6 +1274,11 @@ func pullFailureNeedsReclone(err error) bool {
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		return false // stopped, whatever the transport then reported
 	case err == nil:
+		return false
+	case errors.Is(err, errFetchDataLimit):
+		// The fetch received more data than its cap (#397): a transport failure.
+		// The checkout is kept, and a re-clone would download the same oversized
+		// data, so this never triggers a re-clone.
 		return false
 	case errors.Is(err, errAfterFetch):
 		// The fetch succeeded: the repository was readable, so a clone would

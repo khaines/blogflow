@@ -134,8 +134,13 @@ checkout stays in place.
 
 **G15.** Over HTTP, HTTPS and SSH, BlogFlow waits for the server at most two minutes in
 the startup pull and at most ten minutes in each later pull. A server that does not answer
-can therefore delay the pull of a later delivery by up to ten minutes. Unpacking ignores
-this limit (§6.1), so a pull can take longer.
+can therefore delay the pull of a later delivery by up to ten minutes. The data a fetch
+receives is capped as well: over HTTP and HTTPS, per response — at most 256 MiB for the
+packfile, 8 MiB for the reference advertisement and 64 KiB for an error answer; over SSH,
+one 256 MiB budget for the whole connection, covering the handshake, the advertisement and
+the pack together. A fetch past its cap fails, keeps the checkout and tries again at the
+next sync. The cap bounds the data received and so the transfer; it does not bound the
+memory or the time a pack's inflated objects can consume while BlogFlow unpacks it.
 
 **G16.** Each process runs exactly one sync strategy. The webhook path exists only
 with `sync.strategy: webhook`. There, after startup, a process pulls only after a delivery
@@ -182,7 +187,7 @@ part of one, that has no row here is not claimed to be tested. The four handler 
 | G11: a failed pull rescans nothing | `TestWebhookWorker_PullErrorSkipsRescan` |
 | G13: the order of publishes | `TestContentReloaderPublishesInScanOrder` |
 | G14: a failed fetch keeps the checkout, and the old one until a new clone is complete | `TestCloneOrPull_FetchFailureKeepsCheckout`, `TestCloneOrPull_FailedRecloneKeepsCheckout` |
-| G15: a limit on the pulls after startup, and that a clone and a fetch over HTTP and SSH stop waiting at it; not the startup pull, and not the two minutes | `TestSyncWorker_PullLimit`, `TestCloneOrPull_StalledServerEndsAtTheLimit` |
+| G15: a limit on the pulls after startup, and that a clone and a fetch over HTTP and SSH stop waiting at it; not the startup pull, and not the two minutes. The per-response data cap: a fetch over SSH and over HTTP fails past the cap and keeps the checkout, a response of exactly the cap reads cleanly, and which cap each response gets | `TestSyncWorker_PullLimit`, `TestCloneOrPull_StalledServerEndsAtTheLimit`, `TestCloneOrPull_SSHFetchDataLimit`, `TestCloneOrPull_HTTPFetchDataLimit`, `TestCountReader_Boundary`, `TestCapForResponse` |
 | G16: the webhook wiring only | `TestBuildSyncStrategy_WebhookWiring`, `TestBuildSyncStrategy_WebhookPullsOnInterval` |
 | G17: the strategy, interval and webhook WARNs only | `TestReloadHandler_StartupScopedWebhookValues`, `TestReloadHandler_StartupScopedPollInterval` |
 | G18: a connection with the right host key, and none with an unknown or a different one, before any login; not that no setting turns the check off | `TestCloneOrPull_SSHHostKey` |
@@ -242,14 +247,15 @@ other is configured.
 | Anyone who reaches the webhook path without the secret | Cause a refusal, at most one bounded body read and one HMAC, and one access-log line for each request | `allowed_ips`; the rejected budget limits WARN lines, not access-log lines |
 | Someone with one captured delivery | Repeat it, also under another allowed event name. BlogFlow then publishes what the branch holds now (without a puller, the files on disk). They cannot choose the content | The verified budget for each address and, if BlogFlow pulls, the gap: at most one pull start every 10 seconds in each process, from however many addresses. `sync.poll_interval` does not raise this limit. Replacing the secret and restarting ends it (D-4) |
 | Someone who can push to the content branch | Choose what the site publishes. The webhook secret, `allowed_events` and `branch_filter` do not hold a commit back: a start publishes it too and, with `sync.poll_interval`, so does the next pull on the interval | Not limited here: limit who can push at your Git host. `overlay-filesystem.md` §6.4 says which files are never served |
-| Someone who controls the Git server | Choose the content. Keep a pull waiting, so that a push goes online later, also one that removes a post. Send data until the volume or the memory is full | The time limit (G15), except while unpacking. Only one pull runs at a time, and no request waits for it. Nothing limits the amount of data ([#397](https://github.com/khaines/blogflow/issues/397)) |
+| Someone who controls the Git server | Choose the content. Keep a pull waiting, so that a push goes online later, also one that removes a post. Send data until the volume or the memory is full | The time limit (G15) and a cap on the data received (G15): over HTTP and HTTPS, per response — at most 256 MiB for the packfile, plus small caps for the advertisement and an error answer; over SSH, one 256 MiB budget for the whole connection. Only one pull runs at a time, and no request waits for it. The cap is a constant, not a setting; it bounds the data received and so the transfer, not the memory or time a pack's inflated objects can consume while unpacking. `git://`, reachable only with `sync.allow_insecure_repo`, is not covered |
 | Someone between BlogFlow and the Git remote | Over `https://` or SSH, stop updates, but not read or change the content. With an unencrypted URL (`sync.allow_insecure_repo`), choose the content | Certificate or host key (G18) |
+
+> **A data cap, not a watchdog ([#397](https://github.com/khaines/blogflow/issues/397), decided).** go-git's packfile parse takes no context and cannot be cancelled, so a watchdog could only return to the caller while the parse goroutine kept running and writing to `.git` under the sync lock. The bound is instead on the data a fetch receives (G15). The caps are constants; there is no setting to raise or lower them.
 
 ### 6.1 Weaknesses and their issues
 
 | Weakness | What the operator sees | Issue |
 |---|---|---|
-| Unpacking ignores the limit | A pull can take longer than the limit | [#397](https://github.com/khaines/blogflow/issues/397) |
 | `branch_filter` differs from the branch BlogFlow pulls: a push to the pulled branch starts no pull | One WARN at startup in the webhook arm with a puller, naming `branch_filter` and the pulled branch; none with no puller, or when the pulled branch (the `--content-branch` value, else `sync.branch`) equals `branch_filter`. A push the branch filter skips gets `202` with the ref and `outcome="branch_skipped"`; an `allowed_events` list without `push` refuses the push first: `403`, `outcome="event_rejected"` | Accepted: see the guide, [Set `sync.branch` and `sync.webhook.branch_filter` to the same branch](../../deployment-guide.md#pattern-3-kubernetes--webhook--go-git-pull) |
 | After a kill, a crash or a failed reset (full disk, missing permission, a file that BlogFlow cannot delete), the checkout stays half-updated until a pull succeeds | `pull failed` in the log; the site can show removed posts and, after a restart, a mix of old and new content | Accepted: see the guide, [BlogFlow overwrites the content directory](../../deployment-guide.md#blogflow-overwrites-the-content-directory), [#516](https://github.com/khaines/blogflow/issues/516) |
 | With `poll`, a removed post stays online while a pull or a rescan fails, for example because the disk is full or two posts in the new commit have the same slug | `poll sync:` with `pull failed`, `rescan failed` or `panicked` at each interval, counted as `pull_failed` or `reload_failed` with `trigger="poll"` | [#458](https://github.com/khaines/blogflow/issues/458) |

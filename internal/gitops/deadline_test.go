@@ -341,7 +341,7 @@ func TestBindSSH(t *testing.T) {
 		"/tmp/x.git":           false,
 		"":                     false,
 	} {
-		opts, release := bindSSH(context.Background(), url)
+		opts, release, _ := bindSSH(context.Background(), url)
 		if got := opts.URL != ""; got != bound {
 			t.Errorf("bindSSH(%q) bound=%v, want %v", url, got, bound)
 		}
