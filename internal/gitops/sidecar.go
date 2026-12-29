@@ -364,10 +364,28 @@ func (w *SidecarStrategy) step(now time.Time, inPlace bool) {
 
 // reload runs the reloader and records the outcome. afterSwitch is true when the
 // layer is at a new directory; it and a recovery both make the line name a
-// revision.
+// revision. A panic is recovered for this one reload: it is a failed reload
+// like any other, counted and tried again, with the redacted panic value and
+// the stack on the ERROR line.
 func (w *SidecarStrategy) reload(now time.Time, afterSwitch, afterFailure, freshFailure bool) {
-	err := w.reloader()
+	rec, stack, err := reloadRecovered(w.reloader)
 	if err != nil {
+		if rec != nil {
+			// The reason carries only the redacted panic text, because
+			// failureLog stores it and re-logs it at DEBUG while the failure
+			// lasts. The raw panic value never becomes an error.
+			err = fmt.Errorf("reload panicked: %s", panicText(rec))
+			if freshFailure {
+				w.reloadFail = failureLog{}
+			}
+			w.noteReloadFailure(now, err,
+				"stage", stageReload,
+				"action", "reload_panicked",
+				"panic", panicText(rec),
+				"stack", panicStackText(stack),
+			)
+			return
+		}
 		// With a relinker the reload is still owed: the same directory is tried
 		// again after sidecarRetryEvery, and a new one at once. Without one, the
 		// next event reloads.
@@ -440,17 +458,21 @@ func (w *SidecarStrategy) noteRelinkFailure(now time.Time, err error) {
 
 // noteReloadFailure reports a reload that failed. The previous content keeps
 // serving, and with a relinker the same directory is tried again after
-// sidecarRetryEvery.
-func (w *SidecarStrategy) noteReloadFailure(now time.Time, err error) {
+// sidecarRetryEvery. extra joins the ERROR line only (a panic and its stack);
+// a DEBUG repeat of a lasting failure does not carry them again.
+func (w *SidecarStrategy) noteReloadFailure(now time.Time, err error, extra ...any) {
 	reason := err.Error()
 	if w.reloadFail.counted(now, reason) {
 		recordReload(reloadOutcomeReloadFailed)
 	}
 	warn, debug := w.reloadFail.logged(now, reason)
+	attrs := []any{"dir", w.dir, "err", err}
+	if warn {
+		attrs = append(attrs, extra...)
+	}
 	switch {
 	case warn:
-		w.logger.Error("sidecar sync: content reload failed — the old posts and pages stay online until this works",
-			"dir", w.dir, "err", err)
+		w.logger.Error("sidecar sync: content reload failed — the old posts and pages stay online until this works", attrs...)
 	case debug:
 		w.logger.Debug("sidecar sync: content reload still failing", "dir", w.dir, "err", err)
 	}
