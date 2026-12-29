@@ -467,8 +467,11 @@ func TestCloneOrPull_ForeignReservedDirsAreLeftAlone(t *testing.T) {
 		t.Errorf("overlay ReadFile of a reserved path = %v, want fs.ErrPermission", err)
 	}
 
-	if n := strings.Count(logs.String(), "commits reserved paths"); n != 1 {
-		t.Fatalf("expected exactly one warning about committed reserved paths, got %d:\n%s", n, logs.String())
+	if n := strings.Count(logs.String(), "this engine did not create"); n != 1 {
+		t.Fatalf("expected exactly one warning naming the reserved paths the engine did not create, got %d:\n%s", n, logs.String())
+	}
+	if strings.Contains(logs.String(), "content repo commits reserved paths") {
+		t.Fatalf("the warning must not claim the content repo committed the paths:\n%s", logs.String())
 	}
 }
 

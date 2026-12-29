@@ -784,9 +784,24 @@ func (p *Puller) clone(ctx context.Context, repoURL, branch, destPath string) (r
 	defer release()
 	opts.ProxyOptions = proxyOpts
 
+	// A failed clone can leave an empty .git behind: go-git initialises the
+	// repository before it fetches. Remove that stub when this call created it,
+	// so a later start does not treat the directory as an existing checkout.
+	// Never remove a .git that existed before the call, and touch nothing else
+	// on the volume. Residual, not fixed here: a sparse clone whose
+	// PlainCloneContext succeeded and whose reset failed keeps its .git (the
+	// A6 repair path owns that state); a staging dir the re-clone leaves with a
+	// stub is reclaimed as disposable scaffolding, never a pull target.
+	_, gitBefore := os.Stat(filepath.Join(destPath, ".git"))
 	repo, err := git.PlainCloneContext(ctx, destPath, false, opts)
 	err = pullEnded(ctx, err)
 	if err != nil {
+		if gitBefore != nil && errors.Is(gitBefore, fs.ErrNotExist) {
+			if rmErr := vfs.removeAll(filepath.Join(destPath, ".git")); rmErr != nil {
+				p.logger.Warn("could not remove the .git left by a failed clone; a start may treat it as an existing checkout",
+					"dest", destPath, "error", rmErr)
+			}
+		}
 		return fmt.Errorf("gitops: clone %s: %w", SanitizeURL(repoURL), err)
 	}
 
@@ -1984,7 +1999,7 @@ func (p *Puller) warnForeignScaffolding(destPath string, foreign []string) {
 		return
 	}
 	p.foreignScaffoldingWarn.Do(func() {
-		p.logger.Warn("content repo commits reserved paths; they are never served and are left in place",
+		p.logger.Warn("found .blogflow-* paths this engine did not create (for example committed by the content repo, or left by a crash); they are never served and are left in place",
 			"dest", destPath, "dirs", foreign)
 	})
 }
