@@ -8,6 +8,8 @@ import (
 	"runtime/debug"
 	"sync"
 	"time"
+
+	"github.com/go-git/go-git/v5"
 )
 
 // syncPullTimeout bounds one pull of the worker. It does not follow the interval,
@@ -309,6 +311,7 @@ func (w *syncWorker) runOnce(ctx context.Context, trigger string) {
 	// after its hard reset had already moved the tree.
 	if !changed && !w.reloadPending {
 		recordSyncPull(trigger, syncOutcomeUnchanged, pullDur)
+		RecordSyncSuccess(w.name)
 		level := slog.LevelInfo
 		if trigger == triggerPoll {
 			level = slog.LevelDebug // one line at each interval would fill the log
@@ -344,14 +347,38 @@ func (w *syncWorker) runOnce(ctx context.Context, trigger string) {
 	w.reloadPending = false
 
 	recordSyncPull(trigger, syncOutcomeChanged, pullDur)
-	w.logger.InfoContext(ctx, w.name+" sync: content updated",
+	RecordSyncSuccess(w.name)
+	args := []any{
 		"outcome", syncOutcomeChanged,
 		"trigger", trigger,
 		"action", "published",
 		"duration_ms", pullDur.Milliseconds(),
 		"repo", repo,
 		"branch", w.branch,
-	)
+	}
+	// The revision is the last attribute; a checkout that cannot be read adds nothing.
+	if revision := headRevision(w.destPath); revision != "" {
+		args = append(args, "revision", revision)
+	}
+	w.logger.InfoContext(ctx, w.name+" sync: content updated", args...)
+}
+
+// headRevision returns the commit hash that the checkout at dir has checked
+// out, in full hex, or "" when the checkout cannot be read. An empty dir is
+// refused: PlainOpen("") would open the process's own directory.
+func headRevision(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	repo, err := git.PlainOpen(dir)
+	if err != nil {
+		return ""
+	}
+	head, err := repo.Head()
+	if err != nil {
+		return ""
+	}
+	return head.Hash().String()
 }
 
 // checkoutPresent reports whether destPath still holds a usable checkout. It is

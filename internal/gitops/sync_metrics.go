@@ -54,14 +54,34 @@ var syncPullDuration = prometheus.NewHistogramVec(
 	[]string{"trigger", "outcome"},
 )
 
+// syncLastSuccessTimestamp holds the Unix time (in seconds) of the last content
+// sync that succeeded, by strategy. The series does not exist until a sync
+// succeeds in that process, and it is not content age: a quiet repository ages it.
+var syncLastSuccessTimestamp = prometheus.NewGaugeVec(
+	prometheus.GaugeOpts{
+		Name: "blogflow_sync_last_success_timestamp_seconds",
+		Help: "Unix time of the last successful content sync, by sync strategy. The series does not exist until the first successful sync.",
+	},
+	[]string{"strategy"},
+)
+
+// syncStrategies is the bounded label set RecordSyncSuccess accepts.
+var syncStrategies = map[string]bool{
+	"webhook": true,
+	"poll":    true,
+	"sidecar": true,
+	"watch":   true,
+}
+
 func init() {
-	prometheus.MustRegister(syncPullTotal, syncPullDuration)
+	prometheus.MustRegister(syncPullTotal, syncPullDuration, syncLastSuccessTimestamp)
 	for _, trigger := range syncTriggers {
 		for _, outcome := range syncOutcomes {
 			syncPullTotal.WithLabelValues(trigger, outcome)
 			syncPullDuration.WithLabelValues(trigger, outcome)
 		}
 	}
+	// No pre-created children: absence is the state before the first success.
 }
 
 // recordSyncPull records one finished sync: the pull duration labelled with the
@@ -69,4 +89,15 @@ func init() {
 func recordSyncPull(trigger, outcome string, d time.Duration) {
 	syncPullTotal.WithLabelValues(trigger, outcome).Inc()
 	syncPullDuration.WithLabelValues(trigger, outcome).Observe(d.Seconds())
+}
+
+// RecordSyncSuccess records that strategy finished publishing content
+// successfully. strategy is one of "webhook", "poll", "sidecar" or "watch";
+// any other value is ignored. Call it before the outcome log line. The value is
+// in Unix seconds with sub-second precision.
+func RecordSyncSuccess(strategy string) {
+	if !syncStrategies[strategy] {
+		return
+	}
+	syncLastSuccessTimestamp.WithLabelValues(strategy).Set(float64(time.Now().UnixNano()) / 1e9)
 }

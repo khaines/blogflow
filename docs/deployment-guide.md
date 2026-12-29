@@ -392,6 +392,13 @@ level=INFO msg="sidecar sync: content updated" dir=/data/content/current revisio
 `revision`. If the start line has no `revision`, `--content` did not lead to a git-sync
 checkout. BlogFlow then does not follow a link in this path: restart it after each switch.
 
+With `poll`, and with `webhook` when BlogFlow pulls (a puller is wired), the line after a push is
+`poll sync: content updated` or `webhook sync: content updated`, and it carries the same
+`revision`: the commit that the pod that ran the pull now shows. Without a puller, a delivery
+logs `webhook delivery accepted` with no `revision`, and the gauge still updates when the rescan
+succeeds. Another replica can show an earlier commit until it pulls
+([Sync pull health](#sync-pull-health)). The `already up to date` line has no `revision`.
+
 If the update line does not appear after a push, check the git-sync log first: it shows
 whether git-sync has fetched your commit. Then look for one of these lines in the BlogFlow
 log:
@@ -925,7 +932,8 @@ BlogFlow does not try again by itself.
 To check that a removed post is offline, open its address on every replica: it must answer
 `404`, and so must the images that you removed with it. The public address is not enough with
 several replicas, because one can be up to date while another still shows the post. Do not
-rely on the log alone: `content updated` does not say which commit is online. With
+rely on the log alone: a `content updated` line names the commit that its pod shows in `revision`,
+but another replica can still show the post. With
 `sync.poll_interval`, BlogFlow can also publish the removal before the delivery arrives, and
 then logs `already up to date` for the delivery. If you use a CDN, purge its whole cache when
 every replica answers `404`.
@@ -2160,7 +2168,9 @@ ports. The ops port has no authentication, so let only your scraper reach it. Se
 | Overlay FS metrics | Layer hit rate, cache hit ratio, resolve duration, negative-cache size |
 | Webhook outcomes | `blogflow_webhook_requests_total{outcome}` — every webhook request by result (see [Pattern 3](#pattern-3-kubernetes--webhook--go-git-pull) security notes) |
 | Sync pulls | `blogflow_sync_pull_total{trigger,outcome}` and `blogflow_sync_pull_duration_seconds{trigger,outcome}` — the pulls after the start, by what started them (`webhook`: a delivery, `poll`: only `sync.poll_interval`) and by result: `changed`, `unchanged`, `pull_failed`, `reload_failed`. The pull at the start is not counted |
+| Sync freshness | `blogflow_sync_last_success_timestamp_seconds{strategy}` — the last content sync that succeeded, by `strategy`: `webhook`, `poll`, `sidecar`, `watch`, in Unix time (seconds). The series does not exist until a sync succeeds (see [Sync pull health](#sync-pull-health)) |
 | Sidecar reloads | `blogflow_sync_reload_total{strategy,outcome}` — with the `sidecar` strategy, each attempt to publish new content, by result: `ok`, `relink_failed`, `reload_failed` (see [Sidecar reload health](#sidecar-reload-health)) |
+| Reload errors | `blogflow_sync_reload_errors_total{kind}` — reloads that failed: of `site.yaml` (`config`) and of the templates (`theme`), with any strategy. The content still publishes with the previous settings or templates (see [Sync pull health](#sync-pull-health)) |
 | Content scan skips | `blogflow_content_scan_skipped_files{reason}` — files the most recent successful scan left off the site, by `reason`: `size`, `read`, `parse`, `render`, `slug` |
 | Go runtime | Goroutines, memory, GC pause duration, open file descriptors |
 | Grafana dashboard | [Pre-built JSON](../examples/grafana/) — import and go |
@@ -2212,6 +2222,56 @@ after a failure counts as `changed`, and so does every pull while an entry canno
 The first alert goes quiet 30 minutes after the last failure, even if the site has not caught
 up. For the current state, read the last `webhook sync:` or `poll sync:` line with an `outcome`.
 
+`blogflow_sync_last_success_timestamp_seconds{strategy}` answers the same question as a number: it
+holds the Unix time of the last content sync that succeeded, in the process that answers the
+scrape. The series does not exist until a sync succeeds in that process: an age query such as
+`time() - blogflow_sync_last_success_timestamp_seconds{strategy="poll"}` returns no data, not a
+very old time, so an alert on the age cannot fire on a process that has not synced yet. A restart
+resets it, so an absent series means no successful sync recorded since this process started, not
+that the site has never synced. With `sync.repo` set, a pull that succeeds at the start sets the
+gauge for the configured strategy, although the pull at the start is not counted in
+`blogflow_sync_pull_total`; a pod whose pull at the start failed shows no value until a later sync
+succeeds. With `sidecar` and with `watch` when `sync.repo` is unset, the series is absent until
+the first reload succeeds.
+
+With `poll`, and with `webhook` and `sync.poll_interval`, every successful sync sets the gauge,
+also one with `outcome="unchanged"`: a sync whose content rescan fails does not set it
+(`outcome="reload_failed"`), so its age grows only while no sync succeeds. A growing age is a
+stalled or failing pull or rescan loop. This alert fires once the last successful sync is too old
+(with `sync.poll_interval`, use `strategy="webhook"` in place of `strategy="poll"`, because the
+label names the strategy, not what started the pull):
+
+```promql
+# No successful sync in the last 25 minutes (warning severity)
+time() - blogflow_sync_last_success_timestamp_seconds{strategy="poll"} > 1500
+```
+
+Make the threshold more than two `poll_interval`s plus 10 minutes (add the time one successful
+pull can take, or round up): the interval is waited after each run, so a wait, a pull that hits
+its 10-minute limit, and the next wait make the age reach that before the next success (the
+example assumes a 5-minute interval, with margin for a successful pull). With `webhook` and no
+`sync.poll_interval`, and with `sidecar`, a site that nobody pushes to ages it: do not alert on its
+age there. The same applies to a webhook that does not pull (a puller is not wired): it starts no
+worker, so a quiet site ages it whether or not `sync.poll_interval` is set. With `watch`, it moves
+at each successful reload that a change in the content directory started, and it does not say how
+old the content is.
+
+`blogflow_sync_reload_errors_total{kind}` counts reloads that failed, with any strategy: of
+`site.yaml` (`kind="config"`) and of the templates (`kind="theme"`). Both exist from the start, at
+0. The counter is independent of the sync outcome: the content still publishes with the previous
+settings or templates, and the sync counts as a success. The reloader runs on each attempt to
+publish: a publish, or a retry after a failed rescan (`poll`, and `webhook` when it pulls on
+`sync.poll_interval`, retry at each interval; `sidecar` about every 30 seconds), so the counter
+moves each time such an attempt meets a broken `site.yaml` or a broken template. A quiet
+repository with nothing to reload does not raise it, even while the site keeps serving the broken
+setting.
+The log line `config reload failed` or `theme reload failed` has the error.
+
+```promql
+# A configuration or template reload failed (warning severity)
+increase(blogflow_sync_reload_errors_total[30m]) > 0
+```
+
 #### Sidecar reload health
 
 With the `sidecar` strategy, `blogflow_sync_reload_total{strategy="sidecar"}` counts each
@@ -2220,7 +2280,7 @@ directory:
 
 | `outcome` | Meaning | What to do |
 |---|---|---|
-| `ok` | BlogFlow published the posts and pages that it read | Nothing. To check that a certain commit is online, look for its `revision` ([Check an update](#check-an-update)). Errors in `site.yaml` and in templates do not change this outcome. If the site title is wrong, look for `config reload failed` in the log. If pages look wrong or return an error 500, look for `theme reload failed`, `page template failed to parse` or `template render failed` ([Template errors](theme-development.md#template-errors)) |
+| `ok` | BlogFlow published the posts and pages that it read | Nothing. To check that a certain commit is online, look for its `revision` ([Check an update](#check-an-update)). Errors in `site.yaml` and in templates do not change this outcome. If the site title is wrong, look for `config reload failed` in the log and for a rise of `blogflow_sync_reload_errors_total{kind="config"}` (counted with any strategy; see [Sync pull health](#sync-pull-health)). If pages look wrong or return an error 500, look for `theme reload failed`, `page template failed to parse` or `template render failed` ([Template errors](theme-development.md#template-errors)), and for a rise of `blogflow_sync_reload_errors_total{kind="theme"}` |
 | `relink_failed` | BlogFlow did not follow git-sync's link. The posts from before stay online, also those that the new commit removed. Files under `/static/` can be missing | Find the log line and its cause under [Check an update](#check-an-update) |
 | `reload_failed` | BlogFlow followed the link but could not read the new posts or pages. The posts from before stay online, also those that the new commit removed | Find the log line and its cause under [Check an update](#check-an-update) |
 

@@ -113,8 +113,8 @@ Configuration, templates and files under `/static/` can already be newer. Each r
 its own: one can be up to date while another still shows a removed post.
 
 **G12.** If the new `site.yaml` cannot be loaded, the rescan publishes the content
-with the old configuration. The outcome is still `changed`; only the log line
-`config reload failed` shows the error.
+with the old configuration. The outcome is still `changed`: the log line
+`config reload failed` and `blogflow_sync_reload_errors_total{kind="config"}` show the error.
 
 **G13.** Rescans never overlap. One lock covers configuration, templates, content and
 search.
@@ -245,7 +245,7 @@ other is configured.
 | After a kill, a crash or a failed reset (full disk, missing permission, a file that BlogFlow cannot delete), the checkout stays half-updated until a pull succeeds | `pull failed` in the log; the site can show removed posts and, after a restart, a mix of old and new content | Accepted: see the guide, [BlogFlow overwrites the content directory](../../deployment-guide.md#blogflow-overwrites-the-content-directory), [#516](https://github.com/khaines/blogflow/issues/516) |
 | With `poll`, a removed post stays online while a pull or a rescan fails, for example because the disk is full or two posts in the new commit have the same slug | `poll sync:` with `pull failed`, `rescan failed` or `panicked` at each interval, counted as `pull_failed` or `reload_failed` with `trigger="poll"` | [#458](https://github.com/khaines/blogflow/issues/458) |
 | With the webhook strategy and a puller, a removed post stays online if the startup pull, a later pull or the rescan fails, until a later rescan publishes the removal. Without `sync.poll_interval`, only a delivery or a restart tries again | `content bootstrap: pull failed` at a start, otherwise `pull_failed` or `reload_failed`; the provider shows 200 | [#442](https://github.com/khaines/blogflow/issues/442) |
-| No freshness signal | Nothing reports how old the content is | [#458](https://github.com/khaines/blogflow/issues/458) |
+| Stale content has a gauge but no shipped alert | `blogflow_sync_last_success_timestamp_seconds{strategy}` holds the time of the last successful sync (the startup pull for any strategy when `sync.repo` is set; poll: last successful sync; webhook: last successful sync or a successful inline rescan; sidecar: last successful reload; watch: last reload a file event started). It does not exist before the first success, or after a restart until the next success or the startup pull, and a quiet repository ages it with `webhook` and no `sync.poll_interval`, with `sidecar`, and with a webhook that does not pull at any interval | [#458](https://github.com/khaines/blogflow/issues/458) |
 | Several webhook replicas: without `sync.poll_interval`, only the one that receives a delivery pulls. With it, the others follow up to one interval plus the time of the pulls before and after it later | The other replicas serve stale content, including removed posts | Accepted: see the guide, [Webhook with `poll_interval`](../../deployment-guide.md#webhook-with-poll_interval) |
 | A Git server that does not answer holds up the worker for up to ten minutes (G15) | Possibly no log line until then; a push that removes a post waits | [#524](https://github.com/khaines/blogflow/issues/524) |
 | The chart's webhook setup does not pull | 404 on the webhook path | [#383](https://github.com/khaines/blogflow/issues/383) |
@@ -275,6 +275,10 @@ sync:` log lines say whether the push reached the site (guide, [Sync pull health
 With `sync.poll_interval`, a push whose own pull failed can go online with a later pull that
 counts as `trigger="poll"`.
 
+`blogflow_sync_last_success_timestamp_seconds{strategy}` (absent until the first successful
+sync), `blogflow_sync_reload_errors_total{kind}` and the `revision` on the `webhook sync:
+content updated` line are documented in the guide, [Sync pull health](../../deployment-guide.md#sync-pull-health).
+
 ### 7.3 Tracing
 
 **G20.** Nothing links a pull to the delivery that caused it: several deliveries can
@@ -283,7 +287,10 @@ share one pull, and a pull starts its own trace.
 ### 7.4 Alerting
 
 All outcome series exist from startup, so an alert with `absent()` on one of them does
-not fire while BlogFlow is scraped. No shipped alert covers stale content. The one
+not fire while BlogFlow is scraped. The freshness gauge is not an outcome series: it does not
+exist before the first successful sync, or after a restart until the next success or the startup
+pull when `sync.repo` is set, so `absent()` on it fires on a site that has never synced and on a
+restarted pod that has not synced yet. No shipped alert covers stale content. The one
 Azure rule is for missing metrics, and it is off when the app may scale to zero.
 
 ## 8 · Rollout & Risk

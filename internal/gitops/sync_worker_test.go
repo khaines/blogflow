@@ -21,6 +21,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/khaines/blogflow/internal/config"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -318,14 +319,18 @@ type runEnding struct {
 	level   slog.Level
 	msg     string // without the strategy prefix and the retry
 	byHand  string // the end of the line without an interval
+
+	// gaugeMoves is true when the run updates the freshness gauge: the two
+	// successes. Every other end leaves it untouched.
+	gaugeMoves bool
 }
 
 func runEndings() []runEnding {
 	boom := errors.New("boom")
 	ok := func() error { return nil }
 	return []runEnding{
-		{name: "changed", changed: true, rescan: ok, outcome: "changed", level: slog.LevelInfo, msg: "content updated"},
-		{name: "unchanged", rescan: ok, outcome: "unchanged", level: slog.LevelInfo, msg: "already up to date — nothing to reload"},
+		{name: "changed", changed: true, rescan: ok, outcome: "changed", level: slog.LevelInfo, msg: "content updated", gaugeMoves: true},
+		{name: "unchanged", rescan: ok, outcome: "unchanged", level: slog.LevelInfo, msg: "already up to date — nothing to reload", gaugeMoves: true},
 		{
 			name: "pull failed", pullErr: boom, rescan: ok, outcome: "pull_failed", level: slog.LevelWarn,
 			msg: "pull failed — still serving the current content", byHand: "; push again or redeliver to retry",
@@ -383,8 +388,16 @@ func syncCounts(t *testing.T, outcome string) [4]float64 {
 	return c
 }
 
+// gaugeValue reads the freshness gauge for one strategy, creating the series
+// when absent (0).
+func gaugeValue(t *testing.T, strategy string) float64 {
+	t.Helper()
+	return testutil.ToFloat64(syncLastSuccessTimestamp.WithLabelValues(strategy))
+}
+
 // Each end of a run is counted once, under its trigger, before its one line.
-// Not parallel: the counters are global.
+// The freshness gauge moves on the two successes and on nothing else. Not
+// parallel: the counters and the gauge are global.
 func TestSyncWorker_Outcomes(t *testing.T) {
 	for _, tc := range runEndings() {
 		for _, by := range []struct {
@@ -440,12 +453,78 @@ func TestSyncWorker_Outcomes(t *testing.T) {
 					}
 					return tc.changed, tc.pullErr
 				}}, "https://example.com/repo.git", "main", dest)
+				gaugeBefore := gaugeValue(t, by.strategy)
 				w.runOnce(context.Background(), by.trigger)
+				gaugeAfter := gaugeValue(t, by.strategy)
+				switch {
+				case tc.gaugeMoves:
+					if !(gaugeAfter > gaugeBefore) {
+						t.Errorf("the freshness gauge is %v after a successful run, want more than %v", gaugeAfter, gaugeBefore)
+					}
+					if now := float64(time.Now().Unix()); gaugeAfter < now-60 || gaugeAfter > now+60 {
+						t.Errorf("the freshness gauge is %v, not within 60 s of now", gaugeAfter)
+					}
+				case gaugeAfter != gaugeBefore:
+					t.Errorf("the freshness gauge moved from %v to %v on %q", gaugeBefore, gaugeAfter, tc.name)
+				}
 				if lines != 1 {
 					t.Errorf("%d lines with an outcome, want 1", lines)
 				}
 			})
 		}
+	}
+}
+
+// The content updated line names the commit the checkout holds, read from a
+// real repository; the unchanged line carries no revision.
+func TestSyncWorker_RevisionOnUpdatedLine(t *testing.T) {
+	dir := t.TempDir()
+	repo := newRepo(t, dir, false)
+	want := commitTree(t, repo, "main", tree{"posts/a.md": "hello"})
+	must(t, repo.Storer.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, plumbing.NewBranchReferenceName("main"))))
+
+	var changed, unchanged map[string]string
+	logger := slog.New(lineHandler{seen: func(r slog.Record, attrs map[string]string) {
+		if attrs["outcome"] == "changed" {
+			changed = attrs
+		} else {
+			unchanged = attrs
+		}
+	}})
+
+	w := newSyncWorker("poll", func() error { return nil }, logger, 0)
+	w.SetPuller(&funcPuller{pull: func(_ context.Context, call int64) (bool, error) {
+		return call == 1, nil
+	}}, "https://example.com/repo.git", "main", dir)
+
+	w.runOnce(context.Background(), "poll")
+	if changed == nil {
+		t.Fatal("no line with outcome=changed")
+	}
+	if got := changed["revision"]; got != want.String() {
+		t.Errorf("revision = %q, want %q", got, want.String())
+	}
+
+	w.runOnce(context.Background(), "poll")
+	if unchanged == nil {
+		t.Fatal("no line with outcome=unchanged")
+	}
+	if _, ok := unchanged["revision"]; ok {
+		t.Errorf("the unchanged line carries revision %q, want none", unchanged["revision"])
+	}
+}
+
+// Two successes inside one second are distinguishable: the gauge holds sub-second time. The sleep
+// is load-bearing: records closer than the float64 ULP at 1.8e9 (about 238 ns) can round to equal,
+// and time.Sleep guarantees at least its duration — do not remove it.
+func TestRecordSyncSuccessSubSecond(t *testing.T) {
+	RecordSyncSuccess("watch")
+	first := gaugeValue(t, "watch")
+	time.Sleep(time.Millisecond)
+	RecordSyncSuccess("watch")
+	second := gaugeValue(t, "watch")
+	if !(second > first) {
+		t.Errorf("two records inside one second are indistinguishable: %v then %v", first, second)
 	}
 }
 

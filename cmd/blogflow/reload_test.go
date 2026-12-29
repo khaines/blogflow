@@ -3,6 +3,7 @@ package main
 import (
 	"io/fs"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,9 +12,12 @@ import (
 
 	"github.com/khaines/blogflow/internal/config"
 	"github.com/khaines/blogflow/internal/content"
+	"github.com/khaines/blogflow/internal/gitops"
 	"github.com/khaines/blogflow/internal/overlayfs"
 	"github.com/khaines/blogflow/internal/server/handlers"
 	"github.com/khaines/blogflow/internal/theme"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 // testFS returns a minimal content filesystem for reload tests.
@@ -68,6 +72,21 @@ type switchableFS struct {
 func (s *switchableFS) Open(name string) (fs.File, error) {
 	if s.broken {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
+	}
+	return s.inner.Open(name)
+}
+
+// switchableDeniedFS is switchableFS with a failure that is not "not exist":
+// config Load treats a missing site.yaml as "use the defaults" and succeeds,
+// so only a different error makes the reload really fail.
+type switchableDeniedFS struct {
+	inner  fs.FS
+	broken bool
+}
+
+func (s *switchableDeniedFS) Open(name string) (fs.File, error) {
+	if s.broken {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrPermission}
 	}
 	return s.inner.Open(name)
 }
@@ -195,8 +214,9 @@ func TestContentReloaderThemeFailureDoesNotBlockContentScan(t *testing.T) {
 func TestContentReloaderConfigFailureDoesNotBlockContentScan(t *testing.T) {
 	t.Parallel()
 
-	// Create a switchable FS that starts valid and can be broken later.
-	sfs := &switchableFS{inner: testConfigFS()}
+	// Create a switchable FS that starts valid and can be broken later. The
+	// failure is a permission error, not "not exist": a missing site.yaml is "use the defaults" and succeeds, so switchableFS never enters the failure arm.
+	sfs := &switchableDeniedFS{inner: testConfigFS()}
 	loader := config.NewLoader(sfs, config.WithLogger(slog.Default()))
 	if _, err := loader.Load(); err != nil {
 		t.Fatalf("initial load: %v", err)
@@ -303,5 +323,137 @@ func TestContentReloaderWarnsWhenInvalidationUnsupported(t *testing.T) {
 
 	if !strings.Contains(logs.String(), "cache invalidation") {
 		t.Errorf("expected a warning about the missing invalidation, got: %s", logs.String())
+	}
+}
+
+// syncSeries reads one series of a blogflow_sync_* family whose labels are
+// exactly the ones given; found is false when the series does not exist.
+func syncSeries(t *testing.T, family string, want map[string]string) (float64, bool) {
+	t.Helper()
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range families {
+		if f.GetName() != family {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			got := make(map[string]string, len(want))
+			for _, lp := range m.GetLabel() {
+				got[lp.GetName()] = lp.GetValue()
+			}
+			if maps.Equal(got, want) {
+				if m.Gauge != nil {
+					return m.GetGauge().GetValue(), true
+				}
+				return m.GetCounter().GetValue(), true
+			}
+		}
+	}
+	return 0, false
+}
+
+// TestContentReloaderReloadErrorCounter counts the failed reload steps of a
+// publish: a broken site.yaml counts config and leaves theme alone, a broken
+// template counts theme and leaves config alone. The content still publishes.
+// Not parallel: the counters are global.
+func TestContentReloaderReloadErrorCounter(t *testing.T) {
+	const family = "blogflow_sync_reload_errors_total"
+	kind := func(k string) float64 {
+		v, ok := syncSeries(t, family, map[string]string{"kind": k})
+		if !ok {
+			t.Fatalf("no series for kind %q", k)
+		}
+		return v
+	}
+
+	// A broken site.yaml: config counts, theme does not move. The failure is a
+	// permission error, not "not exist": a missing site.yaml falls back to the
+	// defaults and the reload would succeed.
+	sfs := &switchableDeniedFS{inner: testConfigFS()}
+	loader := config.NewLoader(sfs, config.WithLogger(slog.Default()))
+	if _, err := loader.Load(); err != nil {
+		t.Fatalf("initial load: %v", err)
+	}
+	renderer := content.NewRenderer()
+	scanner := content.NewScanner(renderer, "posts", "pages", 200, nil)
+	contentFS := testFS()
+	idx, err := scanner.Scan(contentFS)
+	if err != nil {
+		t.Fatalf("initial scan: %v", err)
+	}
+	deps := handlers.NewDeps(loader.Get(), idx, nil)
+	reloader := newContentReloader(scanner, contentFS, deps, loader, nil, slog.Default())
+
+	cfgBefore, themeBefore := kind("config"), kind("theme")
+	sfs.broken = true
+	if err := reloader(); err != nil {
+		t.Fatalf("reloader should not return error on config failure, got: %v", err)
+	}
+	if got := kind("config"); got != cfgBefore+1 {
+		t.Errorf("config counter = %v, want %v", got, cfgBefore+1)
+	}
+	if got := kind("theme"); got != themeBefore {
+		t.Errorf("theme counter = %v, want %v", got, themeBefore)
+	}
+	if len(deps.LoadIndex().Posts) != 1 {
+		t.Errorf("expected 1 post after reload, got %d", len(deps.LoadIndex().Posts))
+	}
+
+	// A broken template: theme counts, config does not move.
+	tsfs := &switchableFS{inner: testThemeFS()}
+	engine, err := theme.NewEngine(tsfs)
+	if err != nil {
+		t.Fatalf("theme.NewEngine: %v", err)
+	}
+	deps2 := handlers.NewDeps(nil, idx, engine)
+	reloader2 := newContentReloader(scanner, testFS(), deps2, nil, engine, slog.Default())
+
+	cfgBefore, themeBefore = kind("config"), kind("theme")
+	tsfs.broken = true
+	if err := reloader2(); err != nil {
+		t.Fatalf("reloader should not return error on theme failure, got: %v", err)
+	}
+	if got := kind("theme"); got != themeBefore+1 {
+		t.Errorf("theme counter = %v, want %v", got, themeBefore+1)
+	}
+	if got := kind("config"); got != cfgBefore {
+		t.Errorf("config counter = %v, want %v", got, cfgBefore)
+	}
+	if len(deps2.LoadIndex().Posts) != 1 {
+		t.Errorf("expected 1 post after reload, got %d", len(deps2.LoadIndex().Posts))
+	}
+
+	// A successful publish moves neither counter: only the failure arms record.
+	okLoader := config.NewLoader(testConfigFS(), config.WithLogger(slog.Default()))
+	if _, err := okLoader.Load(); err != nil {
+		t.Fatalf("initial load: %v", err)
+	}
+	okEngine, err := theme.NewEngine(testThemeFS())
+	if err != nil {
+		t.Fatalf("theme.NewEngine: %v", err)
+	}
+	deps3 := handlers.NewDeps(okLoader.Get(), idx, okEngine)
+	reloader3 := newContentReloader(scanner, testFS(), deps3, okLoader, okEngine, slog.Default())
+
+	cfgBefore, themeBefore = kind("config"), kind("theme")
+	if err := reloader3(); err != nil {
+		t.Fatalf("reloader returned error on a valid FS: %v", err)
+	}
+	if got := kind("config"); got != cfgBefore {
+		t.Errorf("config counter moved on a successful publish: %v, want %v", got, cfgBefore)
+	}
+	if got := kind("theme"); got != themeBefore {
+		t.Errorf("theme counter moved on a successful publish: %v, want %v", got, themeBefore)
+	}
+	if len(deps3.LoadIndex().Posts) != 1 {
+		t.Errorf("expected 1 post after reload, got %d", len(deps3.LoadIndex().Posts))
+	}
+
+	// An unknown kind is ignored: the family keeps its two series.
+	gitops.RecordReloadError("not-a-kind")
+	if n, _ := testutil.GatherAndCount(prometheus.DefaultGatherer, family); n != 2 {
+		t.Errorf("the reload errors family has %d series, want 2", n)
 	}
 }

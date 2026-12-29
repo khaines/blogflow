@@ -179,6 +179,9 @@ func (w *WatchStrategy) loop(ctx context.Context) {
 			w.logger.Info("content change detected, reloading")
 			if err := w.reloader(); err != nil {
 				w.logger.Error("reload failed", "err", err)
+			} else {
+				// No success log line here: the record is the signal.
+				RecordSyncSuccess("watch")
 			}
 		}
 	}

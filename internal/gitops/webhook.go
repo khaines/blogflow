@@ -357,6 +357,7 @@ func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
 			return
 		}
 
+		RecordSyncSuccess("webhook")
 		webhookRequestsTotal.WithLabelValues(outcomeOK).Inc()
 		w.logger.Info("webhook delivery accepted",
 			"delivery_id", truncatedEcho(r.Header.Get("X-GitHub-Delivery")),

@@ -2,6 +2,7 @@ package gitops
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -164,5 +165,23 @@ func TestSidecarStrategy_StartErrorNoDir(t *testing.T) {
 	err := s.Start(context.Background())
 	if err == nil {
 		t.Fatal("expected error when starting with empty dir")
+	}
+}
+
+// A successful sidecar reload moves the freshness gauge; a failed one does not.
+// Not parallel: the gauge is global.
+func TestSidecarStrategy_ReloadMovesFreshnessGauge(t *testing.T) {
+	before := gaugeValue(t, "sidecar")
+	s := NewSidecarStrategy(func() error { return nil }, sidecarTestLogger())
+	s.reload(time.Now(), false, false, false)
+	after := gaugeValue(t, "sidecar")
+	if !(after > before) {
+		t.Errorf("the freshness gauge is %v after a successful reload, want more than %v", after, before)
+	}
+
+	s2 := NewSidecarStrategy(func() error { return errors.New("boom") }, sidecarTestLogger())
+	s2.reload(time.Now(), false, false, false)
+	if got := gaugeValue(t, "sidecar"); got != after {
+		t.Errorf("the freshness gauge moved from %v to %v on a failed reload", after, got)
 	}
 }
