@@ -66,6 +66,20 @@ func (f *failureLog) logged(now time.Time, reason string) (warn, debug bool) {
 	return false, false
 }
 
+// LayerRelinkError names the flag whose layer failed a relink. Error keeps the
+// wrapped error's own text, so the reason a caller logs stays the fixed,
+// path-free sentinel; Unwrap keeps errors.Is and errors.As working on the cause.
+type LayerRelinkError struct {
+	// Flag is the command-line flag of the layer that failed: --content,
+	// --theme or --config.
+	Flag string
+	Err  error
+}
+
+func (e *LayerRelinkError) Error() string { return e.Err.Error() }
+
+func (e *LayerRelinkError) Unwrap() error { return e.Err }
+
 // SidecarStrategy watches for git-sync sidecar symlink swaps.
 // git-sync atomically swaps a symlink in a shared volume; this strategy
 // detects that swap, points the content layer at the new checkout and triggers a
@@ -138,18 +152,19 @@ func (w *SidecarStrategy) Start(ctx context.Context) error {
 		return fmt.Errorf("gitops: sidecar strategy has no directory configured — call SetDir before Start")
 	}
 
-	// Without a watcher, only the check that follows a switch of the link keeps the
-	// site current. When the content path names no checkout either, nothing would
-	// ever change the site, so a watcher that cannot be created is fatal; the same
-	// as for the strategies without a relinker.
-	followsSwitch := w.relinker != nil && w.startRevision != ""
+	// Without a watcher, the once-a-second check of the relinker keeps the site
+	// current: it follows a switch of any git-sync link the relinker covers, also
+	// when the content path names no checkout. So a watcher that cannot be armed
+	// is fatal only when there is no relinker at all, the same as for the
+	// strategies without one.
+	followsSwitch := w.relinker != nil
 
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
 		if !followsSwitch {
 			return fmt.Errorf("gitops: create sidecar watcher: %w", err)
 		}
-		w.logger.Warn("cannot watch the content directory for changes — BlogFlow follows only a switch of the link in --content",
+		w.logger.Warn("cannot watch the content directory for changes — BlogFlow checks the git-sync links once a second instead",
 			"dir", w.dir, "reason", errnoText(err))
 		watcher = nil
 	}
@@ -160,7 +175,7 @@ func (w *SidecarStrategy) Start(ctx context.Context) error {
 				_ = watcher.Close()
 				return fmt.Errorf("gitops: sidecar watch %q: %w", w.dir, addErr)
 			}
-			w.logger.Warn("cannot watch the content directory for changes — BlogFlow follows only a switch of the link in --content",
+			w.logger.Warn("cannot watch the content directory for changes — BlogFlow checks the git-sync links once a second instead",
 				"dir", w.dir, "reason", errnoText(addErr))
 		}
 	}
@@ -391,19 +406,34 @@ func (w *SidecarStrategy) revisionAttrs(revision string) []any {
 }
 
 // noteRelinkFailure reports a relink that failed or was refused. The previous
-// checkout keeps serving and nothing is reloaded.
+// checkout keeps serving and nothing is reloaded. When the error is a
+// LayerRelinkError, the flag it names joins the line, and the failure identity
+// is the flag with the reason: a failure that moves from one layer to another
+// with the same reason is a new failure, logged and counted again. The reason
+// itself stays the wrapped error's own fixed, path-free text.
 func (w *SidecarStrategy) noteRelinkFailure(now time.Time, err error) {
 	reason := err.Error()
-	if w.relinkFail.counted(now, reason) {
+	key := reason
+	flag := ""
+	var layerErr *LayerRelinkError
+	if errors.As(err, &layerErr) && layerErr.Flag != "" {
+		flag = layerErr.Flag
+		key = flag + "\x00" + reason
+	}
+	if w.relinkFail.counted(now, key) {
 		recordReload(reloadOutcomeRelinkFailed)
 	}
-	warn, debug := w.relinkFail.logged(now, reason)
+	warn, debug := w.relinkFail.logged(now, key)
+	attrs := []any{"dir", w.dir}
+	if flag != "" {
+		attrs = append(attrs, "flag", flag)
+	}
+	attrs = append(attrs, "reason", reason)
 	switch {
 	case warn:
-		w.logger.Warn("sidecar sync: cannot follow the link in --content — the old posts and pages stay online until this works",
-			"dir", w.dir, "reason", reason)
+		w.logger.Warn("sidecar sync: cannot follow the link — the old posts and pages stay online until this works; files under /static/ may already come from the new commit", attrs...)
 	case debug:
-		w.logger.Debug("sidecar sync: still cannot follow the link in --content", "dir", w.dir, "reason", reason)
+		w.logger.Debug("sidecar sync: still cannot follow the link", attrs...)
 	}
 	w.pending = false
 }

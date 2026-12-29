@@ -164,7 +164,7 @@ func TestMainRemovesAPost(t *testing.T) {
 			if err := os.Rename(tmp, link); err != nil {
 				t.Fatal(err)
 			}
-			const warn = "cannot follow the link in --content"
+			const warn = "sidecar sync: cannot follow the link — the old posts and pages stay online"
 			deadline := time.Now().Add(15 * time.Second)
 			for time.Now().Before(deadline) && sidecarMainLine(log, warn) == "" {
 				time.Sleep(50 * time.Millisecond)

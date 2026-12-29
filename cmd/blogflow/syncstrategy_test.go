@@ -7,11 +7,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -21,6 +23,7 @@ import (
 
 	"github.com/khaines/blogflow/internal/config"
 	"github.com/khaines/blogflow/internal/gitops"
+	"github.com/khaines/blogflow/internal/overlayfs"
 )
 
 // builderSecret is a test-only HMAC secret (the constructor needs >= 32 bytes).
@@ -626,6 +629,219 @@ func TestBootstrapThenBuildSyncStrategy_NoPullerIsUntypedNil(t *testing.T) {
 			t.Fatal("PollStrategy.Start succeeded with no puller; it must refuse")
 		} else if !strings.Contains(startErr.Error(), "no puller configured") {
 			t.Fatalf("Start error = %v, want a missing-puller error", startErr)
+		}
+	})
+}
+
+// sidecarRelinkVolume builds a content volume with two checkouts, each holding
+// posts, configuration and theme, and a link that names the first one.
+// missing names a directory the second checkout does not have: "theme",
+// "config", or "" when both are present, as a commit that dropped one would.
+func sidecarRelinkVolume(t *testing.T, missing string) string {
+	t.Helper()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	volume := filepath.Join(base, "content")
+	for commit, body := range map[string]string{sidecarMainCommitA: "A", sidecarMainCommitB: "B"} {
+		root := filepath.Join(volume, ".worktrees", commit)
+		hasConfig := missing != "config" || commit != sidecarMainCommitB
+		hasTheme := missing != "theme" || commit != sidecarMainCommitB
+		dirs := []string{"posts"}
+		if hasConfig {
+			dirs = append(dirs, "config")
+		}
+		if hasTheme {
+			dirs = append(dirs, "theme/static/css", "theme/templates/partials")
+		}
+		for _, dir := range dirs {
+			if err := os.MkdirAll(filepath.Join(root, dir), 0o750); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(root, "posts", "hello.md"),
+			[]byte("---\ntitle: \"Hello "+body+"\"\nslug: \"hello\"\ndate: 2026-01-01\n---\n\n"+body+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if hasConfig {
+			if err := os.WriteFile(filepath.Join(root, "config", "site.yaml"),
+				[]byte("site:\n  title: \"Config "+body+"\"\n  base_url: \"http://localhost:8080\"\ncontent:\n  posts_dir: posts\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if hasTheme {
+			if err := os.WriteFile(filepath.Join(root, "theme", "static", "css", "theme.css"), []byte("/* theme "+body+" */\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := os.Symlink(".worktrees/"+sidecarMainCommitA, filepath.Join(volume, "current")); err != nil {
+		t.Fatal(err)
+	}
+	return volume
+}
+
+// TestNewSidecarRelinker exercises the composite relinker against real overlays:
+// the layer order, the flags each relink carries, the partial failure that moves
+// nothing, and the recovery that follows it.
+func TestNewSidecarRelinker(t *testing.T) {
+	// build makes the two overlays for a row: the content overlay with the
+	// layers the flags name, and the configuration overlay when --config is set.
+	build := func(t *testing.T, volume, themePath, configPath string) (*overlayfs.OverlayFS, *overlayfs.OverlayFS) {
+		t.Helper()
+		content := filepath.Join(volume, "current")
+		co, err := overlayfs.NewFromPaths(themePath, content, configPath, nil)
+		if err != nil {
+			t.Fatalf("content overlay: %v", err)
+		}
+		var kco *overlayfs.OverlayFS
+		if configPath != "" {
+			kco, err = overlayfs.NewFromPaths("", "", configPath, nil)
+			if err != nil {
+				t.Fatalf("config overlay: %v", err)
+			}
+		}
+		return co, kco
+	}
+	at := func(dir, commit string) bool { return strings.Contains(dir, commit) }
+
+	t.Run("all three paths through the link", func(t *testing.T) {
+		volume := sidecarRelinkVolume(t, "")
+		content := filepath.Join(volume, "current")
+		co, kco := build(t, volume, filepath.Join(content, "theme"), filepath.Join(content, "config"))
+		relinker := newSidecarRelinker(co, kco, filepath.Join(content, "theme"), filepath.Join(content, "config"))
+
+		sidecarMainPublish(t, volume, sidecarMainCommitB, sidecarMainCommitA)
+		dir, changed, err := relinker()
+		if err != nil || !changed {
+			t.Fatalf("relink = (%q, %v, %v), want changed and no error", dir, changed, err)
+		}
+		if !at(dir, sidecarMainCommitB) || dir != co.LayerDir("content") {
+			t.Fatalf("dir = %q, want the content layer at %s", dir, sidecarMainCommitB)
+		}
+		for name, layerDir := range map[string]string{
+			"content/theme":  co.LayerDir("theme"),
+			"content/config": co.LayerDir("config"),
+			"config/config":  kco.LayerDir("config"),
+		} {
+			if !at(layerDir, sidecarMainCommitB) {
+				t.Errorf("layer %s = %q, want %s", name, layerDir, sidecarMainCommitB)
+			}
+		}
+	})
+
+	t.Run("no --theme", func(t *testing.T) {
+		volume := sidecarRelinkVolume(t, "")
+		content := filepath.Join(volume, "current")
+		configPath := filepath.Join(content, "config")
+		co, kco := build(t, volume, "", configPath)
+		relinker := newSidecarRelinker(co, kco, "", configPath)
+
+		sidecarMainPublish(t, volume, sidecarMainCommitB, sidecarMainCommitA)
+		_, changed, err := relinker()
+		if err != nil || !changed {
+			t.Fatalf("relink changed = %v, err = %v; want changed and no error", changed, err)
+		}
+		if !at(co.LayerDir("content"), sidecarMainCommitB) || !at(kco.LayerDir("config"), sidecarMainCommitB) {
+			t.Fatalf("content or config did not follow: %q %q", co.LayerDir("content"), kco.LayerDir("config"))
+		}
+	})
+
+	t.Run("no --config", func(t *testing.T) {
+		volume := sidecarRelinkVolume(t, "")
+		content := filepath.Join(volume, "current")
+		themePath := filepath.Join(content, "theme")
+		co, kco := build(t, volume, themePath, "")
+		relinker := newSidecarRelinker(co, kco, themePath, "")
+
+		sidecarMainPublish(t, volume, sidecarMainCommitB, sidecarMainCommitA)
+		_, changed, err := relinker()
+		if err != nil || !changed {
+			t.Fatalf("relink changed = %v, err = %v; want changed and no error", changed, err)
+		}
+		if !at(co.LayerDir("content"), sidecarMainCommitB) || !at(co.LayerDir("theme"), sidecarMainCommitB) {
+			t.Fatalf("content or theme did not follow: %q %q", co.LayerDir("content"), co.LayerDir("theme"))
+		}
+	})
+
+	t.Run("a theme outside a checkout is a no-op", func(t *testing.T) {
+		volume := sidecarRelinkVolume(t, "")
+		content := filepath.Join(volume, "current")
+		plain := filepath.Join(t.TempDir(), "plain-theme")
+		if err := os.MkdirAll(plain, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		co, kco := build(t, volume, plain, filepath.Join(content, "config"))
+		relinker := newSidecarRelinker(co, kco, plain, filepath.Join(content, "config"))
+		before := co.LayerDir("theme")
+
+		sidecarMainPublish(t, volume, sidecarMainCommitB, sidecarMainCommitA)
+		_, changed, err := relinker()
+		if err != nil {
+			t.Fatalf("relink: %v", err)
+		}
+		if !changed || !at(co.LayerDir("content"), sidecarMainCommitB) {
+			t.Fatal("content did not follow")
+		}
+		if co.LayerDir("theme") != before {
+			t.Fatalf("the plain theme moved from %q to %q", before, co.LayerDir("theme"))
+		}
+	})
+
+	// A directory missing from the new commit fails the relink with its flag:
+	// the theme step runs first and moves nothing; the config step runs after
+	// the theme relinked, so changed is true together with the error. Both recover.
+	for _, row := range []struct {
+		missing, wantFlag      string
+		themeMoved, changedErr bool
+	}{
+		{"theme", "--theme", false, false},
+		{"config", "--config", true, true},
+	} {
+		t.Run(row.missing+" missing from the new commit", func(t *testing.T) {
+			volume := sidecarRelinkVolume(t, row.missing)
+			content := filepath.Join(volume, "current")
+			themePath := filepath.Join(content, "theme")
+			configPath := filepath.Join(content, "config")
+			co, kco := build(t, volume, themePath, configPath)
+			relinker := newSidecarRelinker(co, kco, themePath, configPath)
+
+			sidecarMainPublish(t, volume, sidecarMainCommitB, "")
+			dir, changed, err := relinker()
+			var layerErr *gitops.LayerRelinkError
+			if err == nil || !errors.As(err, &layerErr) || layerErr.Flag != row.wantFlag {
+				t.Fatalf("err = %v (%T), want a LayerRelinkError for %s", err, err, row.wantFlag)
+			}
+			if changed != row.changedErr || at(co.LayerDir("theme"), sidecarMainCommitB) != row.themeMoved {
+				t.Errorf("changed = %v (want %v), theme layer = %q (want moved = %v)", changed, row.changedErr, co.LayerDir("theme"), row.themeMoved)
+			}
+			if dir != co.LayerDir("content") || at(co.LayerDir("config"), sidecarMainCommitB) || at(kco.LayerDir("config"), sidecarMainCommitB) || at(co.LayerDir("content"), sidecarMainCommitB) {
+				t.Errorf("dir = %q or a config/content layer moved: %q %q %q", dir, co.LayerDir("config"), kco.LayerDir("config"), co.LayerDir("content"))
+			}
+
+			// The directory appears in the new commit: the next check moves everything.
+			if err := os.MkdirAll(filepath.Join(volume, ".worktrees", sidecarMainCommitB, row.missing, "templates", "partials"), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if dir, changed, err = relinker(); err != nil || !changed {
+				t.Fatalf("the recovery relink = (%q, %v, %v), want changed and no error", dir, changed, err)
+			}
+			if !at(co.LayerDir("theme"), sidecarMainCommitB) || !at(co.LayerDir("content"), sidecarMainCommitB) || !at(co.LayerDir("config"), sidecarMainCommitB) || !at(kco.LayerDir("config"), sidecarMainCommitB) {
+				t.Fatalf("the recovery did not move every layer: %q %q %q %q", co.LayerDir("theme"), co.LayerDir("content"), co.LayerDir("config"), kco.LayerDir("config"))
+			}
+		})
+	}
+
+	// With no theme or config configured, a link that leads nowhere fails the content step, and the failure carries the content flag.
+	t.Run("a dangling link fails the content step", func(t *testing.T) {
+		volume := sidecarRelinkVolume(t, "")
+		co, kco := build(t, volume, "", "")
+		sidecarMainPublish(t, volume, strings.Repeat("9", 40), "")
+		_, _, err := newSidecarRelinker(co, kco, "", "")()
+		var layerErr *gitops.LayerRelinkError
+		if !errors.As(err, &layerErr) || layerErr.Flag != "--content" {
+			t.Fatalf("err = %v (%T), want a LayerRelinkError for --content", err, err)
 		}
 	})
 }

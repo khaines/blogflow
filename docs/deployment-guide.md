@@ -21,6 +21,7 @@ description: "How to deploy BlogFlow: local dev, K8s sidecar, K8s webhook, Docke
 - [Health & Readiness Endpoints](#health--readiness-endpoints)
 - [Observability](#observability)
 - [Helm Chart Installation](#helm-chart-installation)
+- [Content repository rules](#content-repository-rules)
 - [Server timeout rules](#server-timeout-rules)
 - [Static asset rules](#static-asset-rules)
 - [Content-Security-Policy rules](#content-security-policy-rules)
@@ -342,28 +343,45 @@ password but no username.
 
 | Setting | Why you need it |
 |---|---|
-| `--content=/data/content/current` | BlogFlow follows this link. The path is `--root` plus `--link` of git-sync |
+| `--content=/data/content/current` | BlogFlow follows this link. The path is `--root` plus `--link` of git-sync. A content repository without `--content` refuses the start ([Content repository rules](#content-repository-rules)) |
 | `BLOGFLOW_SYNC_STRATEGY=sidecar` | Only this strategy follows the link |
 | `--link=current` | Gives the link a fixed name. Without it, the link has the name of your repository |
 | `--stale-worktree-timeout=10s` | Keeps the old commit on disk until BlogFlow has changed to the new one. Without it, static files can be missing for about a second after a push |
 | `--max-failures=-1` | git-sync tries again when it cannot reach the git remote. Without it, git-sync stops at the first failed sync |
 | Init container with `--one-time` | Creates the link before BlogFlow starts. It has no `--max-failures`, so a wrong URL or credential shows at once as a failed init container |
 
-**What BlogFlow follows**
+#### What BlogFlow follows
 
 - **The next commit.** BlogFlow follows the link to a directory in the same place whose
   name is another full commit hash. If the link leads anywhere else, or nowhere, the old
   posts and pages stay online. BlogFlow tries again until the link is right.
   If you switch a link yourself, to directories with other names, restart BlogFlow after
   each switch.
-- **Only the link in `--content`.** BlogFlow follows links in the `--config` and `--theme`
-  paths only when it starts. Keep both directories outside the git-sync directory, as in
-  the excerpt. You can keep templates and static files in your content repository, in
-  `templates/` and `static/`.
+- **Links in `--content`, `--theme` and `--config`.** BlogFlow follows links in all three
+  paths, under the same rules: another full commit hash in the same place, or nothing. A
+  path that goes through a link that leads to no checkout keeps the directory it has at
+  startup: restart BlogFlow after each switch. Keeping the config and theme directories
+  outside the git-sync directory, as in the excerpt, is the simpler setup. You can keep
+  templates and static files in your content repository, in `templates/` and `static/`.
+  Following a link in `--theme` or `--config` needs a version after 0.6.0: 0.6.0 and older
+  read those two paths only when they start.
 - **Also a subdirectory.** If your content is in `docs/` in the repository, use
   `--content=/data/content/current/docs`. This directory must exist in every commit.
   Otherwise the old posts stay online, including posts that you removed. Git does not keep
   an empty directory, so keep a file in it, such as `docs/.gitkeep`.
+- **The checkout can supply the configuration too.** A `--config` path inside a followed
+  link is read from the new checkout on the next reload, so settings that apply on reload
+  (`site.title`, `site.base_url`, `site.homepage`, the feed settings, the search tunables)
+  change without a restart. Settings fixed at startup keep their startup values until the
+  process restarts, and a reload logs a warning saying so when they differ: `server.port`,
+  `server.ops_port`, `server.ops_host`, `server.metrics_public`, `server.private_health`,
+  `server.trusted_proxy_cidrs`, the timeouts, the Content-Security-Policy (`server.csp.*`),
+  `server.tls_terminated`, `server.hsts_max_age`, `server.cross_origin_resource_policy`,
+  the sync strategy and its settings, and the webhook settings including its secret. A
+  change to `site.base_url` still does not recompute the Content-Security-Policy header:
+  the policy is composed once at startup, so `upgrade-insecure-requests` does not follow a
+  `site.base_url` change until BlogFlow restarts. `content.posts_dir` and `content.pages_dir`
+  are read once at startup and also need a restart.
 
 Paths in `site.yaml` start at the directory in `--content`. Write `posts_dir: posts`, not
 `posts_dir: current/posts`.
@@ -391,6 +409,8 @@ level=INFO msg="sidecar sync: content updated" dir=/data/content/current revisio
 `sidecar strategy started`. When `--content` leads to a git-sync checkout, both also have
 `revision`. If the start line has no `revision`, `--content` did not lead to a git-sync
 checkout. BlogFlow then does not follow a link in this path: restart it after each switch.
+The line also follows a switch of a followed link in `--theme` or `--config` alone; its
+`revision` is the content checkout's commit, and does not change then.
 
 With `poll`, and with `webhook` when BlogFlow pulls (a puller is wired), the line after a push is
 `poll sync: content updated` or `webhook sync: content updated`, and it carries the same
@@ -405,9 +425,9 @@ log:
 
 | Log line | What it means | What to do |
 |---|---|---|
-| `sidecar sync: cannot follow the link` with `reason="no such file or directory"` | The link leads nowhere, or the directory in `--content` is not in the new commit | Check the git-sync log. If `--content` names a subdirectory, such as `docs/`, check that the new commit has it. If it is missing, add a file to it, such as `docs/.gitkeep`, and push. BlogFlow continues by itself when the directory exists |
-| `sidecar sync: cannot follow the link` with `reason="link does not lead to a git-sync checkout in the same place as at startup"` | Something other than git-sync changed the link, or the git-sync settings changed | Check where the link leads. If that is correct, restart BlogFlow: when it starts, it accepts the directory that the link leads to. If it is not correct, do not restart BlogFlow, because a restart accepts that directory too. Find out what changed the link first |
-| `sidecar sync: cannot follow the link` with `reason="permission denied"` | BlogFlow may not read the new directory | Give UID 65532 permission to read and to enter it |
+| `sidecar sync: cannot follow the link` with `reason="no such file or directory"` | The link leads nowhere, or the directory in `--content`, `--theme` or `--config` is not in the new commit. The line names the path that failed with `flag=--content`, `--theme` or `--config`, and the update is held back until it exists again | Check the git-sync log. If the path names a subdirectory, such as `docs/`, check that the new commit has it. If it is missing, add a file to it, such as `docs/.gitkeep`, and push — the same fix works for a missing `--theme` or `--config` directory. BlogFlow continues by itself when the directory exists |
+| `sidecar sync: cannot follow the link` with `reason="link does not lead to a git-sync checkout in the same place as at startup"` | Something other than git-sync changed the link, or the git-sync settings changed. The line names the path that failed with `flag=--content`, `--theme` or `--config` | Check where the link leads. If that is correct, restart BlogFlow: when it starts, it accepts the directory that the link leads to. If it is not correct, do not restart BlogFlow, because a restart accepts that directory too. Find out what changed the link first |
+| `sidecar sync: cannot follow the link` with `reason="permission denied"` | BlogFlow may not read the new directory. The line names the path that failed with `flag=--content`, `--theme` or `--config` | Give UID 65532 permission to read and to enter it |
 | `sidecar sync: content reload failed` | A file in the new commit stops the update, for example because two posts have the same slug | Correct the file that `err` names, and push again. If `err` contains `disappeared during the scan`, wait: BlogFlow tries again about every 30 seconds, and logs `sidecar sync: working again, content updated` when it succeeds. If it does not succeed, check the content volume |
 | `theme reload failed` | `templates/base.html` or a file in `templates/partials/` has an error, a template cannot be read, or BlogFlow cannot follow a link under `templates/`. The new posts are online with all the old templates | Correct the file that `error` names, and push again. Do not restart BlogFlow before that, because it does not start with this error |
 | `page template failed to parse` | Another template in the new commit, such as `post.html` or `list.html`, has an error. The new posts are online, but every page that uses this template answers 500 | Correct the file that `template` names, and push again |
@@ -496,8 +516,10 @@ pods. This takes the whole site offline:
 kubectl scale deployment/blogflow --replicas=0 -n blogflow
 ```
 
-If `--theme` or `--config` also goes through git-sync's link, restart BlogFlow after you
-remove something there. It reads those two paths through the link only when it starts.
+If `--theme` or `--config` also goes through git-sync's link, the same rules apply to a
+template or a file there: BlogFlow follows the switch, and the old files stay in use until
+it can (see [What BlogFlow follows](#what-blogflow-follows)). This needs a version after
+0.6.0; with 0.6.0 and older, restart BlogFlow after each switch.
 
 **Offline is not erased.** git-sync keeps the replaced checkout on the volume for a while
 (`--stale-worktree-timeout`). BlogFlow does not serve it. The history of your repository also
@@ -679,7 +701,8 @@ for the full Deployment):
 
           # --content must name the content volume: it is what makes the pulled
           # checkout a layer of the overlay that is served. Without it BlogFlow
-          # logs an ERROR at startup and neither webhook nor poll sync pulls.
+          # exits at startup with the ERROR that names --content (see Content
+          # repository rules).
           # --config must name the config volume: without it BlogFlow reads only
           # the embedded defaults (sync.strategy: watch), so the webhook route is
           # never registered and the mounted site.yaml is ignored.
@@ -812,7 +835,7 @@ already brought the commit.
 | `405` | A method other than `POST` reached the webhook path (the router normally answers this first) |
 | `413` | Body larger than `max_body_size` |
 | `429` | Per-client-IP budget exhausted (rejected or verified budget; the `outcome` label says which) |
-| `500 reload failed` | Only reachable when **no puller is wired** (no `sync.repo`, or `--content` unset); the synchronous rescan failed. With a puller wired the rescan failure is reported in the logs and in `blogflow_sync_pull_total{outcome="reload_failed"}`, never as a 5xx |
+| `500 reload failed` | Only reachable when **no puller is wired** (`sync.repo` is not set, or the git puller could not be built, for example the credentials could not be loaded); the synchronous rescan failed. With a puller wired the rescan failure is reported in the logs and in `blogflow_sync_pull_total{outcome="reload_failed"}`, never as a 5xx |
 
 ### Volume strategy
 
@@ -999,8 +1022,8 @@ procedure that is safe in every state:
 | Sync errors mention `check sync.branch` | The branch in `sync.branch` does not exist on the remote. An existing site keeps its current content and gets no updates | Correct `sync.branch` and restart BlogFlow; no volume work needed |
 | Sync errors contain `gitops: reset` | BlogFlow fetched the content but could not update the content directory. The site can show a mix of old and new content. Exception: in a log line with `action=cleanup_incomplete`, the update worked, but BlogFlow could not remove the entries that the error names. The site can still show them, including a page that you removed | For the exception, remove the named entries, or give BlogFlow's user write access to them and to the directory that they are in. Move a mount point out of the content directory. BlogFlow tries again at the next pull (with `watch` or `sidecar`, at the next start). Otherwise: correct the cause that the error names first, directly after `gitops: reset` and the directory, then restart BlogFlow. `no space left on device`: free space on the disk or enlarge the volume. `permission denied`: give BlogFlow's user (65532 in the container image) read and write access to the path in the error and to the directory that it is in. If that path is `lost+found`, use a subdirectory of the volume as the content directory. If it is a file that is not in the repository, BlogFlow then deletes it: copy it first if you need it. `device or resource busy` or `read-only file system`: if the path in the error is a mount point or on a mount inside the content directory, move that mount out of it, and do not empty the volume. If the content volume itself is read-only, make it writable. `invalid path` or `directory not found`: a file or directory name is not allowed, such as `.GIT` or `aux.md`. If it is in the repository, rename it there and push. If it is only in the content directory, delete it there and restart BlogFlow. Do not empty the volume: if the name is in the repository, a new clone fails too. For any other cause, or if the error comes back, use the procedure above |
 | Auth failures after changing `sync.repo` | Credentials stored only in `.git/config` are not forwarded to the new URL (the "sync.repo no longer matches" warning says so) | Configure `BLOGFLOW_GIT_TOKEN` for an `https://` URL, or an [SSH key](#ssh-key-requirements) for an SSH address; deleting the content directory is the last resort |
-| Webhook pod shows no new content after a push | Either the pull failed (the delivery was still acked), or `--content` is unset so pulled content is not served, or another replica received the delivery | Check the `webhook sync:` log lines and `blogflow_sync_pull_total`; if the log says `--content is not set`, add `--content` to the args. With several replicas, see [Webhook with `poll_interval`](#webhook-with-poll_interval) |
-| Poll deployment never picks up changes | `--content` is unset, so the poll strategy logs an ERROR and does not pull at all (the checkout would land outside the served overlay) | Add `--content` to the container args; the startup log says which arm was taken |
+| Webhook pod shows no new content after a push | Either the pull failed (the delivery was still acked), or another replica received the delivery | Check the `webhook sync:` log lines and `blogflow_sync_pull_total`. With several replicas, see [Webhook with `poll_interval`](#webhook-with-poll_interval) |
+| BlogFlow exits at startup with an ERROR that names `--content` | A content repository is set (`sync.repo`, `BLOGFLOW_SYNC_REPO` or `--content-repo`) and `--content` is not; BlogFlow does not clone into a directory that the site does not serve | Add `--content`; do not go back to 0.6.0 or older, which start in this setup and clone into an unserved `./content`. See [Content repository rules](#content-repository-rules) |
 | Updates stopped, or the site shows only the built-in pages after a start, and a log line contains `did not finish within its time limit` | The Git server did not answer, or the download took too long. BlogFlow stops waiting after 2 minutes at startup, and after 10 minutes in a later pull. Until then, new pushes wait too | Check the Git server and the network. With `poll`, and with `webhook` if `sync.poll_interval` is set, BlogFlow then tries again by itself. With `webhook` without it, push again or redeliver. With `watch` or `sidecar`, restart BlogFlow: it pulls only when it starts. If the download takes longer than 2 minutes, use `poll` or `webhook` and do not restart BlogFlow, because a later pull has more time. If it takes longer than 10 minutes, use [git-sync](#pattern-2-kubernetes--git-sync-sidecar) with a higher `--sync-timeout` in both its containers (default: 2 minutes) |
 | A hot config reload changed `sync.repo` or `sync.branch` and nothing moved | Both fields are restart-scoped: the pull target is captured at startup, and the reload logs `sync.repo change ignored until restart` | Restart the pod to apply the new target |
 
@@ -1209,7 +1232,8 @@ defaults to `AuthNone`.
   `invalid_payload`, `branch_skipped`, `reload_failed`).
   `ok` means the delivery was accepted, not that the pull succeeded — the pull
   outcome is in `blogflow_sync_pull_total`. `reload_failed` only fires when no
-  puller is wired (no `sync.repo`, or `--content` unset), because otherwise the
+  puller is wired (`sync.repo` is not set, or the git puller could not be built,
+  for example the credentials could not be loaded), because otherwise the
   rescan runs on the worker and reports there.
   Alert on `failure_budget_exceeded` to see sustained forgery attempts that
   are no longer logged. Once a source is over its budget, its rejections
@@ -2281,7 +2305,7 @@ directory:
 | `outcome` | Meaning | What to do |
 |---|---|---|
 | `ok` | BlogFlow published the posts and pages that it read | Nothing. To check that a certain commit is online, look for its `revision` ([Check an update](#check-an-update)). Errors in `site.yaml` and in templates do not change this outcome. If the site title is wrong, look for `config reload failed` in the log and for a rise of `blogflow_sync_reload_errors_total{kind="config"}` (counted with any strategy; see [Sync pull health](#sync-pull-health)). If pages look wrong or return an error 500, look for `theme reload failed`, `page template failed to parse` or `template render failed` ([Template errors](theme-development.md#template-errors)), and for a rise of `blogflow_sync_reload_errors_total{kind="theme"}` |
-| `relink_failed` | BlogFlow did not follow git-sync's link. The posts from before stay online, also those that the new commit removed. Files under `/static/` can be missing | Find the log line and its cause under [Check an update](#check-an-update) |
+| `relink_failed` | BlogFlow did not follow a git-sync link in `--content`, `--theme` or `--config`. The posts and pages from before stay online, also those that the new commit removed. Files under `/static/` can be missing, or can already come from a new checkout when the failure came after the theme or config layer was relinked | Find the log line and its cause under [Check an update](#check-an-update) |
 | `reload_failed` | BlogFlow followed the link but could not read the new posts or pages. The posts from before stay online, also those that the new commit removed | Find the log line and its cause under [Check an update](#check-an-update) |
 
 BlogFlow keeps trying and counts a lasting failure about every 30 seconds. This alert fires
@@ -2653,6 +2677,37 @@ helm upgrade blogflow deploy/helm/blogflow/ --set sync.sidecar.repo=https://gith
 
 ---
 
+## Content repository rules
+
+BlogFlow refuses to start when a content repository is set (`sync.repo`,
+`BLOGFLOW_SYNC_REPO` or `--content-repo`) and `--content` is not. Without `--content`
+the served overlay has no content layer: the clone would land in the container's working
+directory, be reported as successful, and the site would keep showing the built-in pages.
+The refusal is one ERROR line and exit status 1, before BlogFlow clones:
+
+```
+level=ERROR msg="content bootstrap refused; exiting" error="BlogFlow will not start — a content repository is set (sync.repo, BLOGFLOW_SYNC_REPO or --content-repo) but --content is not; the clone would land in a directory that the site does not serve. Set --content (for example --content=/data/content, or --content=/data/content/current with git-sync), or remove the repository setting" strategy=poll
+```
+
+Pass `--content` the directory whose contents the site shows: the content volume for
+[Pattern 3](#pattern-3-kubernetes--webhook--go-git-pull) and
+[Pattern 4](#pattern-4-docker-production-webhook) (`--content=/data/content`), and
+git-sync's link for [Pattern 2](#pattern-2-kubernetes--git-sync-sidecar)
+(`--content=/data/content/current`, see [Key Sidecar Excerpt](#key-sidecar-excerpt)).
+Add `--content` rather than rolling back: 0.6.0 and older start in this setup, clone into
+an unserved `./content`, and show the built-in pages.
+
+**Upgrading from 0.6.0 or older**
+
+Those versions start without `--content`: they clone into `./content` in the container's
+working directory, log `content bootstrap: repository cloned successfully`, and show
+BlogFlow's built-in pages. With `webhook` or `poll`, 0.6.0 then logs an ERROR that says
+`--content is not set`; v0.5.0 logs nothing, so nothing shows the problem. Check
+`sync.repo`, `BLOGFLOW_SYNC_REPO` and `--content-repo`, and add `--content` together with
+the version.
+
+---
+
 ## Server timeout rules
 
 | Setting | Environment variable | Default | What it limits |
@@ -2826,8 +2881,10 @@ or for a directory under `posts/`, `pages/` or `templates/`, BlogFlow does not s
 
 If you add a file under `static/` that should replace one from later in the order above,
 such as a built-in file, BlogFlow can keep serving the old one until the next content reload
-or restart. A change in a theme or config directory outside the content directory starts no
-content reload, so restart BlogFlow after it.
+or restart. A change made in place in a theme or config directory outside the content
+directory starts no content reload, so restart BlogFlow after it. With the `sidecar`
+strategy, a switch of a followed link in `--theme` or `--config` clears the cache and
+starts a reload (see [What BlogFlow follows](#what-blogflow-follows)).
 
 BlogFlow sends no `Cache-Control` for files under `/static/`, so each browser decides
 when to ask whether its copy is still current. BlogFlow then compares the `ETag` of a
@@ -2851,9 +2908,13 @@ directory. Use one of these instead:
   [Key Sidecar Excerpt](#key-sidecar-excerpt).
 
 - `page:<slug>` shows a Markdown page from your pages directory.
-- `static:home.html` shows an HTML file that you save as `home.html` in the directory
-  that you pass with `--config`, for example as a second key in the ConfigMap that
-  holds `site.yaml`. This file does not update from the repository.
+- `static:home.html` shows an HTML file that you save as `home.html` in the directory that
+  you pass with `--config`, for example as a second key in the ConfigMap that holds
+  `site.yaml`. If `--config` goes through git-sync's link, with the `sidecar` strategy,
+  BlogFlow follows a switch of that link under the same rules as `--content`
+  ([What BlogFlow follows](#what-blogflow-follows)) and serves the new `home.html` after
+  the reload. A file you change in place, such as a ConfigMap key, needs the next content
+  reload or a restart.
 
 After you change `site.homepage` in `site.yaml`, or this file, BlogFlow can show the old
 homepage until the next content reload or restart. `BLOGFLOW_SITE_HOMEPAGE` overrides

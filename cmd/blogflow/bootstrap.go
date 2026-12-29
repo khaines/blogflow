@@ -27,12 +27,20 @@ func safeRepoURL(raw string) string { return gitops.SanitizeURL(raw) }
 // non-nil interface holding a nil pointer, so every downstream `== nil` check
 // says "there is a puller" and the first pull dereferences nil.
 //
-// The error is non-nil only if CloneOrPull refuses the repository URL
-// (gitops.ErrRepoURLRefused). That is permanent and must stop the process. Config
-// validation and the --content-repo check refuse the same values first.
-// Auth-load, puller-creation and clone/pull failures stay non-fatal and degrade
-// to the existing checkout or the embedded defaults, because those can be
-// transient and a site that keeps serving is better than a restart loop.
+// errBootstrapNoContentPath refuses a start that would clone the content
+// repository into a directory the served overlay does not read. The text names
+// the settings at fault and the fix, and carries no value: the fault is the
+// missing flag, not the repository URL.
+var errBootstrapNoContentPath = errors.New("BlogFlow will not start — a content repository is set (sync.repo, BLOGFLOW_SYNC_REPO or --content-repo) but --content is not; the clone would land in a directory that the site does not serve. Set --content (for example --content=/data/content, or --content=/data/content/current with git-sync), or remove the repository setting")
+
+// The error is non-nil only for the two permanent refusals, both of which must
+// stop the process: a content repository set without --content
+// (errBootstrapNoContentPath), and CloneOrPull refusing the repository URL
+// (gitops.ErrRepoURLRefused). Config validation and the --content-repo check
+// refuse the same URL values first. Auth-load, puller-creation and clone/pull
+// failures stay non-fatal and degrade to the existing checkout or the embedded
+// defaults, because those can be transient and a site that keeps serving is
+// better than a restart loop.
 func bootstrapContent(cfg *config.Config, contentPath string, logger *slog.Logger) (gitops.PullExecutor, string, string, error) {
 	repoURL := cfg.Sync.Repo
 	branch := cfg.Sync.Branch
@@ -40,10 +48,15 @@ func bootstrapContent(cfg *config.Config, contentPath string, logger *slog.Logge
 		branch = "main"
 	}
 
-	dest := contentPath
-	if dest == "" {
-		dest = "content"
+	// Before any clone line and any auth load: a clone into the working
+	// directory would be fetched, reported as successful and never served.
+	// The one ERROR names the settings and the fix, and no repository value.
+	if contentPath == "" {
+		logger.Error("content bootstrap refused; exiting", "error", errBootstrapNoContentPath, "strategy", cfg.Sync.Strategy)
+		return nil, branch, "", errBootstrapNoContentPath
 	}
+
+	dest := contentPath
 
 	logger.Info("content bootstrap: cloning repository", "repo", safeRepoURL(repoURL), "branch", branch, "dest", dest)
 

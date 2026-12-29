@@ -155,11 +155,102 @@ func TestSidecarStep_FailedRelinkNeverReloads(t *testing.T) {
 		t.Fatalf("a failed relink ran %d reloads, want 0", got)
 	}
 	log := buf.String()
-	if !strings.Contains(log, "sidecar sync: cannot follow the link in --content") {
+	const warn = "sidecar sync: cannot follow the link — the old posts and pages stay online until this works; files under /static/ may already come from the new commit"
+	if !strings.Contains(log, warn) {
 		t.Fatalf("no warning about the link: %s", log)
 	}
 	if strings.Contains(log, sidecarCommitA) || strings.Contains(log, ".worktrees") {
 		t.Fatalf("the warning names a target: %s", log)
+	}
+}
+
+// TestSidecarStep_TheRelinkFailureNamesTheFailedFlag pins that a relink error
+// that names its layer (a LayerRelinkError from the composite relinker) puts
+// the flag on the WARN line, while the reason stays the wrapped error's own
+// fixed text: a bare sentinel, never prefixed with the flag.
+func TestSidecarStep_TheRelinkFailureNamesTheFailedFlag(t *testing.T) {
+	for _, flag := range []string{"--theme", "--config", "--content"} {
+		t.Run(flag, func(t *testing.T) {
+			reloads := &reloadCounter{}
+			logger, buf := sidecarBufferLogger()
+			s := NewSidecarStrategy(reloads.reload, logger)
+			s.SetDir("/data/content/current")
+			s.SetRelinker((&relinkStub{err: &LayerRelinkError{Flag: flag, Err: errors.New("no such file or directory")}}).relinker, "")
+
+			now := time.Now()
+			s.step(now, false)
+			line := ""
+			for _, l := range strings.Split(buf.String(), "\n") {
+				if strings.Contains(l, "cannot follow the link") {
+					line = l
+				}
+			}
+			if !strings.Contains(line, "flag="+flag) || !strings.Contains(line, `reason="no such file or directory"`) {
+				t.Fatalf("the warning line = %q, want flag=%s and reason=\"no such file or directory\"", line, flag)
+			}
+			if !strings.Contains(line, "dir=/data/content/current") {
+				t.Fatalf("the warning line = %q, want dir=/data/content/current", line)
+			}
+			if got := reloads.count(); got != 0 {
+				t.Fatalf("a failed relink ran %d reloads, want 0", got)
+			}
+		})
+	}
+}
+
+// TestSidecarStep_AMoveOfTheFailedLayerIsANewFailure pins that a failure that
+// moves from one layer to another with the same reason is a new failure: a new
+// WARN and a new count, not a repeat inside the hour.
+func TestSidecarStep_AMoveOfTheFailedLayerIsANewFailure(t *testing.T) {
+	reloads := &reloadCounter{}
+	logger, buf := sidecarBufferLogger()
+	s := NewSidecarStrategy(reloads.reload, logger)
+	s.SetDir("/data/content/current")
+	stub := &relinkStub{err: &LayerRelinkError{Flag: "--theme", Err: errors.New("no such file or directory")}}
+	s.SetRelinker(stub.relinker, "")
+
+	now := time.Now()
+	s.step(now, false)
+	s.step(now.Add(time.Second), false) // the same layer, the same reason: one WARN
+	s.step(now.Add(2*time.Second), false)
+	if got := strings.Count(buf.String(), "cannot follow the link —"); got != 1 {
+		t.Fatalf("the same layer and reason logged %d warnings, want 1:\n%s", got, buf.String())
+	}
+
+	// The failure moves to another layer with the same reason: a new WARN.
+	stub.set("", false, &LayerRelinkError{Flag: "--config", Err: errors.New("no such file or directory")})
+	s.step(now.Add(3*time.Second), false)
+	if got := strings.Count(buf.String(), "cannot follow the link —"); got != 2 {
+		t.Fatalf("a move to another layer logged %d warnings, want 2:\n%s", got, buf.String())
+	}
+	if !strings.Contains(buf.String(), "flag=--config") {
+		t.Fatalf("the second warning does not name --config:\n%s", buf.String())
+	}
+}
+
+// TestSidecarStep_PartialFailureThenRecoveryReloadsOnce pins the composite
+// relinker's partial failure: a check that relinked a layer and then failed on
+// another reloads nothing, and the first good check after it repairs and
+// reloads exactly once.
+func TestSidecarStep_PartialFailureThenRecoveryReloadsOnce(t *testing.T) {
+	reloads := &reloadCounter{}
+	s, stub := newStepStrategy(t, reloads.reload)
+	now := time.Now()
+	// Content moved, the theme layer failed: nothing reloads.
+	stub.set("/data/content/.worktrees/"+sidecarCommitB, true, &LayerRelinkError{Flag: "--theme", Err: errors.New("no such file or directory")})
+	s.step(now, false)
+	if got := reloads.count(); got != 0 {
+		t.Fatalf("a partial failure reloaded; %d reloads", got)
+	}
+	// Every layer is at the new directory and nothing changed since: one reload.
+	stub.set("/data/content/.worktrees/"+sidecarCommitB, false, nil)
+	s.step(now.Add(time.Second), false)
+	if got := reloads.count(); got != 1 {
+		t.Fatalf("the repair did not reload once; %d reloads", got)
+	}
+	s.step(now.Add(2*time.Second), false)
+	if got := reloads.count(); got != 1 {
+		t.Fatalf("an unchanged check after the repair reloaded; %d reloads", got)
 	}
 }
 
@@ -605,20 +696,38 @@ func TestSidecarLoop_EventBelowALinkedParentReloads(t *testing.T) {
 	_ = s.Stop(context.Background())
 }
 
-// TestSidecarStrategy_StartNeedsAWatchOrACheckout pins that a watcher that
-// cannot be armed is fatal when the content path names no checkout, because then
-// nothing would ever change the site.
-func TestSidecarStrategy_StartNeedsAWatchOrACheckout(t *testing.T) {
+// TestSidecarStrategy_StartNeedsAWatchOrARelinker pins that a watcher that
+// cannot be armed is fatal only when there is no relinker: the relinker checks
+// the git-sync links once a second, also when the content path names no
+// checkout.
+func TestSidecarStrategy_StartNeedsAWatchOrARelinker(t *testing.T) {
 	logger, buf := sidecarBufferLogger()
 	reloads := &reloadCounter{}
 	s := NewSidecarStrategy(reloads.reload, logger)
 	s.SetDir(filepath.Join(t.TempDir(), "not-there"))
-	s.SetRelinker(func() (string, bool, error) { return "", false, errors.New("no such file or directory") }, "")
 	if err := s.Start(context.Background()); err == nil {
-		t.Fatal("Start succeeded with no watch and no checkout")
+		t.Fatal("Start succeeded with no watch and no relinker")
 	}
 	if strings.Contains(buf.String(), "sidecar strategy started") {
 		t.Fatalf("the start line was logged although the start failed: %s", buf.String())
+	}
+
+	// A relinker with no checkout still follows a switch of a theme or config
+	// link, so the failed watch is a warning, not a fault.
+	logger2, buf2 := sidecarBufferLogger()
+	s2 := NewSidecarStrategy(reloads.reload, logger2)
+	s2.SetDir(filepath.Join(t.TempDir(), "not-there"))
+	s2.SetRelinker(func() (string, bool, error) { return "", false, nil }, "")
+	if err := s2.Start(context.Background()); err != nil {
+		t.Fatalf("Start with a relinker and no watch: %v", err)
+	}
+	t.Cleanup(func() { _ = s2.Stop(context.Background()) })
+	const warn = "cannot watch the content directory for changes — BlogFlow checks the git-sync links once a second instead"
+	if !strings.Contains(buf2.String(), warn) {
+		t.Fatalf("no warning about the watch: %s", buf2.String())
+	}
+	if !strings.Contains(buf2.String(), "sidecar strategy started") {
+		t.Fatalf("no start line after the watch warning: %s", buf2.String())
 	}
 }
 
@@ -635,7 +744,7 @@ func TestSidecarStrategy_StartSurvivesAFailedWatchWithACheckout(t *testing.T) {
 		t.Fatalf("Start with a checkout and no watch: %v", err)
 	}
 	t.Cleanup(func() { _ = s.Stop(context.Background()) })
-	if !strings.Contains(buf.String(), "cannot watch the content directory for changes") {
+	if !strings.Contains(buf.String(), "cannot watch the content directory for changes — BlogFlow checks the git-sync links once a second instead") {
 		t.Fatalf("no warning about the watch: %s", buf.String())
 	}
 	if !strings.Contains(buf.String(), "sidecar strategy started") {

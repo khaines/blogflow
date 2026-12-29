@@ -396,9 +396,12 @@ you want to change. Everything else falls through to the defaults.
 ### Level 3 — Separate Content and Theme Repos
 
 For teams, keep content and theme in separate Git repositories. Use git-sync
-sidecars or webhooks to deploy. With git-sync, BlogFlow follows new commits in the
-content repository only. If `--theme` goes through a git-sync link, restart BlogFlow
-after each commit in the theme repository. See
+sidecars or webhooks to deploy. With the `sidecar` strategy, BlogFlow follows git-sync
+links in `--content`, `--theme` and `--config` under the same rules: a switch to another
+checkout is followed, and anything else is refused
+([What BlogFlow follows](deployment-guide.md#what-blogflow-follows)). Following a link in
+`--theme` needs a version after 0.6.0; 0.6.0 and older read that path only when they
+start, so restart BlogFlow after each commit in the theme repository. See
 [Pattern 2](deployment-guide.md#pattern-2-kubernetes--git-sync-sidecar).
 
 ```

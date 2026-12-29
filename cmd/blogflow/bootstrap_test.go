@@ -2,10 +2,12 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -149,41 +151,199 @@ func TestBootstrapContent_DefaultBranch(t *testing.T) {
 	// Non-fatal: server would continue.
 }
 
-func TestBootstrapContent_DefaultContentPath(t *testing.T) {
-	// NOT parallel: os.Chdir is process-global.
+func TestBootstrapContent_RefusesWithoutContentPath(t *testing.T) {
+	for _, strategy := range []string{"poll", "webhook", "watch", "sidecar"} {
+		t.Run(strategy, func(t *testing.T) {
+			// NOT parallel: os.Chdir is process-global.
+			bareRepo := newLocalBareRepo(t)
 
-	bareRepo := newLocalBareRepo(t)
+			tmpDir := t.TempDir()
+			origDir, err := os.Getwd()
+			if err != nil {
+				t.Fatalf("getwd: %v", err)
+			}
+			if err := os.Chdir(tmpDir); err != nil {
+				t.Fatalf("chdir: %v", err)
+			}
+			t.Cleanup(func() { _ = os.Chdir(origDir) })
 
-	// Use a temp dir as the working directory to avoid polluting the real cwd.
-	tmpDir := t.TempDir()
-	origDir, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("getwd: %v", err)
+			cfg := config.Default()
+			cfg.Sync.Repo = bareRepo
+			cfg.Sync.Branch = "master"
+			cfg.Sync.Strategy = strategy
+
+			buf := &lockedBuffer{}
+			logger := slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+			puller, branch, dest, err := bootstrapContent(cfg, "", logger)
+			if !errors.Is(err, errBootstrapNoContentPath) {
+				t.Fatalf("bootstrapContent returned %v, want errBootstrapNoContentPath", err)
+			}
+			if puller != nil {
+				t.Errorf("puller = %v, want an untyped nil", puller)
+			}
+			if branch != "master" || dest != "" {
+				t.Errorf("branch/dest = %q/%q, want master/\"\"", branch, dest)
+			}
+
+			log := buf.String()
+			if n := strings.Count(log, "content bootstrap refused; exiting"); n != 1 {
+				t.Errorf("the refusal was logged %d times, want 1:\n%s", n, log)
+			}
+			if !strings.Contains(log, errBootstrapNoContentPath.Error()) {
+				t.Errorf("the refusal does not carry the fix:\n%s", log)
+			}
+			if !strings.Contains(log, "strategy="+strategy) {
+				t.Errorf("the refusal does not name the strategy:\n%s", log)
+			}
+			if strings.Contains(log, "content bootstrap: cloning repository") {
+				t.Errorf("a clone line was logged before the refusal:\n%s", log)
+			}
+			if _, err := os.Stat(filepath.Join(tmpDir, "content")); !os.IsNotExist(err) {
+				t.Errorf("a content directory was created in the working directory (%v)", err)
+			}
+		})
 	}
-	if err := os.Chdir(tmpDir); err != nil {
-		t.Fatalf("chdir: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(origDir) })
+}
+
+// TestBootstrapContent_RefusalEchoesNoValue pins that the refusal names the
+// settings, never the repository value: a token typed into the repository
+// setting must reach neither the log raw nor redacted.
+func TestBootstrapContent_RefusalEchoesNoValue(t *testing.T) {
+	const tokenURL = "https://oauth2:ghp_TOKENSHAPED1234@github.com/example/content.git" //nolint:gosec // G101: a fake credential that the output must not repeat
 
 	cfg := config.Default()
-	cfg.Sync.Repo = bareRepo
-	cfg.Sync.Branch = "master"
+	cfg.Sync.Repo = tokenURL
+	cfg.Sync.Strategy = "webhook"
 
-	logger := slog.Default()
+	buf := &lockedBuffer{}
+	logger := slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
-	// Empty contentPath should default to "content".
-	_, _, dest, err := bootstrapContent(cfg, "", logger)
-	if err != nil {
-		t.Fatalf("bootstrapContent returned an error: %v", err)
+	_, _, _, err := bootstrapContent(cfg, "", logger)
+	if !errors.Is(err, errBootstrapNoContentPath) {
+		t.Fatalf("bootstrapContent returned %v, want errBootstrapNoContentPath", err)
 	}
-	if dest != "content" {
-		t.Errorf("expected default dest %q, got %q", "content", dest)
+	log := buf.String()
+	for _, leak := range []string{tokenURL, "ghp_TOKENSHAPED1234", safeRepoURL(tokenURL)} {
+		if strings.Contains(log, leak) {
+			t.Errorf("the refusal echoes a repository value:\n%s", log)
+		}
 	}
+}
 
-	postPath := filepath.Join(tmpDir, "content", "posts", "test.md")
-	if _, err := os.Stat(postPath); err != nil {
-		t.Fatalf("expected cloned post at default content path %s: %v", postPath, err)
+// TestMainRefusesBootstrapWithoutContent is the end-to-end proof of the
+// refusal: the real binary exits 1 with one ERROR before any clone, and the
+// two controls — the same repository with --content, and no repository at all —
+// start and serve.
+func TestMainRefusesBootstrapWithoutContent(t *testing.T) {
+	if testing.Short() {
+		t.Skip("subprocess test")
 	}
+	bin := buildBlogflowBinary(t)
+	bareRepo := newLocalBareRepo(t)
+
+	baseEnv := []string{
+		"BLOGFLOW_SYNC_STRATEGY=poll",
+		"BLOGFLOW_SYNC_POLL_INTERVAL=1h",
+		"BLOGFLOW_SYNC_BRANCH=master",
+		"BLOGFLOW_SYNC_REPO=" + bareRepo,
+		"BLOGFLOW_SYNC_ALLOW_INSECURE_REPO=true",
+	}
+	// The base environment without any inherited BLOGFLOW_*/OTEL_* setting;
+	// the rows append what they need on top (envWithout would strip them too).
+	base := envWithout(os.Environ(), "BLOGFLOW_", "OTEL_")
+
+	t.Run("a repository without --content exits before the clone", func(t *testing.T) {
+		workDir := t.TempDir()
+		//nolint:gosec // G204: the binary was built by this test
+		cmd := exec.Command(bin)
+		cmd.Dir = workDir
+		cmd.Env = append(base, baseEnv...)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected a non-zero exit, got success:\n%s", out)
+		}
+		if code := cmd.ProcessState.ExitCode(); code != 1 {
+			t.Errorf("exit code = %d, want 1\n%s", code, out)
+		}
+		if n := strings.Count(string(out), "content bootstrap refused; exiting"); n != 1 {
+			t.Errorf("the refusal was logged %d times, want 1:\n%s", n, out)
+		}
+		if !strings.Contains(string(out), errBootstrapNoContentPath.Error()) {
+			t.Errorf("the refusal does not carry the fix:\n%s", out)
+		}
+		if strings.Contains(string(out), "content bootstrap: cloning repository") {
+			t.Errorf("a clone line was logged:\n%s", out)
+		}
+		// The exit must precede buildSyncStrategy: the kept guard's ERROR line
+		// is absent, and nothing landed in the working directory.
+		if strings.Contains(string(out), "sync will not pull from git — --content is not set") {
+			t.Errorf("the strategy arm logged instead of the refusal:\n%s", out)
+		}
+		if _, err := os.Stat(filepath.Join(workDir, "content")); !os.IsNotExist(err) {
+			t.Errorf("a content directory was created (%v)\n%s", err, out)
+		}
+	})
+
+	t.Run("the same repository with --content starts and serves", func(t *testing.T) {
+		port := freePort(t)
+		workDir := t.TempDir()
+		//nolint:gosec // G204: the binary was built by this test
+		cmd := exec.Command(bin, "--content", filepath.Join(workDir, "content"), "--port", fmt.Sprint(port))
+		cmd.Dir = workDir
+		cmd.Env = append(base, baseEnv...)
+		log := &lockedBuffer{}
+		cmd.Stdout = log
+		cmd.Stderr = log
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		})
+		deadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(deadline) {
+			if sidecarMainProbe(port, "/healthz") == http.StatusOK {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if sidecarMainProbe(port, "/healthz") != http.StatusOK {
+			t.Fatalf("the server never answered; log:\n%s", log.String())
+		}
+		if !strings.Contains(log.String(), "content bootstrap: repository cloned successfully") {
+			t.Fatalf("the bootstrap did not clone; log:\n%s", log.String())
+		}
+		if status, body := sidecarMainGet(t, port, "/posts/test"); status != http.StatusOK || !strings.Contains(body, "Bootstrap content") {
+			t.Fatalf("the cloned post did not serve: %d %q; log:\n%s", status, body, log.String())
+		}
+	})
+
+	t.Run("no repository and no --content starts", func(t *testing.T) {
+		port := freePort(t)
+		//nolint:gosec // G204: the binary was built by this test
+		cmd := exec.Command(bin, "--port", fmt.Sprint(port))
+		cmd.Env = envWithout(os.Environ(), "BLOGFLOW_", "OTEL_")
+		log := &lockedBuffer{}
+		cmd.Stdout = log
+		cmd.Stderr = log
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		})
+		deadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(deadline) {
+			if sidecarMainProbe(port, "/healthz") == http.StatusOK {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("the server never answered; log:\n%s", log.String())
+	})
 }
 
 func TestBootstrapContent_PullExisting(t *testing.T) {

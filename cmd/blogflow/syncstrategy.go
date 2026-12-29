@@ -26,8 +26,14 @@ import (
 //	poll + repo + puller + --content      -> pulls on its interval
 //	poll + repo + no puller / no --content-> Warn / Error, as above
 //	watch                                 -> watches --content when it is set
-//	sidecar + --content                   -> checks the link in --content and relinks before each reload
+//	sidecar + --content                   -> follows the git-sync links in --content,
+//	                                         --theme and --config, relinking before each
+//	                                         reload (see newSidecarRelinker)
 //	sidecar + no --content                -> Error: git-sync's link is not served or followed
+//
+// The "no --content" arms cannot be reached from main: bootstrapContent
+// refuses a start with a repository and no --content before the strategy is
+// built. They stay as guards for direct callers of buildSyncStrategy.
 func buildSyncStrategy(
 	cfg *config.Config,
 	reloader gitops.ContentReloader,
@@ -161,7 +167,9 @@ func wirePullTarget(
 	if contentPath == "" {
 		// The served overlay only has a content layer when --content is set; a
 		// pull into the working directory would be fetched and then never served,
-		// while every sync still reported success.
+		// while every sync still reported success. main cannot reach this arm:
+		// bootstrapContent refuses that start first. It stays as a guard for
+		// direct callers of buildSyncStrategy.
 		logger.Error("sync will not pull from git — --content is not set, so a pulled checkout would not be served; set --content to the content volume (for example --content=/data/content)",
 			"strategy", cfg.Sync.Strategy,
 			"effect", noPullEffect(cfg.Sync.Strategy),
@@ -252,24 +260,80 @@ func startupRevision(contentPath string, ofs *overlayfs.OverlayFS) string {
 	return overlayfs.CheckoutRevision(contentPath, ofs.LayerDir("content"))
 }
 
+// newSidecarRelinker returns the relinker for the sidecar strategy: it points
+// every directory layer that a git-sync link feeds at the directory its
+// configured path leads to now. Theme and config are relinked first and
+// content last, so a failure in either never moves the content layer and no
+// reload runs: the first error stops the walk. The two config steps are
+// separate layers over one directory, so the first may move before the
+// second fails; both steps read the same path.
+// The returned dir is the content layer's; changed is the OR of the relinks
+// that completed, so the tick after a partial failure still reloads.
+//
+// A layer whose flag is not set is not asked for: NewFromPaths omits it, and
+// RelinkLayer would refuse the name. configOverlay is the configuration's own
+// overlay, the one cfgLoader reads site.yaml through; it is relinked alongside
+// the content overlay's config layer, which serves the files that configuration
+// names per request (the static: homepage among them).
+//
+// Exactly one goroutine may call the returned function: the sidecar strategy's
+// loop. A relink that lands while a reload is reading the layers would be
+// reported as unchanged by the next check and never applied.
+func newSidecarRelinker(contentOverlay, configOverlay *overlayfs.OverlayFS, themePath, configPath string) gitops.ContentRelinker {
+	type step struct {
+		overlay *overlayfs.OverlayFS
+		name    string
+		flag    string
+	}
+	var steps []step
+	if themePath != "" {
+		steps = append(steps, step{contentOverlay, "theme", "--theme"})
+	}
+	if configPath != "" && configOverlay != nil {
+		steps = append(steps,
+			step{contentOverlay, "config", "--config"},
+			step{configOverlay, "config", "--config"},
+		)
+	}
+	steps = append(steps, step{contentOverlay, "content", "--content"})
+
+	return func() (string, bool, error) {
+		changed := false
+		for _, s := range steps {
+			_, ch, err := s.overlay.RelinkLayer(s.name)
+			if err != nil {
+				return contentOverlay.LayerDir("content"), changed, &gitops.LayerRelinkError{Flag: s.flag, Err: err}
+			}
+			changed = changed || ch
+		}
+		return contentOverlay.LayerDir("content"), changed, nil
+	}
+}
+
 // warnUnfollowedLinks says which paths keep the directory they have at startup,
 // so that an operator does not wait for a switch that is not followed.
 //
-// For --theme and --config, only a path that goes through a checkout is reported.
-// For --content, a link is reported when the path leads to no checkout, because
-// no switch of it would be followed.
+// With --content set, the sidecar strategy follows the git-sync links in
+// --theme and --config too (newSidecarRelinker), so those paths are not
+// reported. Without --content no relinker is wired and nothing is followed,
+// so a theme or config directory that goes through a checkout is reported.
+// For --content, a link is reported when the path leads to no checkout,
+// because no switch of it would be followed.
 func warnUnfollowedLinks(sidecar bool, themePath, configPath, contentPath string, ofs *overlayfs.OverlayFS, logger *slog.Logger) {
 	if !sidecar {
 		return
 	}
-	for _, p := range []struct{ flag, dir string }{{"--theme", themePath}, {"--config", configPath}} {
-		if p.dir == "" || !throughCheckout(p.dir) {
-			continue
+	if contentPath == "" {
+		for _, p := range []struct{ flag, dir string }{{"--theme", themePath}, {"--config", configPath}} {
+			if p.dir == "" || !throughCheckout(p.dir) {
+				continue
+			}
+			logger.Warn("git-sync updates are not followed for this directory — restart BlogFlow after each update, or move the directory out of the git-sync checkout",
+				"flag", p.flag, "dir", p.dir)
 		}
-		logger.Warn("git-sync updates are not followed for this directory — restart BlogFlow after each update, or move the directory out of the git-sync checkout",
-			"flag", p.flag, "dir", p.dir)
+		return
 	}
-	if contentPath == "" || startupRevision(contentPath, ofs) != "" || !throughLink(contentPath) {
+	if startupRevision(contentPath, ofs) != "" || !throughLink(contentPath) {
 		return
 	}
 	logger.Warn("links in the --content path are read only at startup — they do not lead to a git-sync checkout; if you switch one, restart BlogFlow, or the old content stays online, including removed posts",

@@ -111,8 +111,10 @@ func main() {
 
 	// 1. Load configuration (2-layer: config → defaults only)
 	var configFS fs.FS
+	var configOverlay *overlayfs.OverlayFS
 	if *configPath != "" {
-		configOverlay, cfgErr := overlayfs.NewFromPaths("", "", *configPath, blogflow.Defaults)
+		var cfgErr error
+		configOverlay, cfgErr = overlayfs.NewFromPaths("", "", *configPath, blogflow.Defaults)
 		if cfgErr != nil {
 			logger.Error("failed to create config overlay", "error", cfgErr)
 			os.Exit(1)
@@ -266,7 +268,7 @@ func main() {
 	// 9. Initialize and wire the sync strategy. One unconditional call keeps every
 	// wiring decision inside buildSyncStrategy, where it is testable.
 	syncStrategy, err := buildSyncStrategy(cfg, reloader,
-		func() (string, bool, error) { return contentOverlay.RelinkLayer("content") },
+		newSidecarRelinker(contentOverlay, configOverlay, *themePath, *configPath),
 		startupRevision(*contentPath, contentOverlay), bootstrapPuller, repoBranch, repoDest, *contentPath, srv.IPResolver(), logger)
 	if err != nil {
 		logger.Error("failed to create sync strategy", "error", err)
