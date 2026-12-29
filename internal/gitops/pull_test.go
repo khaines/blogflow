@@ -5,9 +5,12 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -194,6 +197,110 @@ func TestCloneOrPull_CloneNew(t *testing.T) {
 	}
 	if string(data) != "# test\n" {
 		t.Fatalf("unexpected content: %q", data)
+	}
+}
+
+// TestClone_FailedCloneRemovesStubGit pins the #380 cleanup: when a clone
+// fails and the call is what created <dest>/.git, the stub is removed so a
+// later start does not treat the directory as an existing checkout. A
+// pre-existing .git is never removed, and no other file on the volume is
+// touched.
+func TestClone_FailedCloneRemovesStubGit(t *testing.T) {
+	t.Parallel()
+
+	p, err := NewPuller(&AuthConfig{Method: AuthNone}, nil)
+	if err != nil {
+		t.Fatalf("new puller: %v", err)
+	}
+
+	// A failed clone into an existing non-empty directory: no .git is left
+	// behind, and the files that were there stay.
+	brokenRemote := newBareRepoWithCommit(t)
+	if err := os.RemoveAll(brokenRemote); err != nil {
+		t.Fatalf("remove remote: %v", err)
+	}
+	destDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(destDir, "keep.txt"), []byte("keep\n"), 0o600); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	if err := p.clone(context.Background(), brokenRemote, "master", destDir); err == nil {
+		t.Fatal("expected the clone to fail")
+	}
+	if _, statErr := os.Stat(filepath.Join(destDir, ".git")); !os.IsNotExist(statErr) {
+		t.Fatalf("the failed clone left a .git behind (%v)", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(destDir, "keep.txt")); statErr != nil {
+		t.Fatalf("the failed clone removed an unrelated file: %v", statErr)
+	}
+
+	// Control: a pre-existing .git is never removed by a failed clone.
+	realRepo := newBareRepoWithCommit(t)
+	destWithGit := filepath.Join(t.TempDir(), "seeded-dest")
+	if _, err := p.CloneOrPull(context.Background(), realRepo, "master", destWithGit); err != nil {
+		t.Fatalf("seed clone: %v", err)
+	}
+	if err := os.RemoveAll(realRepo); err != nil {
+		t.Fatalf("remove remote: %v", err)
+	}
+	if err := p.clone(context.Background(), realRepo, "master", destWithGit); err == nil {
+		t.Fatal("expected the clone to fail")
+	}
+	if _, statErr := os.Stat(filepath.Join(destWithGit, ".git")); statErr != nil {
+		t.Fatalf("a failed clone removed a pre-existing .git: %v", statErr)
+	}
+}
+
+// TestClone_StubRemovalFailureWarns pins the #380 residual WARN: when the
+// stub cleanup itself fails, the empty .git stays on the volume, the clone
+// error is returned unchanged, and the WARN names the exact consequence a
+// start may face.
+func TestClone_StubRemovalFailureWarns(t *testing.T) {
+	// NOT parallel: swaps the process-wide vfs seam.
+	orig := vfs.removeAll
+	var logs strings.Builder
+	vfs.removeAll = func(path string) error {
+		if strings.Contains(filepath.Base(path), ".git") {
+			return errors.New("injected removeAll failure")
+		}
+		return orig(path)
+	}
+	t.Cleanup(func() { vfs.removeAll = orig })
+
+	brokenRemote := newBareRepoWithCommit(t)
+	if err := os.RemoveAll(brokenRemote); err != nil {
+		t.Fatalf("remove remote: %v", err)
+	}
+	destDir := t.TempDir()
+	// go-git initialises the stub only when the target directory is not
+	// empty, which is the #380 shape: files on the volume, no checkout.
+	if err := os.WriteFile(filepath.Join(destDir, "keep.txt"), []byte("keep\n"), 0o600); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	p, err := NewPuller(&AuthConfig{Method: AuthNone},
+		slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	if err != nil {
+		t.Fatalf("new puller: %v", err)
+	}
+
+	cloneErr := p.clone(context.Background(), brokenRemote, "master", destDir)
+	if cloneErr == nil {
+		t.Fatal("expected the clone to fail")
+	}
+	if !strings.Contains(cloneErr.Error(), "gitops: clone") {
+		t.Fatalf("the clone error must be returned unchanged, got: %v", cloneErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(destDir, ".git")); statErr != nil {
+		t.Fatalf("the failed removal must leave the stub in place: %v", statErr)
+	}
+	out := logs.String()
+	if !strings.Contains(out, "could not remove the .git left by a failed clone; a start may treat it as an existing checkout") {
+		t.Fatalf("expected the exact WARN text, got:\n%s", out)
+	}
+	if !strings.Contains(out, "dest="+destDir) {
+		t.Errorf("expected the WARN to carry dest, got:\n%s", out)
+	}
+	if !strings.Contains(out, "injected removeAll failure") {
+		t.Errorf("expected the WARN to carry the removal error, got:\n%s", out)
 	}
 }
 

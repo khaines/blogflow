@@ -196,8 +196,8 @@ func TestBootstrapContent_RefusesWithoutContentPath(t *testing.T) {
 			if !strings.Contains(log, "strategy="+strategy) {
 				t.Errorf("the refusal does not name the strategy:\n%s", log)
 			}
-			if strings.Contains(log, "content bootstrap: cloning repository") {
-				t.Errorf("a clone line was logged before the refusal:\n%s", log)
+			if strings.Contains(log, "content bootstrap: syncing repository") {
+				t.Errorf("a bootstrap sync line was logged before the refusal:\n%s", log)
 			}
 			if _, err := os.Stat(filepath.Join(tmpDir, "content")); !os.IsNotExist(err) {
 				t.Errorf("a content directory was created in the working directory (%v)", err)
@@ -272,8 +272,8 @@ func TestMainRefusesBootstrapWithoutContent(t *testing.T) {
 		if !strings.Contains(string(out), errBootstrapNoContentPath.Error()) {
 			t.Errorf("the refusal does not carry the fix:\n%s", out)
 		}
-		if strings.Contains(string(out), "content bootstrap: cloning repository") {
-			t.Errorf("a clone line was logged:\n%s", out)
+		if strings.Contains(string(out), "content bootstrap: syncing repository") {
+			t.Errorf("a bootstrap sync line was logged:\n%s", out)
 		}
 		// The exit must precede buildSyncStrategy: the kept guard's ERROR line
 		// is absent, and nothing landed in the working directory.
@@ -423,6 +423,9 @@ func TestBootstrapContent_LogDistinguishesKeptCheckout(t *testing.T) {
 	if got := logs.String(); !strings.Contains(got, "repository already up to date") || strings.Contains(got, "cloned successfully") {
 		t.Fatalf("expected a start on a checkout to say up to date, got: %s", got)
 	}
+	if got := logs.String(); !strings.Contains(got, "content bootstrap: syncing repository") || strings.Contains(got, "content bootstrap: cloning repository") {
+		t.Fatalf("a start on an existing checkout must log the sync line, not a clone line (#496): %s", got)
+	}
 	logs.Reset()
 	if err := os.RemoveAll(bareRepo); err != nil {
 		t.Fatalf("remove remote: %v", err)
@@ -431,15 +434,135 @@ func TestBootstrapContent_LogDistinguishesKeptCheckout(t *testing.T) {
 	_, _, _, _ = bootstrapContent(cfg, destDir, logs.logger())
 	if got := logs.String(); !strings.Contains(got, "serving the existing checkout") {
 		t.Fatalf("expected the failed pull to report the existing checkout, got: %s", got)
-	} else if strings.Contains(got, "serving embedded defaults") {
-		t.Fatalf("a failed pull must not claim the defaults are being served: %s", got)
+	} else if strings.Contains(got, "no checkout to serve") {
+		t.Fatalf("a failed pull must not claim there is no checkout to serve: %s", got)
+	}
+	// The kept checkout is what the site serves: its files are still there.
+	if _, statErr := os.Stat(filepath.Join(destDir, "posts", "test.md")); statErr != nil {
+		t.Errorf("the failed pull must keep the checkout's files: %v", statErr)
 	}
 
-	// A first clone that fails has no checkout to fall back to.
+	// A first clone that fails has no checkout to serve: the line names what
+	// the site serves instead, and must not name a checkout or the embedded
+	// defaults alone.
 	freshLogs := &bufferLogger{}
 	_, _, _, _ = bootstrapContent(cfg, filepath.Join(t.TempDir(), "fresh"), freshLogs.logger())
-	if got := freshLogs.String(); !strings.Contains(got, "serving embedded defaults") {
-		t.Fatalf("expected a failed first clone to report the embedded defaults, got: %s", got)
+	if got := freshLogs.String(); !strings.Contains(got, "no checkout to serve") || strings.Contains(got, "serving embedded defaults") {
+		t.Fatalf("expected a failed first clone to report what the site serves, got: %s", got)
+	}
+}
+
+// TestBootstrapContent_FailedCloneLeavesNoCheckoutClaim pins #380: a content
+// directory that holds files but no checkout, with a remote that cannot be
+// reached, must not have its start reported as "pull failed — serving the
+// existing checkout". The failed clone leaves no .git behind, every start
+// reports what the site serves, and once the remote is fixed the same
+// directory clones.
+func TestBootstrapContent_FailedCloneLeavesNoCheckoutClaim(t *testing.T) {
+	t.Parallel()
+
+	srcDir := t.TempDir()
+	repo, err := git.PlainInit(srcDir, false)
+	if err != nil {
+		t.Fatalf("init source repo: %v", err)
+	}
+	postContent := "---\ntitle: Bootstrap Test\ndate: 2024-01-01T00:00:00Z\n---\nBootstrap content\n"
+	if mkErr := os.MkdirAll(filepath.Join(srcDir, "posts"), 0o750); mkErr != nil {
+		t.Fatalf("mkdir posts: %v", mkErr)
+	}
+	if writeErr := os.WriteFile(filepath.Join(srcDir, "posts", "test.md"), []byte(postContent), 0o600); writeErr != nil {
+		t.Fatalf("write post: %v", writeErr)
+	}
+	wt, err := repo.Worktree()
+	if err != nil {
+		t.Fatalf("worktree: %v", err)
+	}
+	if _, err := wt.Add("posts/test.md"); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	if _, err := wt.Commit("initial commit", &git.CommitOptions{
+		Author: &object.Signature{Name: "test", Email: "test@test.com", When: time.Now()},
+	}); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	bareRepo := filepath.Join(t.TempDir(), "bare")
+	if _, err := git.PlainClone(bareRepo, true, &git.CloneOptions{URL: srcDir}); err != nil {
+		t.Fatalf("bare clone: %v", err)
+	}
+
+	// Break the remote, then put files on the volume without a checkout.
+	if err := os.RemoveAll(bareRepo); err != nil {
+		t.Fatalf("remove remote: %v", err)
+	}
+	destDir := filepath.Join(t.TempDir(), "content")
+	if err := os.MkdirAll(filepath.Join(destDir, "posts"), 0o750); err != nil {
+		t.Fatalf("mkdir posts: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(destDir, "posts", "test.md"), []byte(postContent), 0o600); err != nil {
+		t.Fatalf("write post: %v", err)
+	}
+
+	cfg := config.Default()
+	cfg.Sync.Repo = bareRepo
+	cfg.Sync.Branch = "master"
+
+	logs := &bufferLogger{}
+	for start := 1; start <= 2; start++ {
+		logs.Reset()
+		_, _, _, _ = bootstrapContent(cfg, destDir, logs.logger())
+		got := logs.String()
+		if !strings.Contains(got, "no checkout to serve") {
+			t.Fatalf("start %d: expected the line to say there is no checkout to serve, got: %s", start, got)
+		}
+		if strings.Contains(got, "serving the existing checkout") {
+			t.Fatalf("start %d: a directory without a checkout must not be reported as an existing one: %s", start, got)
+		}
+		if _, statErr := os.Stat(filepath.Join(destDir, ".git")); !os.IsNotExist(statErr) {
+			t.Fatalf("start %d: the failed clone left a .git behind (%v)", start, statErr)
+		}
+	}
+
+	// The remote is fixed: the same directory clones, and says so.
+	if _, err := git.PlainClone(bareRepo, true, &git.CloneOptions{URL: srcDir}); err != nil {
+		t.Fatalf("re-clone bare: %v", err)
+	}
+	logs.Reset()
+	_, _, _, _ = bootstrapContent(cfg, destDir, logs.logger())
+	if got := logs.String(); !strings.Contains(got, "repository cloned successfully") || strings.Contains(got, "already up to date") {
+		t.Fatalf("expected the fixed remote to clone into the directory, got: %s", got)
+	}
+}
+
+// TestBootstrapContent_StubCheckoutArm pins the start-log arm for a leftover
+// stub .git: an empty .git directory on the volume. The post-attempt check
+// finds it, so the start takes the existing-checkout arm. The stub shape is
+// the residual that #535 tracks: a clone killed before the cleanup in
+// (*Puller).clone() can run leaves it, and the worker's checkout_present arms
+// read it too.
+func TestBootstrapContent_StubCheckoutArm(t *testing.T) {
+	t.Parallel()
+
+	brokenRemote := filepath.Join(t.TempDir(), "no-such-repo.git")
+	destDir := filepath.Join(t.TempDir(), "content")
+	postContent := "---\ntitle: Bootstrap Test\ndate: 2024-01-01T00:00:00Z\n---\nBootstrap content\n"
+	if err := os.MkdirAll(filepath.Join(destDir, ".git"), 0o750); err != nil {
+		t.Fatalf("mkdir stub .git: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(destDir, "posts"), 0o750); err != nil {
+		t.Fatalf("mkdir posts: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(destDir, "posts", "test.md"), []byte(postContent), 0o600); err != nil {
+		t.Fatalf("write post: %v", err)
+	}
+
+	cfg := config.Default()
+	cfg.Sync.Repo = brokenRemote
+	cfg.Sync.Branch = "master"
+
+	logs := &bufferLogger{}
+	_, _, _, _ = bootstrapContent(cfg, destDir, logs.logger())
+	if got := logs.String(); !strings.Contains(got, "serving the existing checkout") {
+		t.Fatalf("a leftover stub .git must take the existing-checkout arm, got: %s", got)
 	}
 }
 
@@ -507,7 +630,7 @@ func TestBootstrapContent_RefusesURLCredentialsOverPlaintext(t *testing.T) {
 				t.Errorf("expected the bootstrap refusal log line, got: %s", got)
 			}
 			// The fatal error must name no part of the URL at all; the
-			// informational "cloning repository" line runs first and logs the
+			// informational "syncing repository" line runs first and logs the
 			// sanitized URL, so only the credential markers are checked there.
 			for _, part := range []string{"u-plain", "pw-plain", "tok-plain", addr, "/r"} {
 				if strings.Contains(err.Error(), part) {

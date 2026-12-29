@@ -58,7 +58,7 @@ func bootstrapContent(cfg *config.Config, contentPath string, logger *slog.Logge
 
 	dest := contentPath
 
-	logger.Info("content bootstrap: cloning repository", "repo", safeRepoURL(repoURL), "branch", branch, "dest", dest)
+	logger.Info("content bootstrap: syncing repository", "repo", safeRepoURL(repoURL), "branch", branch, "dest", dest)
 
 	authCfg, err := gitops.LoadAuthFromEnv(logger)
 	if err != nil {
@@ -86,12 +86,13 @@ func bootstrapContent(cfg *config.Config, contentPath string, logger *slog.Logge
 	if err != nil {
 		// The two outcomes this reports are opposite, so say which one happened:
 		// a failed pull keeps the previous checkout (and the site keeps serving
-		// it), a failed first clone leaves only the embedded defaults.
+		// it), a failed clone has no checkout to serve: the site shows the files
+		// the content directory holds, or the built-in pages if it is empty.
 		if _, statErr := os.Stat(filepath.Join(dest, ".git")); statErr == nil {
 			logger.Error("content bootstrap: pull failed — serving the existing checkout",
 				"repo", safeRepoURL(repoURL), "error", err)
 		} else {
-			logger.Error("content bootstrap: clone failed — no checkout available, serving embedded defaults",
+			logger.Error("content bootstrap: clone failed — no checkout to serve; the site serves the files in the content directory, or the built-in pages if there are none",
 				"repo", safeRepoURL(repoURL), "error", err)
 		}
 		return p, branch, dest, nil

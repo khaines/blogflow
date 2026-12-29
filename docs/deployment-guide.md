@@ -993,10 +993,12 @@ Directories the engine did not create are left alone. A record can only be
 written inside a real `.git`, which a content repository cannot commit, so a
 repo-tracked `.blogflow-*` path is never treated as scaffolding: it is not
 deleted, not restored from, and not counted, and it is never served either. The
-engine logs one warning per process ("content repo commits reserved paths") and
-carries on syncing. A warning that names a `.blogflow-*` directory the content
-repo does **not** contain is leftover engine state from a crash inside a removal:
-it is never served, and the procedure below reclaims it at a convenient time.
+engine logs one warning per process — "found .blogflow-* paths this engine did
+not create (for example committed by the content repo, or left by a crash); they
+are never served and are left in place" — and carries on syncing. A warning that
+names a `.blogflow-*` directory the content repo does **not** contain is
+leftover engine state from a crash inside a removal: it is never served, and the
+procedure below reclaims it at a convenient time.
 
 This recovery covers a **process crash only**. The record file is fsynced; the
 renames and directory entries are not.
@@ -1020,9 +1022,11 @@ procedure that is safe in every state:
 | `ls -a <content>/` shows `.blogflow-old-*` or `.blogflow-reclone-*` | The swap did not finish, or its cleanup was interrupted | Nothing: the next sync finishes it. Do not delete it by hand; use the procedure above only if sync actually stops |
 | Sync stops with `invalid swap record` | The `blogflow-swap` record is damaged (truncated, bad magic, or names outside the checkout) | The engine refuses to guess and touches nothing. Use the procedure above |
 | Sync stops with `holds N swap records` | More than one record exists (two interrupted re-clones, or manual interference) | Use the procedure above |
+| Sync logs `swap record names a holding dir that is not there` | Only tampering, or a power loss on a filesystem without ordered metadata, reaches this state; the engine cannot produce it | None: no live name was deleted, the record and the staging dir are dropped, and the sync continues. Check for tampering or a power loss |
+| Sync logs `could not restore the previous checkout parked by an interrupted re-clone` | The engine could not move the parked entries back over the live ones; it keeps the parked checkout and attempts no clone | Sync stops for this content directory until it is worked on by hand: use the procedure above |
 | A warning names a `.blogflow-*` directory that is not in the content repo | Leftover engine state from a crash inside a removal | Never served. The procedure above reclaims it when convenient; nothing is wrong with the running site |
 | `.blogflow-*` directories keep coming back | Re-clone fails repeatedly (remote down, auth, `ENOSPC`) | Fix the underlying sync failure; check the `gitops.reclone` span and the log lines named above |
-| The repo itself contains `.blogflow-*` paths | Content repos must not commit reserved paths; they are hidden and left alone, and the sync continues | Remove them upstream if they are unexpected. Nothing is served from them |
+| The repo itself contains `.blogflow-*` paths | The one-per-process warning names the paths: "found .blogflow-* paths this engine did not create (for example committed by the content repo, or left by a crash); they are never served and are left in place". They are hidden and left alone, and the sync continues | Remove them upstream if they are unexpected. Nothing is served from them |
 | Sync errors mention `check sync.branch` | The branch in `sync.branch` does not exist on the remote. An existing site keeps its current content and gets no updates | Correct `sync.branch` and restart BlogFlow; no volume work needed |
 | Sync errors contain `gitops: reset` | BlogFlow fetched the content but could not update the content directory. The site can show a mix of old and new content. Exception: in a log line with `action=cleanup_incomplete`, the update worked, but BlogFlow could not remove the entries that the error names. The site can still show them, including a page that you removed | For the exception, remove the named entries, or give BlogFlow's user write access to them and to the directory that they are in. Move a mount point out of the content directory. BlogFlow tries again at the next pull (with `watch` or `sidecar`, at the next start). Otherwise: correct the cause that the error names first, directly after `gitops: reset` and the directory, then restart BlogFlow. `no space left on device`: free space on the disk or enlarge the volume, then restart BlogFlow to retry at once; otherwise the log names the next attempt. `permission denied`: give BlogFlow's user (65532 in the container image) read and write access to the path in the error and to the directory that it is in. If that path is `lost+found`, use a subdirectory of the volume as the content directory. If it is a file that is not in the repository, BlogFlow then deletes it: copy it first if you need it. `device or resource busy` or `read-only file system`: if the path in the error is a mount point or on a mount inside the content directory, move that mount out of it, and do not empty the volume. If the content volume itself is read-only, make it writable. `invalid path` or `directory not found`: a file or directory name is not allowed, such as `.GIT` or `aux.md`. If it is in the repository, rename it there and push. If it is only in the content directory, delete it there and restart BlogFlow. Do not empty the volume: if the name is in the repository, a new clone fails too. For any other cause, or if the error comes back, use the procedure above |
 | Auth failures after changing `sync.repo` | Credentials stored only in `.git/config` are not forwarded to the new URL (the "sync.repo no longer matches" warning says so) | Configure `BLOGFLOW_GIT_TOKEN` for an `https://` URL, or an [SSH key](#ssh-key-requirements) for an SSH address; deleting the content directory is the last resort |
@@ -1068,6 +1072,75 @@ use the procedure above.
 v0.6.0 and older keep serving the old branch after such a change: use the procedure above
 there. If a newer version still shows the old branch or the old repository after the restart,
 first correct any sync error in the log. If that does not help, use the procedure above.
+
+### Removing a post
+
+To take a post offline, delete its file from the content repository and push.
+Remove its images and other static files in the same way. A delivery answered
+`200` means the push was **accepted**, not that the content is live
+([Webhook status codes](#webhook-status-codes)). What can delay a removal — a
+failed pull, a file that cannot be read, a slow Git server — and the check that
+a removed post is offline on every replica are described under
+[BlogFlow overwrites the content directory](#blogflow-overwrites-the-content-directory);
+this section is the procedure.
+
+1. **Wait for the publish line.** The pod that ran the pull logs
+   `webhook sync: content updated` with `revision=` naming the commit that
+   removed the post, or a later one (the field needs a version after 0.6.0).
+   Save the line if you may have to show when the post went offline.
+
+   ```bash
+   # Kubernetes
+   kubectl logs -n blogflow -l app.kubernetes.io/name=blogflow -c blogflow \
+     --tail=-1 --prefix | grep 'content updated'
+
+   # Docker Compose
+   docker compose logs blogflow | grep 'content updated'
+   ```
+
+   - If the delivery logs `webhook sync: already up to date — nothing to reload`
+     instead, the commit is already online: an earlier delivery, or with
+     `sync.poll_interval` a pull on the interval, published it first. The
+     removal is live; still check step 2.
+   - If the line is `webhook sync: pull failed — still serving the current
+     content`, the removal is not online yet. With `sync.poll_interval`,
+     BlogFlow tries again by itself; without it, nothing does — push again,
+     redeliver, or restart BlogFlow. A download that keeps failing is backed off
+     instead of retried on every sync ([Sync pull health](#sync-pull-health)).
+   - With several replicas and no `sync.poll_interval`, only the pod that
+     received the delivery pulls; the others serve the old content until a
+     restart or a later delivery ([What does NOT work](#what-does-not-work)).
+2. **Open the old addresses on every replica.** `/posts/<slug>` must answer
+   `404`, and so must the static files that you removed. One replica can be up
+   to date while another still shows the post, so with several replicas the
+   Service's address is not enough. To check a single pod:
+
+   ```bash
+   # Kubernetes
+   kubectl port-forward -n blogflow pod/<pod> 8080:8080
+   curl -sI http://127.0.0.1:8080/posts/<slug>
+   ```
+
+   With Docker Compose, send the request to the container's port directly, and
+   also through the proxy. The answer must be `404` and not a redirect: BlogFlow
+   answers `404` directly, also with `server.tls_terminated: true` — it adds the
+   `Strict-Transport-Security` header and never redirects; a redirect would come
+   from your ingress or proxy.
+3. **Purge the whole CDN cache.** Browsers and proxies may also keep the feed
+   and the sitemap for one hour. Feed readers and search engines can keep their
+   copies for longer.
+
+**Offline is not erased.** After a successful sync, the working tree of each
+content volume no longer holds the removed file, but the git objects in its
+`.git` still do, and so does any snapshot or backup taken while it existed. The
+history of your repository also still contains the post. To erase it: rewrite
+the history upstream, then give every replica a fresh clone of the rewritten
+history. With an `emptyDir`, delete the pod: the volume is discarded with it.
+With a claim (PVC), use the procedure under
+[Recovering from an interrupted re-clone](#recovering-from-an-interrupted-re-clone).
+With Docker Compose, `docker compose down`, then `docker volume rm` the named
+volume that `docker volume ls` lists for your project, then `docker compose up
+-d`: BlogFlow clones fresh. Handle forks, clones and backups separately.
 
 ### Authentication setup
 
@@ -1251,7 +1324,8 @@ defaults to `AuthNone`.
   other answer than `200`, or the pull or rescan failed, correct the cause. Without
   `sync.poll_interval`, then push again. With it, BlogFlow tries again by itself, and the
   post stays online until that succeeds. The content volume of each replica and the
-  repository's history can still hold the post.
+  repository's history can still hold the post. The full procedure is under
+  [Removing a post](#removing-a-post-1).
 - Request body size is capped at 1 MB by default.
 - Behind a reverse proxy, list the proxy in `server.trusted_proxy_cidrs` so per-IP
   budgets and `allowed_ips` see the real client address. The proxy must also remove some
@@ -1278,7 +1352,7 @@ defaults to `AuthNone`.
 | 2+ | **Sidecar** ✅ | ≤ `--period` (default 60 s) | None — all pods converge | Low — git-sync is battle-tested |
 | 2+ (sidecar not possible) | [Webhook with `poll_interval`](#webhook-with-poll_interval) | Instant on the receiving pod; within `poll_interval` plus the pulls before and after it on the others | Until each pod has pulled; longer while a pull or reload fails | Medium — an inbound endpoint, and a content volume for each pod |
 
-#### ⚠️ What does NOT work
+#### What does NOT work
 
 > **Do NOT use webhook alone with multiple replicas.** A GitHub webhook POST
 > reaches exactly one pod (whichever the Service selects). The remaining
@@ -1655,8 +1729,9 @@ shows only the built-in pages, so check these lines:
   more than `posts=0`. If it does not, check that your posts are in `posts/` in the
   repository, and look for `skipping file`.
 - **A `content bootstrap` line with `level=ERROR`:** the `error` in that line names the cause.
-  After `clone failed`, the site shows only the built-in pages. After `pull failed`, it shows
-  the content that is already on the volume.
+  After `clone failed`, the site serves the files in the content directory, or the built-in
+  pages if there are none; the same holds after a restart on a volume that holds files but no
+  checkout. After `pull failed`, it shows the content that is already on the volume.
 - **No `content bootstrap` line:** BlogFlow did not start, and the last line says why, or it
   found no `sync.repo`. Check that `./config/site.yaml` exists and sets it.
 
@@ -1673,6 +1748,15 @@ After you correct `site.yaml`, run `docker compose restart blogflow`. After you 
 
 The named volume `blogflow-content` persists the cloned content repo across
 container restarts. go-git detects the existing clone and pulls incrementally.
+
+### Removing a post
+
+The procedure is the same as
+[Pattern 3](#removing-a-post-1), for one host: there is a single replica, so
+step 2 checks one address — send the request through the proxy and directly to
+the container's port. Erasing the named volume is the last step of that
+section: `docker compose down`, remove the `blogflow-content` volume that
+`docker volume ls` lists for your project, and `docker compose up -d`.
 
 ### Authentication setup
 
