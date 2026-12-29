@@ -1033,6 +1033,7 @@ procedure that is safe in every state:
 | Webhook pod shows no new content after a push | Either the pull failed (the delivery was still acked), or another replica received the delivery | Check the `webhook sync:` log lines and `blogflow_sync_pull_total`. With several replicas, see [Webhook with `poll_interval`](#webhook-with-poll_interval) |
 | BlogFlow exits at startup with an ERROR that names `--content` | A content repository is set (`sync.repo`, `BLOGFLOW_SYNC_REPO` or `--content-repo`) and `--content` is not; BlogFlow does not clone into a directory that the site does not serve | Add `--content`; do not go back to 0.6.0 or older, which start in this setup and clone into an unserved `./content`. See [Content repository rules](#content-repository-rules) |
 | Updates stopped, or the site shows only the built-in pages after a start, and a log line contains `did not finish within its time limit` | The Git server did not answer, or the download took too long. BlogFlow stops waiting after 2 minutes at startup, and after 10 minutes in a later pull. Until then, new pushes wait too | Check the Git server and the network. With `poll`, and with `webhook` if `sync.poll_interval` is set, BlogFlow then tries again by itself. With `webhook` without it, push again or redeliver. With `watch` or `sidecar`, restart BlogFlow: it pulls only when it starts. If the download takes longer than 2 minutes, use `poll` or `webhook` and do not restart BlogFlow, because a later pull has more time. If it takes longer than 10 minutes, use [git-sync](#pattern-2-kubernetes--git-sync-sidecar) with a higher `--sync-timeout` in both its containers (default: 2 minutes) |
+| Sync fails with `the fetch received more data than the limit` | The remote sent more data than BlogFlow's cap allows — 256 MiB for the packfile, or 256 MiB for the whole connection over SSH — so the fetch stopped; the limit is a constant, and the error text names it | A repository whose fetched pack is larger than the cap cannot be synced by this engine: hold less in the content repository, or serve it another way. An existing checkout keeps serving and the next sync tries again; a first clone that fails leaves the site on the built-in pages (ERROR `there is no checkout to serve`) and is retried with back-off. See [Memory limit](#memory-limit) |
 | A hot config reload changed `sync.repo` or `sync.branch` and nothing moved | Both fields are restart-scoped: the pull target is captured at startup, and the reload logs `sync.repo change ignored until restart` | Restart the pod to apply the new target |
 
 Steps for that procedure, per shipped deployment shape (the BlogFlow image has no
@@ -2481,6 +2482,17 @@ default. Otherwise, add up:
 
 Example: 30 MB of Markdown with many code blocks, in a repository of 200 MB, needs
 128 + 480 + 400 = 1008, so set the limit to `1Gi`.
+
+**The data cap on a fetch.** The data a fetch receives is capped: over HTTP and HTTPS,
+per response — at most 256 MiB for the packfile, 8 MiB for the reference advertisement and
+64 KiB for an error answer; over SSH, one 256 MiB budget for the whole connection, covering
+the handshake, the advertisement and the pack together. Over HTTP and HTTPS a fetch makes
+two requests (the advertisement, then the pack), so what one pull receives is those small
+caps plus up to 256 MiB. A fetch whose packfile is larger than that cap fails with an error that names the limit:
+the existing checkout keeps serving, and the next sync tries again. The packfile is
+compressed, so a repository whose files total more than the cap may still sync; with
+`sync.clone_depth` higher than 1 the first clone's pack also carries the earlier snapshots. The caps are constants; there is no setting
+to raise or lower them.
 
 **Set the limit**
 
