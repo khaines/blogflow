@@ -103,7 +103,7 @@ func (w *WebhookStrategy) Start(ctx context.Context) error {
 		return nil
 	}
 
-	args := []any{"path", w.config.Path, "pull", true, "repo", SanitizeURL(w.repoURL), "branch", w.branch}
+	args := []any{"path", w.config.Path, "pull", true, "repo", logSafeRepoURL(w.repoURL), "branch", w.branch}
 	if w.interval > 0 {
 		args = append(args, "poll_interval", w.interval)
 	}

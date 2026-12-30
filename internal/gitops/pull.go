@@ -619,6 +619,10 @@ var pullFetch = func(repo *git.Repository, ctx context.Context, opts *git.FetchO
 // function is display-only: it is never used to fetch, clone or parse a repository,
 // so redacting more than necessary cannot break a sync.
 //
+// The precondition (#540): the value must satisfy
+// config.CheckRepoURLCredentials(raw, false) == nil — which anything that has
+// passed refuseRepoURL does; otherwise use logSafeRepoURL, not SanitizeURL.
+//
 // Three branches, in order:
 //
 //  1. A "scheme://" string whose userinfo cannot be located reliably becomes
@@ -694,6 +698,31 @@ func hierarchicalURL(raw string, u *url.URL, parseErr error) bool {
 var scpRemote = regexp.MustCompile(`^[A-Za-z0-9._~-]+@[A-Za-z0-9.-]+:[^@?#]*$`)
 
 const unparseableURLPlaceholder = "[unparseable URL redacted]"
+
+// refusedURLPlaceholder stands in for a repository URL the credential rule
+// refuses: a fixed string that carries no byte of the refused value.
+const refusedURLPlaceholder = "[refused URL redacted]"
+
+// logSafeRepoURL returns a repository URL for a log line or span attribute
+// when the value has not been refused first (#540).
+//
+// For any value config.CheckRepoURLCredentials(raw, false) accepts it returns
+// exactly SanitizeURL(raw); for anything that check refuses it returns exactly
+// refusedURLPlaceholder, so a refused value is never echoed in any part.
+//
+// tokenConfigured=false is deliberate and must not be "fixed" to true: a
+// configured token is not in the URL, and true would placeholder a legitimate
+// dev-mode http://h/r the process accepted (sync.allow_insecure_repo, no token).
+// The predicate is the transport-independent shape-safety rule, not the
+// dial-time policy refuseRepoURL applies.
+//
+// It is display-only like SanitizeURL: never used to fetch, clone or parse.
+func logSafeRepoURL(raw string) string {
+	if config.CheckRepoURLCredentials(raw, false) != nil {
+		return refusedURLPlaceholder
+	}
+	return SanitizeURL(raw)
+}
 
 // validScheme reports whether s is a URL scheme per RFC 3986 section 3.1.
 func validScheme(s string) bool {
@@ -805,9 +834,9 @@ func (p *Puller) clone(ctx context.Context, repoURL, branch, destPath string) (r
 		}
 		span.End()
 	}()
-	span.SetAttributes(attribute.String("gitops.repo_url", SanitizeURL(repoURL)))
+	span.SetAttributes(attribute.String("gitops.repo_url", logSafeRepoURL(repoURL)))
 
-	p.logger.Info("cloning repository", "url", SanitizeURL(repoURL), "branch", branch, "dest", destPath)
+	p.logger.Info("cloning repository", "url", logSafeRepoURL(repoURL), "branch", branch, "dest", destPath)
 
 	sparse := len(p.SparseDirs) > 0
 
@@ -849,7 +878,7 @@ func (p *Puller) clone(ctx context.Context, repoURL, branch, destPath string) (r
 		// No partial-pack cleanup is needed here: CloneOrPull only reaches the
 		// clone path when .git is absent, so the stub removal above always runs
 		// on a failed clone and takes any partial pack with it.
-		return fmt.Errorf("gitops: clone %s: %w", SanitizeURL(repoURL), err)
+		return fmt.Errorf("gitops: clone %s: %w", logSafeRepoURL(repoURL), err)
 	}
 
 	if sparse {
@@ -865,7 +894,7 @@ func (p *Puller) clone(ctx context.Context, repoURL, branch, destPath string) (r
 		p.logger.Info("sparse checkout applied", "dirs", p.SparseDirs)
 	}
 
-	p.logger.Info("clone complete", "url", SanitizeURL(repoURL))
+	p.logger.Info("clone complete", "url", logSafeRepoURL(repoURL))
 	return nil
 }
 
@@ -1445,8 +1474,8 @@ func (p *Puller) warnRemoteOverride(destPath, persisted, configured string, pers
 
 	args := []any{
 		"dest", destPath,
-		"configured", SanitizeURL(configured),
-		"persisted", SanitizeURL(persisted),
+		"configured", logSafeRepoURL(configured),
+		"persisted", logSafeRepoURL(persisted),
 	}
 	msg := "sync.repo no longer matches the URL this checkout was cloned from; fetching from the configured URL"
 	if persistedCredsUnused {
@@ -1611,11 +1640,11 @@ func (p *Puller) reclone(ctx context.Context, repoURL, branch, destPath string) 
 		span.End()
 	}()
 	span.SetAttributes(
-		attribute.String("gitops.repo_url", SanitizeURL(repoURL)),
+		attribute.String("gitops.repo_url", logSafeRepoURL(repoURL)),
 		attribute.String("gitops.dest", destPath),
 	)
 
-	p.logger.Info("re-cloning repository", "url", SanitizeURL(repoURL), "branch", branch, "dest", destPath)
+	p.logger.Info("re-cloning repository", "url", logSafeRepoURL(repoURL), "branch", branch, "dest", destPath)
 
 	// Stage inside destPath: the parent directory is often a read-only root
 	// filesystem (the content directory is a volume mounted under it), and
@@ -1641,7 +1670,7 @@ func (p *Puller) reclone(ctx context.Context, repoURL, branch, destPath string) 
 
 	if cloneErr := p.clone(ctx, repoURL, branch, stagingDir); cloneErr != nil {
 		p.warnIfRecloneNoSpace(destPath, cloneErr)
-		return fmt.Errorf("gitops: re-clone %s for %s: %w", SanitizeURL(repoURL), destPath, cloneErr)
+		return fmt.Errorf("gitops: re-clone %s for %s: %w", logSafeRepoURL(repoURL), destPath, cloneErr)
 	}
 
 	swapStarted = true
