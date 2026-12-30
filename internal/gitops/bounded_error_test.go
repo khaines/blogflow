@@ -534,6 +534,8 @@ func TestSyncWorker_DeferralLineBounded(t *testing.T) {
 	w := newSyncWorker("poll", func() error { return nil }, slog.New(slog.NewTextHandler(logs, nil)), 0)
 	next := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	dest := t.TempDir()
+	// The stub .git takes the ERROR arm ("there is no checkout to serve"),
+	// the longer of the two deferral lines: the bound must hold there too.
 	must(t, os.Mkdir(filepath.Join(dest, ".git"), 0o750))
 	w.SetPuller(&funcPuller{pull: func(context.Context, int64) (bool, error) {
 		return false, &downloadDeferredError{reason: reason, nextTry: next, wait: time.Hour}

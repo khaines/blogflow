@@ -21,6 +21,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/khaines/blogflow/internal/config"
 	"github.com/prometheus/client_golang/prometheus"
@@ -320,6 +321,10 @@ type runEnding struct {
 	msg     string // without the strategy prefix and the retry
 	byHand  string // the end of the line without an interval
 
+	// wantPresent pins the checkout_present attribute of the line, when the
+	// case names one.
+	wantPresent string
+
 	// gaugeMoves is true when the run updates the freshness gauge: the two
 	// successes. Every other end leaves it untouched.
 	gaugeMoves bool
@@ -342,6 +347,11 @@ func runEndings() []runEnding {
 		{
 			name: "pull panicked", panics: boom, rescan: ok, outcome: "pull_failed", level: slog.LevelError,
 			msg: "the pull panicked — still serving the current content", byHand: "; push again or redeliver to retry",
+		},
+		{
+			name: "pull panicked, no checkout", panics: boom, rescan: ok, noCheckout: true, outcome: "pull_failed", level: slog.LevelError,
+			msg: "the pull panicked and there is no checkout to serve", byHand: "; push again or redeliver to retry",
+			wantPresent: "false",
 		},
 		{
 			name: "rescan failed", changed: true, rescan: func() error { return boom }, outcome: "reload_failed", level: slog.LevelError,
@@ -445,6 +455,9 @@ func TestSyncWorker_Outcomes(t *testing.T) {
 					if attrs["trigger"] != by.trigger || attrs["outcome"] != tc.outcome {
 						t.Errorf("trigger=%s outcome=%s, want %s %s", attrs["trigger"], attrs["outcome"], by.trigger, tc.outcome)
 					}
+					if tc.wantPresent != "" && attrs["checkout_present"] != tc.wantPresent {
+						t.Errorf("checkout_present = %q, want %q on %q", attrs["checkout_present"], tc.wantPresent, tc.name)
+					}
 					gaugeAtLine := gaugeValue(t, by.strategy)
 					switch {
 					case tc.gaugeMoves:
@@ -457,7 +470,8 @@ func TestSyncWorker_Outcomes(t *testing.T) {
 				}})
 				dest := t.TempDir()
 				if !tc.noCheckout {
-					must(t, os.Mkdir(filepath.Join(dest, ".git"), 0o750))
+					// A real checkout: a stub .git would not count as one.
+					seedCheckout(t, dest)
 				}
 				w := newSyncWorker(by.strategy, tc.rescan, logger, by.interval)
 				w.SetPuller(&funcPuller{pull: func(context.Context, int64) (bool, error) {
@@ -748,4 +762,70 @@ func TestNewStrategy_WebhookInterval(t *testing.T) {
 			t.Errorf("%q: interval = %s, want %s", tc.value, got, tc.want)
 		}
 	}
+}
+
+// HasCheckout answers "can a checkout be served", not "is a repository
+// present": a stub .git (initialised, no commit), an empty .git directory and
+// a partial .git whose HEAD ref resolves but whose commit object is gone all
+// read as no checkout; only a checkout whose HEAD commit reads does.
+func TestHasCheckout(t *testing.T) {
+	t.Run("real checkout", func(t *testing.T) {
+		dest := t.TempDir()
+		seedCheckout(t, dest)
+		if !HasCheckout(dest) {
+			t.Error("HasCheckout = false, want true for a real checkout")
+		}
+	})
+
+	t.Run("stub .git without a commit", func(t *testing.T) {
+		dest := t.TempDir()
+		if _, err := git.PlainInit(dest, false); err != nil {
+			t.Fatalf("init: %v", err)
+		}
+		if HasCheckout(dest) {
+			t.Error("HasCheckout = true, want false for an initialised repository with no commit")
+		}
+	})
+
+	t.Run("empty .git directory", func(t *testing.T) {
+		dest := t.TempDir()
+		must(t, os.Mkdir(filepath.Join(dest, ".git"), 0o750))
+		if HasCheckout(dest) {
+			t.Error("HasCheckout = true, want false for an empty .git directory")
+		}
+	})
+
+	t.Run("partial .git whose HEAD commit does not read", func(t *testing.T) {
+		dest := t.TempDir()
+		seedCheckout(t, dest)
+		// The fixture must really reach the commit-object step: the repository
+		// opens and HEAD resolves, and only the object read fails.
+		repo, err := git.PlainOpen(dest)
+		must(t, err)
+		head, err := repo.Head()
+		must(t, err)
+		must(t, os.RemoveAll(filepath.Join(dest, ".git", "objects")))
+		if _, err := repo.CommitObject(head.Hash()); err == nil {
+			t.Fatal("fixture: the commit object still reads after .git/objects was removed")
+		}
+		if HasCheckout(dest) {
+			t.Error("HasCheckout = true, want false when the HEAD commit's object does not read")
+		}
+	})
+
+	t.Run("missing directory", func(t *testing.T) {
+		if HasCheckout(filepath.Join(t.TempDir(), "gone")) {
+			t.Error("HasCheckout = true, want false for a missing directory")
+		}
+	})
+
+	t.Run("empty path", func(t *testing.T) {
+		// Not parallel: t.Chdir forbids it, and the cwd must be this checkout.
+		dir := t.TempDir()
+		seedCheckout(t, dir)
+		t.Chdir(dir)
+		if HasCheckout("") {
+			t.Error(`HasCheckout("") = true, want false`)
+		}
+	})
 }
