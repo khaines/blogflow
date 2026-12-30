@@ -385,33 +385,37 @@ func TestRedactCredentials_WhitespaceInPassword(t *testing.T) {
 }
 
 func TestRedactCredentials_QueryAndFragment(t *testing.T) {
+	// The raw-quote rule (#521): a raw '"' ends none of the three patterns, so
+	// a match runs to the end of the line. The accepted cost, pinned by the
+	// rows below: the text after the closing quote of a %q-formatted URL — a
+	// cause, a status code, plain prose — is swallowed with the query.
 	tests := []struct{ name, in, want string }{
 		{
-			"cause after a quoted URL survives",
+			"cause after a quoted URL is swallowed (the raw-quote trade-off)",
 			`Get "https://h/r?sig=SENT": dial tcp 127.0.0.1:1: connect: connection refused`,
-			`Get "https://h/r?[REDACTED]": dial tcp 127.0.0.1:1: connect: connection refused`,
+			`Get "https://h/r?[REDACTED]`,
 		},
 		{
-			"go-git's own query", `unexpected requesting "https://h/r/info/refs?service=git-upload-pack" status code: 500`,
-			`unexpected requesting "https://h/r/info/refs?[REDACTED]" status code: 500`,
+			"go-git's own query, status code swallowed too", `unexpected requesting "https://h/r/info/refs?service=git-upload-pack" status code: 500`,
+			`unexpected requesting "https://h/r/info/refs?[REDACTED]`,
 		},
-		{"escaped quote", `Get "https://h/r?a=\"SENT": EOF`, `Get "https://h/r?[REDACTED]": EOF`},
-		{"escaped character in the path", `Get "https://h/a\\b?sig=SENT": EOF`, `Get "https://h/a\\b?[REDACTED]": EOF`},
-		{"fragment", `Get "https://h/r#SENT": EOF`, `Get "https://h/r#[REDACTED]": EOF`},
-		{"two quoted URLs", `"https://h/a?s=SENT" then "https://h/b#SENT"`, `"https://h/a?[REDACTED]" then "https://h/b#[REDACTED]"`},
-		{"userinfo and query", `Get "https://u:p?SENT@h/r?sig=SENT": EOF`, `Get "https://[REDACTED]": EOF`},
-		{"@ in a query without a path", `Get "https://h?u=a@b&sig=SENT": EOF`, `Get "https://[REDACTED]": EOF`},
-		{"@ in a fragment without a path", `Get "https://h#a@b\"SENT": EOF`, `Get "https://[REDACTED]": EOF`},
-		{"escapes around the mark", `"https://a\\b?c\\d@e&sig=SENT"`, `"https://[REDACTED]"`},
-		{"@ in a query after a path", `Get "https://h/r?u=a@b": EOF`, `Get "https://h/r?[REDACTED]": EOF`},
-		{"ssh query", `"ssh://h/r?SENT"`, `"ssh://h/r?[REDACTED]"`},
+		{"escaped quote inside the match (the \\\\. alternative is kept)", `Get "https://h/r?a=\"SENT": EOF`, `Get "https://h/r?[REDACTED]`},
+		{"escaped character in the path", `Get "https://h/a\\b?sig=SENT": EOF`, `Get "https://h/a\\b?[REDACTED]`},
+		{"fragment", `Get "https://h/r#SENT": EOF`, `Get "https://h/r#[REDACTED]`},
+		{"two quoted URLs: the first match runs to the end of the line", `"https://h/a?s=SENT" then "https://h/b#SENT"`, `"https://h/a?[REDACTED]`},
+		{"userinfo and query", `Get "https://u:p?SENT@h/r?sig=SENT": EOF`, `Get "https://[REDACTED]`},
+		{"@ in a query without a path", `Get "https://h?u=a@b&sig=SENT": EOF`, `Get "https://[REDACTED]`},
+		{"@ in a fragment without a path", `Get "https://h#a@b\"SENT": EOF`, `Get "https://[REDACTED]`},
+		{"escapes around the mark", `"https://a\\b?c\\d@e&sig=SENT"`, `"https://[REDACTED]`},
+		{"@ in a query after a path", `Get "https://h/r?u=a@b": EOF`, `Get "https://h/r?[REDACTED]`},
+		{"ssh query", `"ssh://h/r?SENT"`, `"ssh://h/r?[REDACTED]`},
 		{"no query on the first line", "at https://h/r\nwhy? SENT", "at https://h/r\nwhy? SENT"},
 		{"unquoted, next line kept", "at https://h/r?a=1 SENT\nnext line", "at https://h/r?[REDACTED]\nnext line"},
 		{
 			"space before the query", `failed to parse Location header "https://l ogin/?sig=SENT"`,
-			`failed to parse Location header "https://l ogin/?[REDACTED]"`,
+			`failed to parse Location header "https://l ogin/?[REDACTED]`,
 		},
-		{"no query", `clone "https://h/r": not found, why? see # 1`, `clone "https://h/r": not found, why? see # 1`},
+		{"a later plain ? after a quoted URL is swallowed (the raw-quote trade-off)", `clone "https://h/r": not found, why? see # 1`, `clone "https://h/r": not found, why?[REDACTED]`},
 		{"not a URL", `is this a question? see # 1`, `is this a question? see # 1`},
 	}
 	for _, tt := range tests {

@@ -19,6 +19,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-git/go-git/v5"
 	gitconfig "github.com/go-git/go-git/v5/config"
@@ -41,7 +42,12 @@ var ErrRepoURLRefused = errors.New("gitops: the content repository URL is refuse
 
 // Puller handles git clone and pull operations for content/theme repos.
 type Puller struct {
-	auth       transport.AuthMethod
+	auth transport.AuthMethod
+	// sshKeys is the parsed deploy key when an SSH key is configured (the same
+	// object auth holds). It exists separately because the login name is not
+	// fixed: resolveRemote copies it per repository URL and sets the URL's user
+	// name (#520). Guarded by mu, like the rest of CloneOrPull's state.
+	sshKeys    *ssh.PublicKeys
 	logger     *slog.Logger
 	SparseDirs []string // if non-empty, only these directories are checked out
 	depth      int      // git clone/fetch depth; 1 = shallowest
@@ -117,12 +123,16 @@ func NewPuller(authCfg *AuthConfig, logger *slog.Logger, opts ...PullerOption) (
 	}
 
 	var auth transport.AuthMethod
+	var sshKeys *ssh.PublicKeys
 	switch authCfg.Method {
 	case AuthSSH:
 		keys, err := ssh.NewPublicKeysFromFile("git", authCfg.SSHKeyPath, "")
 		if err != nil {
 			return nil, fmt.Errorf("gitops: loading SSH key: %w", err)
 		}
+		// The "git" user here is only the parse-time placeholder: resolveRemote
+		// copies the key per call and sets the repository URL's user name.
+		sshKeys = keys
 		auth = keys
 	case AuthToken:
 		auth = &http.BasicAuth{
@@ -133,7 +143,7 @@ func NewPuller(authCfg *AuthConfig, logger *slog.Logger, opts ...PullerOption) (
 		auth = nil // public repos
 	}
 
-	p := &Puller{auth: auth, logger: logger, depth: 1, now: time.Now}
+	p := &Puller{auth: auth, sshKeys: sshKeys, logger: logger, depth: 1, now: time.Now}
 	for _, opt := range opts {
 		opt(p)
 	}
@@ -256,9 +266,10 @@ func (p *Puller) CloneOrPull(ctx context.Context, repoURL, branch, destPath stri
 			p.clearDownloadBackoffLocked()
 			return changed, nil
 		}
-		// pullErr is already redacted: pull()'s deferred redactError is the single
-		// redaction point for everything a pull returns, including the fetch error
-		// this branch wraps into the keep-checkout error and records on the span.
+		// pullErr is already redacted and bounded: pull()'s deferred redactError is
+		// the single redaction point for everything a pull returns, including the
+		// fetch error this branch wraps into the keep-checkout error and records
+		// on the span.
 
 		// The single repair decision point: every pull failure is classified
 		// here, not inside pull(), because local repository state can fail at
@@ -270,7 +281,11 @@ func (p *Puller) CloneOrPull(ctx context.Context, repoURL, branch, destPath stri
 			if !errors.Is(pullErr, errAfterFetch) {
 				p.synced = last
 			}
-			keepErr := newKeepCheckoutError(destPath, pullErr)
+			// redactError again so the bound covers the WHOLE line: the wrapper
+			// adds the destination path around the already-bounded inner text,
+			// and the span records this error's text, not the inner one's.
+			// The re-bound bounds the whole line: the inner message can be under the cut, and the composed line can still exceed the limit.
+			keepErr := redactError(newKeepCheckoutError(destPath, pullErr))
 			span.SetAttributes(attribute.Bool("gitops.checkout_kept", true))
 			span.SetStatus(codes.Error, keepErr.Error())
 			span.RecordError(keepErr)
@@ -737,7 +752,10 @@ func checkRepoURL(raw string) error {
 // resolveRemote returns the URL and auth to hand to go-git. Credentials
 // embedded in an http(s) URL are moved into BasicAuth so go-git never sees
 // them in the URL. Explicitly configured auth (BLOGFLOW_GIT_TOKEN, SSH key)
-// takes precedence over embedded credentials.
+// takes precedence over embedded credentials. With an SSH key the login name
+// is the user name of the repository URL (#520), resolved per call by
+// sshAuthFor; every other configuration keeps the fixed auth built at
+// NewPuller.
 func (p *Puller) resolveRemote(repoURL string) (string, transport.AuthMethod) {
 	cleanURL, urlAuth := splitHTTPCredentials(repoURL)
 	if urlAuth != nil && p.auth != nil {
@@ -746,10 +764,34 @@ func (p *Puller) resolveRemote(repoURL string) (string, transport.AuthMethod) {
 				"url", SanitizeURL(cleanURL))
 		})
 	}
+	if p.sshKeys != nil {
+		return cleanURL, p.sshAuthFor(repoURL)
+	}
 	if p.auth != nil || urlAuth == nil {
 		return cleanURL, p.auth
 	}
 	return cleanURL, urlAuth
+}
+
+// sshAuthFor returns the configured deploy key as the auth for repoURL, with
+// the user name the URL carries (#520): the part before the "@" of a
+// user@host:path or ssh:// URL, and "git" when the URL has none, when go-git
+// cannot parse the value, or when the endpoint is not SSH. The user name is
+// sent only to the host in the repository URL, over the SSH connection, and
+// only after the host key check passes; it is never logged (SanitizeURL is
+// unchanged) and the key is never re-read.
+//
+// Each call gets its own copy of the key: the shared object built at
+// NewPuller keeps the "git" placeholder and is never mutated, so a URL
+// without a user name cannot inherit the previous call's name.
+func (p *Puller) sshAuthFor(repoURL string) transport.AuthMethod {
+	user := "git"
+	if ep, err := transport.NewEndpoint(repoURL); err == nil && ep.Protocol == "ssh" && ep.User != "" {
+		user = ep.User
+	}
+	auth := *p.sshKeys
+	auth.User = user
+	return &auth
 }
 
 func (p *Puller) clone(ctx context.Context, repoURL, branch, destPath string) (retErr error) {
@@ -831,9 +873,13 @@ func (p *Puller) pull(ctx context.Context, repoURL, branch, destPath string, las
 	ctx, span := tracer.Start(ctx, "gitops.pull")
 	defer func() {
 		// The single redaction point for the pull path: every error this returns
-		// reaches CloneOrPull, the Warn log, the keep-checkout error and both
-		// spans' error recording from here, so nothing else may build a message
-		// from a URL or a go-git error.
+		// that carries a server or transport answer reaches CloneOrPull, the Warn
+		// log, the keep-checkout error and both spans' error recording from here,
+		// redacted and bounded, so nothing else may build a message from a URL or
+		// a go-git error. The pre-flight refusals in CloneOrPull (an unreadable
+		// repository URL, sparse dirs, a branch name) do not pass through here:
+		// they are fixed operator wording that echoes no URL, so they need no
+		// redaction and no bound.
 		retErr = redactError(retErr)
 		if retErr != nil {
 			span.SetStatus(codes.Error, retErr.Error())
@@ -841,6 +887,10 @@ func (p *Puller) pull(ctx context.Context, repoURL, branch, destPath string, las
 		}
 		span.End()
 	}()
+
+	// The host, readable: the pull path's errors carry the server's answer, not
+	// the URL, so the span names the repository the way clone and reclone do.
+	span.SetAttributes(attribute.String("gitops.repo_url", SanitizeURL(repoURL)))
 
 	p.logger.Debug("pulling repository", "dest", destPath, "branch", branch)
 
@@ -1239,6 +1289,19 @@ func afterFetch(err error) error { return &afterFetchError{err: err} }
 // errors.Is, so a broadened re-clone classifier cannot pass them.
 var errCheckoutKept = errors.New("checkout kept")
 
+// keepCheckoutFraming is the fixed framing of the keep-checkout message:
+// the text around the destination (%s) and the inner error (%v).
+const keepCheckoutFraming = "gitops: sync of %s failed, keeping the existing checkout: %v"
+
+// keepCheckoutDestBudget is the destination length at which the message
+// elides the path. It is derived, not chosen: the fixed framing (the format
+// string minus its two verbs) plus this budget plus a 64-byte reserve fits
+// the head of the bounded error text (maxErrorTextHead), so the inner
+// message's start — the longest go-git sentinel is 24 bytes — sits inside
+// the head with room to spare.
+const keepCheckoutDestBudget = maxErrorTextHead -
+	(len(keepCheckoutFraming) - len("%s") - len("%v")) - 64
+
 // keepCheckoutError reports a failed sync whose existing checkout was kept.
 //
 // On go-git 5.19.3 the fetch is also what fails when the tracked branch no
@@ -1254,7 +1317,36 @@ func newKeepCheckoutError(dest string, err error) error {
 }
 
 func (e *keepCheckoutError) Error() string {
-	return fmt.Sprintf("gitops: sync of %s failed, keeping the existing checkout: %v", e.dest, e.err)
+	return fmt.Sprintf(keepCheckoutFraming, keepCheckoutDest(e.dest), e.err)
+}
+
+// keepCheckoutDest renders the destination in the keep-checkout message. A
+// destination over keepCheckoutDestBudget is elided to its last non-empty
+// path element, and an element still over the budget is capped to it, so
+// the elided destination is at most keepCheckoutDestBudget bytes for any
+// path a filesystem can hold. Only the destination is rendered differently;
+// the rest of the message is unchanged.
+func keepCheckoutDest(dest string) string {
+	if len(dest) <= keepCheckoutDestBudget {
+		return dest
+	}
+	elem := "/"
+	parts := strings.Split(dest, "/")
+	for i := len(parts) - 1; i >= 0; i-- {
+		if parts[i] != "" {
+			elem = "/" + parts[i]
+			break
+		}
+	}
+	keep := keepCheckoutDestBudget - len("…")
+	if len(elem) > keep {
+		start := len(elem) - keep
+		for start < len(elem) && !utf8.RuneStart(elem[start]) {
+			start++
+		}
+		elem = elem[start:]
+	}
+	return "…" + elem
 }
 
 func (e *keepCheckoutError) Unwrap() error { return e.err }

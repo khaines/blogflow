@@ -3699,7 +3699,7 @@ To pull over SSH (`ssh://` or `user@host:path`), give BlogFlow two files:
 
 | File | Variable with its path | What it must be |
 |---|---|---|
-| Private key | `BLOGFLOW_GIT_SSH_KEY` | The deploy key, with permissions `0600` or `0400`. If the file belongs to a different user than the one that runs BlogFlow, versions after v0.5.0 also accept `0640` and `0440`. BlogFlow logs in as the user `git` |
+| Private key | `BLOGFLOW_GIT_SSH_KEY` | The deploy key, with permissions `0600` or `0400`. If the file belongs to a different user than the one that runs BlogFlow, versions after v0.5.0 also accept `0640` and `0440`. BlogFlow logs in as the user name in the repository URL, and as `git` when the URL has none ([rules](#repository-url-rules)) |
 | Known hosts | `SSH_KNOWN_HOSTS` | The public host keys of your Git server, in the `known_hosts` format |
 
 The container image has no `known_hosts` file, so the second file is always needed there.
@@ -3793,14 +3793,27 @@ the old one can still be in stored logs, traces and backups, and in
 `.git/config` on the content volume. BlogFlow cannot recognize a token in the
 host name or the path of the URL, and logs it.
 
-In `user@host:path`, BlogFlow logs the user name only if it is `git`, and shows
-any other as `[REDACTED]`. With `BLOGFLOW_GIT_SSH_KEY`, it always logs in as
-`git`, whatever user name the URL has. If you typed a token as the user name,
-write `git` instead and replace the token, because v0.6.0 and older log it. If
-you keep the content volume, the old name stays in its `.git/config`. BlogFlow
-then fetches from the corrected URL, but logs `sync.repo no longer matches the
-URL this checkout was cloned from` at every start. To end this, correct the
-`url` line in that file, or start with an empty content volume.
+With `BLOGFLOW_GIT_SSH_KEY`, BlogFlow logs in as the user name in the repository
+URL, and as `git` when the URL has none. In a `user@host:path` or `ssh://` URL,
+that is the part before the `@`. In `user@host:path`, BlogFlow logs the user
+name only if it is `git`, and shows any other as `[REDACTED]`; in an `ssh://`
+URL it removes the user name from the URL it logs. If you typed a token as the
+user name, write `git` instead and replace the token: BlogFlow now sends that
+name to the server, and v0.6.0 and older write it to the log and to trace
+spans for a `user@host:path` URL. If you keep the content volume, the old name
+stays in its `.git/config`. BlogFlow then fetches from the corrected URL, but
+logs `sync.repo no longer matches the URL this checkout was cloned from` at
+every start. To end this, correct the `url` line in that file, or start with an
+empty content volume.
+
+**Before you upgrade, check a repository URL that has a user name other than
+`git`**, such as `deploy@github.com:org/repo.git` or
+`ssh://deploy@host/org/repo.git`. This version sends that name to the server;
+v0.6.0 and older ignored it and logged in as `git`. A site that has a name its
+server does not accept stops pulling after the upgrade: change the user name to
+`git` or remove it, together with the version. A server that needs another user
+name, such as AWS CodeCommit, works only with this version, and stops pulling
+again after a rollback.
 
 The opt-in is for local development only. While an unencrypted or local
 repository is in use, BlogFlow logs a WARN that starts with
@@ -3995,6 +4008,12 @@ deployment, change settings in Git, because it can undo a change made by hand:
   the token. Restart BlogFlow. The log must contain `repository cloned successfully` or
   `repository already up to date`. Your repository URL has then changed, so do not skip "Remove the
   old checkout" in the numbered steps after this list.
+
+  **If your repository URL has a user name other than `git`**, v0.6.0 and older
+  ignore it and log in as `git`. A server that needs that name, such as AWS
+  CodeCommit, then refuses the pull: do not roll back such a site, unless you
+  accept that it stops updating and may fall back to the built-in pages, as
+  described above. No setting makes the old version use that name.
 
 - **Check your proxy.** Those versions accept `X-Request-Id`, `traceparent`, `tracestate` and
   `baggage` from everyone, so keep the proxy settings that remove or replace them, also when you
