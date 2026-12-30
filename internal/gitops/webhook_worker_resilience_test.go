@@ -162,6 +162,7 @@ func TestWebhookWorker_ParentCancelIsNotAFailure(t *testing.T) {
 	setWebhookGap(t, 0)
 
 	before := testutil.ToFloat64(syncPullTotal.WithLabelValues(triggerWebhook, syncOutcomePullFailed))
+	gaugeBefore := gaugeValue(t, "webhook")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -199,6 +200,11 @@ func TestWebhookWorker_ParentCancelIsNotAFailure(t *testing.T) {
 	case <-h.ws.done:
 	case <-time.After(pullWaitTimeout):
 		t.Fatal("the worker did not stop after its context was cancelled")
+	}
+	// The cancelled return must not record a success: read after the worker has
+	// stopped, so no record can land between the wait and the read.
+	if got := gaugeValue(t, "webhook"); got != gaugeBefore {
+		t.Errorf("the freshness gauge moved from %v to %v on a cancelled pull; a cancelled pull must not record a success", gaugeBefore, got)
 	}
 	if h.ws.reloadPending {
 		t.Error("a shutdown cancellation must not mark a pending reload")

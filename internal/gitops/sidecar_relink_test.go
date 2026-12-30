@@ -148,11 +148,16 @@ func TestSidecarStep_FailedRelinkNeverReloads(t *testing.T) {
 	s.SetDir("/data/content/current")
 	s.SetRelinker(stub.relinker, sidecarCommitA)
 
+	// The failed-relink arm must not record a success: the gauge stays put.
+	gaugeBefore := gaugeValue(t, "sidecar")
 	now := time.Now()
 	s.step(now, false)
 	s.step(now.Add(time.Second), true) // an event while the link cannot be followed
 	if got := reloads.count(); got != 0 {
 		t.Fatalf("a failed relink ran %d reloads, want 0", got)
+	}
+	if got := gaugeValue(t, "sidecar"); got != gaugeBefore {
+		t.Errorf("the freshness gauge moved from %v to %v on a failed relink; a failed relink must not record a success", gaugeBefore, got)
 	}
 	log := buf.String()
 	const warn = "sidecar sync: cannot follow the link — the old posts and pages stay online until this works; files under /static/ may already come from the new commit"
