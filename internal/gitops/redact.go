@@ -1,14 +1,105 @@
 package gitops
 
 import (
+	"fmt"
 	"net/url"
 	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	git "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/go-git/go-git/v5/plumbing/transport/http"
 )
+
+// The bound on the error text a redactedError prints (#521).
+//
+// maxErrorTextBytes is the length at which a message is cut: at or below it
+// the text is what it would be without the bound, byte for byte. Above it the
+// printable filter runs first (the webhook echo's filter, so control
+// characters, bidi overrides and invalid UTF-8 cannot reach a log line) and
+// the message keeps its first maxErrorTextHead bytes and its last
+// maxErrorTextTail bytes, with the omission marker between them. The cut runs
+// after the redaction, never before: a cut taken first could remove the "@" of
+// a credential or the closing quote of a formatted URL and expose what the
+// redaction would have removed.
+//
+// Why both ends. go-git's NewErr (transport/http/common.go) formats a failed
+// HTTP request as "<sentinel>: <the server's answer>" — sentinel FIRST, the
+// answer after — while a dial, handshake or transport error instead ends with
+// its cause ("… connect: connection refused"). The head keeps the operation,
+// the URL host and a leading sentinel; the tail keeps a trailing cause. A cut
+// from one end alone would lose one of the two.
+//
+// The headroom above maxErrorTextHead+maxErrorTextTail is deliberate: the
+// deferral path stores the bounded reason and deferDownload re-wraps the
+// composed deferred text (framing of roughly 110 bytes) in redactError again,
+// so the limit must stay above N + M + len(marker) + ~250 bytes or the second
+// pass would cut the already-bounded text a second time.
+const (
+	maxErrorTextBytes = 1024 // the whole message stays at or below this
+	maxErrorTextHead  = 256  // bytes kept from the start
+	maxErrorTextTail  = 256  // bytes kept from the end
+)
+
+// omissionMarker is the confirmed marker contract: exactly "…[N bytes
+// omitted]…" ("…[1 byte omitted]…" for one byte), N the count of bytes
+// omitted from the redacted text in decimal. It is plain fixed text, appears
+// once between the kept head and the kept tail, and is never itself cut.
+func omissionMarker(omitted int) string {
+	if omitted == 1 {
+		return "…[1 byte omitted]…"
+	}
+	return fmt.Sprintf("…[%d bytes omitted]…", omitted)
+}
+
+// boundedErrorText bounds an ALREADY-redacted error message: see the constants
+// above. It does not redact; the caller passes redactCredentials output. The
+// cut lands on a UTF-8 rune boundary at both ends, so the result is valid
+// UTF-8, and the omitted count plus the kept bytes equals the input length.
+func boundedErrorText(s string) string {
+	// Below the limit the text is returned unchanged, control characters and
+	// invalid UTF-8 included: the printable filter runs with the cut, not here.
+	// That is the pinned "byte-for-byte today's text" contract, and the gap it
+	// leaves is tracked in #542.
+	if len(s) <= maxErrorTextBytes {
+		return s
+	}
+	s = printableOnly(s)
+	if len(s) <= maxErrorTextBytes {
+		return s
+	}
+
+	head := maxErrorTextHead
+	for head > 0 && !utf8.RuneStart(s[head]) {
+		head--
+	}
+	tail := len(s) - maxErrorTextTail
+	for tail < len(s) && !utf8.RuneStart(s[tail]) {
+		tail++
+	}
+
+	kept := s[:head] + s[tail:]
+	return s[:head] + omissionMarker(len(s)-len(kept)) + s[tail:]
+}
+
+// printableOnly keeps only printable runes, so control and format characters
+// (terminal escapes, bidi overrides, zero-width joiners) never reach the line
+// or the header, and an invalid UTF-8 byte becomes U+FFFD. The webhook echo
+// (truncatedEcho) runs it at every length, before its cut; the bounded error
+// text runs it for a message OVER the limit, before its cut — below the limit
+// that text is returned unchanged, the residual tracked in #542.
+func printableOnly(value string) string {
+	var b strings.Builder
+	b.Grow(len(value))
+	for _, r := range value {
+		if unicode.IsPrint(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
 
 // userinfoPattern matches the userinfo section of a URL embedded anywhere in
 // free text, e.g. "https://user:token@host/…" inside a go-git error message.
@@ -16,18 +107,24 @@ import (
 // runs to the last '@' before the path; a password containing an unescaped
 // '@' is therefore redacted in full. Whitespace is admitted too, so a
 // password with an unescaped space is not cut short; the match stops at a
-// path '/', a line break or an unescaped closing quote (a quote escaped as
-// \" by %q formatting does not end it).
-var userinfoPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)(?:[^/\r\n"\\]|\\.)*@`)
+// path '/' or a line break. A raw '"' does not end the match (#521): the
+// cost is that text after the closing quote of a %q-formatted URL is
+// swallowed to the end of the line as well.
+var userinfoPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)(?:[^/\r\n\\]|\\.)*@`)
 
 // ambiguousPattern matches a URL with "?" or "#" before the first "/" and a later
 // "@": userinfo and query cannot be told apart, so everything after "://" goes.
-var ambiguousPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)(?:[^/?#"\r\n\\]|\\.)*[?#](?:[^"\r\n\\]|\\.)*@(?:[^"\r\n\\]|\\.)*`)
+// A raw '"' does not end the match (#521), as in the other two patterns.
+var ambiguousPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)(?:[^/?#\r\n\\]|\\.)*[?#](?:[^\r\n\\]|\\.)*@(?:[^\r\n\\]|\\.)*`)
 
-// queryPattern matches a URL's query or fragment in free text, after group 1. It
-// runs to a line break or a raw '"', also in an unquoted URL, spaces included,
-// because a server can redirect to anything.
-var queryPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://(?:[^?#\r\n"\\]|\\.)*[?#])(?:[^"\r\n\\]|\\.)+`)
+// queryPattern matches a URL's query or fragment in free text, after group 1.
+// It runs to a line break, spaces included, because a server can redirect to
+// anything. A raw '"' does not end the match (#521): a quote typed into an
+// unquoted URL must not end the redaction and leave the text after it in the
+// clear; the cost is that the text after the closing quote of a %q-formatted
+// URL is swallowed to the end of the line as well. An escaped \" (the %q form
+// of a quote inside the URL) still does not end it, via \\".
+var queryPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://(?:[^?#\r\n\\]|\\.)*[?#])(?:[^\r\n\\]|\\.)+`)
 
 // redactCredentials removes userinfo, query and fragment of the "scheme://" URLs.
 func redactCredentials(s string) string {
@@ -37,16 +134,22 @@ func redactCredentials(s string) string {
 }
 
 // redactedError wraps an error so that Error() never exposes URL credentials
-// while errors.Is / errors.As still see the original chain.
+// and stays bounded, while errors.Is / errors.As still see the original chain.
 type redactedError struct{ err error }
 
-func (e *redactedError) Error() string { return redactCredentials(e.err.Error()) }
+// Error returns the redacted, bounded text. The bound runs after the
+// redaction, never before (see boundedErrorText), and Unwrap is untouched, so
+// the sentinel chain (transport.ErrAuthenticationRequired, errCheckoutKept,
+// …) still works through it. The text is not memoised: Error may be called
+// from more than one goroutine.
+func (e *redactedError) Error() string { return boundedErrorText(redactCredentials(e.err.Error())) }
 func (e *redactedError) Unwrap() error { return e.err }
 
-// redactError returns err wrapped so its message has passed redactCredentials.
-// go-git includes the full request URL (userinfo included) in transport
-// errors, so every error that can originate from a clone or fetch must pass
-// through here before it is logged, returned, or recorded on a span.
+// redactError returns err wrapped so its message has passed redactCredentials
+// and is bounded by boundedErrorText. go-git includes the full request URL
+// (userinfo included) in transport errors, so every error that can carry a
+// server or transport answer must pass through here before it is logged,
+// returned, or recorded on a span.
 func redactError(err error) error {
 	if err == nil {
 		return nil

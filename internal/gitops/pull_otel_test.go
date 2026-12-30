@@ -133,6 +133,25 @@ func TestCloneOrPull_Pull_CreatesSpans(t *testing.T) {
 			}
 		}
 	}
+
+	// The pull span names the repository the way the clone and re-clone spans do.
+	for _, s := range spans {
+		if s.Name != "gitops.pull" {
+			continue
+		}
+		found := false
+		for _, a := range s.Attributes {
+			if string(a.Key) == "gitops.repo_url" {
+				found = true
+				if got := a.Value.AsInterface(); got != SanitizeURL(bareDir) {
+					t.Errorf("gitops.repo_url = %v, want %q", got, SanitizeURL(bareDir))
+				}
+			}
+		}
+		if !found {
+			t.Error("the gitops.pull span carries no gitops.repo_url attribute")
+		}
+	}
 }
 
 func TestCloneOrPull_ErrorSetsSpanStatus(t *testing.T) {

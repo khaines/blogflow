@@ -17,7 +17,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/khaines/blogflow/internal/config"
@@ -156,23 +155,15 @@ const (
 const maxEchoedRefLen = 256
 
 // truncatedEcho cleans a request-supplied value that the handler echoes in an
-// answer or repeats in a log line. It keeps only printable runes, so control
-// and format characters (terminal escapes, bidi overrides, zero-width
-// joiners) never reach the line or the header, and an invalid UTF-8 byte
-// becomes U+FFFD; then it cuts the result to at most maxEchoedRefLen bytes on
-// a UTF-8 rune boundary. The result holds printable runes only, is valid
-// UTF-8, and is at most 256 bytes. The cleaning runs before the cut, so the
-// cut never splits a character.
+// answer or repeats in a log line. It keeps only printable runes (the filter
+// printableOnly shares with the bounded error text), so control and format
+// characters (terminal escapes, bidi overrides, zero-width joiners) never
+// reach the line or the header, and an invalid UTF-8 byte becomes U+FFFD; then
+// it cuts the result to at most maxEchoedRefLen bytes on a UTF-8 rune boundary.
+// The result holds printable runes only, is valid UTF-8, and is at most 256
+// bytes. The cleaning runs before the cut, so the cut never splits a character.
 func truncatedEcho(value string) string {
-	var b strings.Builder
-	b.Grow(len(value))
-	for _, r := range value {
-		if unicode.IsPrint(r) {
-			b.WriteRune(r)
-		}
-	}
-
-	s := b.String()
+	s := printableOnly(value)
 	if len(s) <= maxEchoedRefLen {
 		return s
 	}
