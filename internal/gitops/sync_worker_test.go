@@ -430,6 +430,10 @@ func TestSyncWorker_Outcomes(t *testing.T) {
 				want[first+1]++
 
 				lines := 0
+				// The gauge read happens before the handler is built so the handler can
+				// compare the at-line value with it: the record must happen before the
+				// outcome line, not after it. Not parallel: the gauge is global.
+				gaugeBefore := gaugeValue(t, by.strategy)
 				logger := slog.New(lineHandler{seen: func(r slog.Record, attrs map[string]string) {
 					lines++
 					if got := syncCounts(t, tc.outcome); got != want {
@@ -440,6 +444,15 @@ func TestSyncWorker_Outcomes(t *testing.T) {
 					}
 					if attrs["trigger"] != by.trigger || attrs["outcome"] != tc.outcome {
 						t.Errorf("trigger=%s outcome=%s, want %s %s", attrs["trigger"], attrs["outcome"], by.trigger, tc.outcome)
+					}
+					gaugeAtLine := gaugeValue(t, by.strategy)
+					switch {
+					case tc.gaugeMoves:
+						if !(gaugeAtLine > gaugeBefore) {
+							t.Errorf("the freshness gauge is %v at the line, want more than %v: the record must happen before the line", gaugeAtLine, gaugeBefore)
+						}
+					case gaugeAtLine != gaugeBefore:
+						t.Errorf("the freshness gauge moved to %v at the line on %q, want %v", gaugeAtLine, tc.name, gaugeBefore)
 					}
 				}})
 				dest := t.TempDir()
@@ -453,7 +466,6 @@ func TestSyncWorker_Outcomes(t *testing.T) {
 					}
 					return tc.changed, tc.pullErr
 				}}, "https://example.com/repo.git", "main", dest)
-				gaugeBefore := gaugeValue(t, by.strategy)
 				w.runOnce(context.Background(), by.trigger)
 				gaugeAfter := gaugeValue(t, by.strategy)
 				switch {
@@ -511,6 +523,52 @@ func TestSyncWorker_RevisionOnUpdatedLine(t *testing.T) {
 	}
 	if _, ok := unchanged["revision"]; ok {
 		t.Errorf("the unchanged line carries revision %q, want none", unchanged["revision"])
+	}
+}
+
+// TestSyncWorker_RevisionIsTheLastAttribute pins invariant 2 of #531: on both
+// the webhook and the poll "content updated" lines, revision is the last
+// attribute. The map-based handler above loses the order, so this test reads the
+// record's attributes in order; a reorder must fail it. The two successes move
+// the webhook and poll gauge. Not parallel: the gauge is global.
+func TestSyncWorker_RevisionIsTheLastAttribute(t *testing.T) {
+	for _, strategy := range []string{"webhook", "poll"} {
+		t.Run(strategy, func(t *testing.T) {
+			dir := t.TempDir()
+			repo := newRepo(t, dir, false)
+			want := commitTree(t, repo, "main", tree{"posts/a.md": "hello"})
+			must(t, repo.Storer.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, plumbing.NewBranchReferenceName("main"))))
+
+			var keys []string
+			var attrs map[string]string
+			logger := slog.New(lineHandler{seen: func(r slog.Record, got map[string]string) {
+				keys = nil
+				r.Attrs(func(a slog.Attr) bool {
+					keys = append(keys, a.Key)
+					return true
+				})
+				attrs = got
+			}})
+			w := newSyncWorker(strategy, func() error { return nil }, logger, 0)
+			w.SetPuller(&funcPuller{pull: func(context.Context, int64) (bool, error) {
+				return true, nil
+			}}, "https://example.com/repo.git", "main", dir)
+			w.runOnce(context.Background(), strategy)
+
+			if attrs == nil || attrs["outcome"] != "changed" {
+				t.Fatalf("no line with outcome=changed; keys = %v", keys)
+			}
+			if got := attrs["revision"]; got != want.String() {
+				t.Errorf("revision = %q, want %q", got, want.String())
+			}
+			last := ""
+			if len(keys) > 0 {
+				last = keys[len(keys)-1]
+			}
+			if last != "revision" {
+				t.Errorf("the last attribute is %q, want revision last (keys = %v)", last, keys)
+			}
+		})
 	}
 }
 
