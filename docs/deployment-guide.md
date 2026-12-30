@@ -951,9 +951,9 @@ With `poll`, and with `webhook` and `sync.poll_interval`, BlogFlow then tries ag
 itself. With `webhook` and no `sync.poll_interval`, push again, redeliver, or restart
 BlogFlow. With `watch` or `sidecar`, restart it.
 
-With `poll` and `webhook`, BlogFlow waits up to 10 minutes for a Git server that does not
-answer. Until then, the log can show nothing, a new push waits too, and a removed post stays
-online.
+With `poll` and `webhook`, BlogFlow ends a pull when the Git server has sent no data for
+2 minutes, and after at most 10 minutes in total. Until the pull ends, the log can show nothing,
+a new push waits too, and a removed post stays online.
 
 With `poll` and `webhook`, removed posts also stay online while BlogFlow cannot read the new
 content, for example because two posts have the same slug. The log then contains
@@ -1037,7 +1037,8 @@ procedure that is safe in every state:
 | Auth failures after changing `sync.repo` | Credentials stored only in `.git/config` are not forwarded to the new URL (the "sync.repo no longer matches" warning says so) | Configure `BLOGFLOW_GIT_TOKEN` for an `https://` URL, or an [SSH key](#ssh-key-requirements) for an SSH address; deleting the content directory is the last resort |
 | Webhook pod shows no new content after a push | Either the pull failed (the delivery was still acked), or another replica received the delivery | Check the `webhook sync:` log lines and `blogflow_sync_pull_total`. With several replicas, see [Webhook with `poll_interval`](#webhook-with-poll_interval) |
 | BlogFlow exits at startup with an ERROR that names `--content` | A content repository is set (`sync.repo`, `BLOGFLOW_SYNC_REPO` or `--content-repo`) and `--content` is not; BlogFlow does not clone into a directory that the site does not serve | Add `--content`; do not go back to 0.6.0 or older, which start in this setup and clone into an unserved `./content`. See [Content repository rules](#content-repository-rules) |
-| Updates stopped, or the site shows only the built-in pages after a start, and a log line contains `did not finish within its time limit` | The Git server did not answer, or the download took too long. BlogFlow stops waiting after 2 minutes at startup, and after 10 minutes in a later pull. Until then, new pushes wait too | Check the Git server and the network. With `poll`, and with `webhook` if `sync.poll_interval` is set, BlogFlow then tries again by itself. With `webhook` without it, push again or redeliver. With `watch` or `sidecar`, restart BlogFlow: it pulls only when it starts. If the download takes longer than 2 minutes, use `poll` or `webhook` and do not restart BlogFlow, because a later pull has more time. If it takes longer than 10 minutes, use [git-sync](#pattern-2-kubernetes--git-sync-sidecar) with a higher `--sync-timeout` in both its containers (default: 2 minutes) |
+| Updates stopped, or the site shows only the built-in pages after a start, and a log line contains `did not finish within its time limit` | The Git server did not answer, or the download took too long. BlogFlow stops waiting after 2 minutes at startup, after 10 minutes in a later pull, and after 2 minutes of a server sending no data (the row below). Until then, new pushes wait too | Check the Git server and the network. With `poll`, and with `webhook` if `sync.poll_interval` is set, BlogFlow then tries again by itself. With `webhook` without it, push again or redeliver. With `watch` or `sidecar`, restart BlogFlow: it pulls only when it starts. If the download takes longer than 2 minutes, use `poll` or `webhook` and do not restart BlogFlow, because a later pull has more time. If it takes longer than 10 minutes, use [git-sync](#pattern-2-kubernetes--git-sync-sidecar) with a higher `--sync-timeout` in both its containers (default: 2 minutes) |
+| A log line contains `the Git server sent no data for` | The Git server sent no byte for 2 minutes: it is down, overloaded, or it buffers the whole pack before sending — a server that computes a pack silently is silent during the compute and trips this limit, so a repository served that way needs [git-sync](#pattern-2-kubernetes--git-sync-sidecar). The limit is a constant, and the error text names it | BlogFlow ends the pull, keeps the existing checkout, and tries again by itself with `poll`, and with `webhook` if `sync.poll_interval` is set. With `webhook` without it, push again or redeliver. With `watch` or `sidecar`, restart BlogFlow. Check the Git server and the network |
 | Sync fails with `the fetch received more data than the limit` | The remote sent more data than BlogFlow's cap allows — 256 MiB for the packfile, or 256 MiB for the whole connection over SSH — so the fetch stopped; the limit is a constant, and the error text names it | A repository whose fetched pack is larger than the cap cannot be synced by this engine: hold less in the content repository, or serve it another way. An existing checkout keeps serving and the next sync tries again; a first clone that fails leaves the site on the built-in pages (ERROR `there is no checkout to serve`) and is retried with back-off. See [Memory limit](#memory-limit) |
 | A hot config reload changed `sync.repo` or `sync.branch` and nothing moved | Both fields are restart-scoped: the pull target is captured at startup, and the reload logs `sync.repo change ignored until restart` | Restart the pod to apply the new target |
 
@@ -2324,11 +2325,12 @@ sum by (job, instance) (increase(blogflow_sync_pull_total{outcome=~"changed|unch
 ```
 
 If `poll_interval` is longer than 15 minutes, make both windows at least 15 minutes longer than
-the interval, because a pull can take 10 minutes before it fails.
+the interval, because a pull can take 10 minutes before it fails — the slow-download worst case;
+a pull that receives no data ends after 2 minutes.
 
 A firing alert normally means that **content is stale while the site is still serving**, so this
-is a warning, not a page. A pull is counted when it ends. One that hit its 10-minute limit is a
-failure and is counted. One that a shutdown cancelled is not: it is logged as
+is a warning, not a page. A pull is counted when it ends. One that hit its 10-minute limit, or
+one that received no data for 2 minutes, is a failure and is counted. One that a shutdown cancelled is not: it is logged as
 `action=pull_cancelled`. If the log has an ERROR line with `action=cleanup_incomplete`, the pull
 updated all files of the commit and is not counted as `pull_failed`, but the site can still show
 the entries that the line names. A run BlogFlow deferred — skipped inside a back-off window after
