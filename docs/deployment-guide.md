@@ -1187,7 +1187,9 @@ go-git uses this as `x-access-token` basic auth (GitHub convention).
 > containing `@`) is shown as `[unparseable URL redacted]`. That redaction is
 > display-only — it never
 > changes what is fetched — so over-redacting an odd path costs readability,
-> not correctness. When `BLOGFLOW_GIT_TOKEN` or an SSH key is
+> not correctness. A repository URL that fails the credential check is shown as
+> `[refused URL redacted]`, which keeps nothing of the value: the host is not
+> kept. When `BLOGFLOW_GIT_TOKEN` or an SSH key is
 > also configured, that explicit auth wins and the URL credentials are
 > ignored; a warning is logged once. Clones made by older versions (or by
 > another process) may have the credential saved in `.git/config`:

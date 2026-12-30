@@ -101,7 +101,7 @@ func (w *syncWorker) Stop(ctx context.Context) error {
 				w.stopErr = ctx.Err()
 				w.logger.Warn(w.name+" sync: the in-flight pull did not finish inside the stop budget",
 					"action", w.name+"_pull_abandoned",
-					"repo", SanitizeURL(w.repoURL),
+					"repo", logSafeRepoURL(w.repoURL),
 					"error", ctx.Err(),
 				)
 			}
@@ -196,7 +196,7 @@ func (w *syncWorker) awaitPullGap(ctx context.Context, lastStart time.Time) bool
 // recorded, so the metric comes before the log line.
 func (w *syncWorker) runOnce(ctx context.Context, trigger string) {
 	start := time.Now()
-	repo := SanitizeURL(w.repoURL)
+	repo := logSafeRepoURL(w.repoURL)
 
 	// This runs on a background goroutine now, where net/http no longer recovers
 	// for us: before the pull moved off the request path, a panic in the pull or
