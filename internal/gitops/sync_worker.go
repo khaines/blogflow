@@ -4,13 +4,12 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"os"
-	"path/filepath"
 	"runtime/debug"
 	"sync"
 	"time"
 
 	"github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing/object"
 )
 
 // syncPullTimeout bounds one pull of the worker. It does not follow the interval,
@@ -237,13 +236,21 @@ func (w *syncWorker) runOnce(ctx context.Context, trigger string) {
 		w.reloadPending = true
 
 		recordSyncPull(trigger, syncOutcomePullFailed, dur)
-		w.logger.ErrorContext(ctx, w.name+" sync: the pull panicked — still serving the current content"+w.next("; push again or redeliver to retry"),
+		// The message and the attribute answer the same question once: a panic
+		// that left no usable checkout has nothing to serve, and the line says
+		// so. The level is an ERROR either way — a panic is never a serve.
+		present := w.checkoutPresent()
+		msg := "the pull panicked — still serving the current content"
+		if !present {
+			msg = "the pull panicked and there is no checkout to serve"
+		}
+		w.logger.ErrorContext(ctx, w.name+" sync: "+msg+w.next("; push again or redeliver to retry"),
 			"outcome", syncOutcomePullFailed,
 			"trigger", trigger,
 			"action", "run_panicked",
 			"stage", stage,
 			"duration_ms", dur.Milliseconds(),
-			"checkout_present", w.checkoutPresent(),
+			"checkout_present", present,
 			"repo", repo,
 			"branch", w.branch,
 			"panic", panicText(rec),
@@ -392,34 +399,54 @@ func (w *syncWorker) runOnce(ctx context.Context, trigger string) {
 	w.logger.InfoContext(ctx, w.name+" sync: content updated", args...)
 }
 
-// headRevision returns the commit hash that the checkout at dir has checked
-// out, in full hex, or "" when the checkout cannot be read. An empty dir is
-// refused: PlainOpen("") would open the process's own directory.
-func headRevision(dir string) string {
+// headCommit opens the repository at dir and returns the commit its HEAD
+// points at. An empty dir is refused: PlainOpen("") would open the process's
+// own directory. It returns the first error it meets — an unreadable
+// repository, a HEAD that does not resolve, or a commit object that does not
+// read.
+func headCommit(dir string) (*object.Commit, error) {
 	if dir == "" {
-		return ""
+		return nil, errors.New("gitops: empty checkout path")
 	}
 	repo, err := git.PlainOpen(dir)
 	if err != nil {
-		return ""
+		return nil, err
 	}
 	head, err := repo.Head()
 	if err != nil {
-		return ""
+		return nil, err
 	}
-	return head.Hash().String()
+	return repo.CommitObject(head.Hash())
 }
 
-// checkoutPresent reports whether destPath still holds a usable checkout. It is
-// what separates "the pull failed but the last good checkout still serves from a
-// Warn" from "there is nothing to serve from an Error".
-func (w *syncWorker) checkoutPresent() bool {
-	if w.destPath == "" {
-		return false
+// headRevision returns the commit hash that the checkout at dir has checked
+// out, in full hex, or "" when the checkout cannot be read.
+func headRevision(dir string) string {
+	commit, err := headCommit(dir)
+	if err != nil {
+		return ""
 	}
-	_, err := os.Stat(filepath.Join(w.destPath, ".git"))
+	return commit.Hash.String()
+}
 
+// HasCheckout reports whether dir holds a checkout BlogFlow can serve: the
+// repository opens, HEAD resolves to a commit, and that commit's object
+// reads. It is what separates "the sync failed but the last good checkout
+// still serves" from "there is nothing to serve", and it defines "can be
+// served" by those three checks alone. It promises nothing more: it inspects
+// no working tree (a sparse or interrupted checkout whose files are absent
+// still counts), it reads no index and no tree objects, and it reflects local
+// state only. It is NOT the clone-vs-pull routing check — a stub .git must
+// keep routing to the pull path so its repair can run. It is a failure-path
+// predicate: callers ask it when a sync has failed, never in a hot loop.
+func HasCheckout(dir string) bool {
+	_, err := headCommit(dir)
 	return err == nil
+}
+
+// checkoutPresent reports whether destPath still holds a usable checkout.
+func (w *syncWorker) checkoutPresent() bool {
+	return HasCheckout(w.destPath)
 }
 
 // next ends a line about a failed run with how the next try comes: by itself

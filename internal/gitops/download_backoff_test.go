@@ -415,17 +415,19 @@ func TestCloneOrPull_DownloadDeferredRedactsCredential(t *testing.T) {
 // next attempt named, and no "tries again within sync.poll_interval" promise —
 // that suffix is false for up to an hour. pull_failed keeps counting. The line
 // also says whether a checkout is there to serve: a deferred first clone has
-// none, and that is an ERROR, like the generic no-checkout path.
+// none, and that is an ERROR, like the generic no-checkout path. A stub .git
+// left by a killed clone is no checkout either, and takes the same ERROR arm.
 func TestSyncWorker_DeferralLine(t *testing.T) {
 	for _, arm := range []struct {
 		name         string
-		checkout     bool
+		seed         string // "real", "stub" or "none": what the content dir holds
 		wantLevel    slog.Level
 		wantFragment string
 		wantPresent  string
 	}{
-		{"checkout serves", true, slog.LevelWarn, "still serving the current content", "true"},
-		{"no checkout", false, slog.LevelError, "there is no checkout to serve", "false"},
+		{"checkout serves", "real", slog.LevelWarn, "still serving the current content", "true"},
+		{"stub .git is no checkout", "stub", slog.LevelError, "there is no checkout to serve", "false"},
+		{"no checkout", "none", slog.LevelError, "there is no checkout to serve", "false"},
 	} {
 		t.Run(arm.name, func(t *testing.T) {
 			var attrs map[string]string
@@ -438,7 +440,10 @@ func TestSyncWorker_DeferralLine(t *testing.T) {
 			w := newSyncWorker("poll", func() error { return nil }, logger, time.Minute)
 			next := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 			dest := t.TempDir()
-			if arm.checkout {
+			switch arm.seed {
+			case "real":
+				seedCheckout(t, dest)
+			case "stub":
 				must(t, os.Mkdir(filepath.Join(dest, ".git"), 0o750))
 			}
 			w.SetPuller(&funcPuller{pull: func(context.Context, int64) (bool, error) {

@@ -88,7 +88,9 @@ func bootstrapContent(cfg *config.Config, contentPath string, logger *slog.Logge
 		// a failed pull keeps the previous checkout (and the site keeps serving
 		// it), a failed clone has no checkout to serve: the site shows the files
 		// the content directory holds, or the built-in pages if it is empty.
-		if _, statErr := os.Stat(filepath.Join(dest, ".git")); statErr == nil {
+		// A .git that cannot serve — a stub left by a killed clone, a repository
+		// whose HEAD reads no commit — is the second outcome, not the first.
+		if gitops.HasCheckout(dest) {
 			logger.Error("content bootstrap: pull failed — serving the existing checkout",
 				"repo", safeRepoURL(repoURL), "error", err)
 		} else {

@@ -828,9 +828,9 @@ func (p *Puller) clone(ctx context.Context, repoURL, branch, destPath string) (r
 
 	// A failed clone can leave an empty .git behind: go-git initialises the
 	// repository before it fetches. Remove that stub when this call created it,
-	// so a later start does not treat the directory as an existing checkout.
-	// Never remove a .git that existed before the call, and touch nothing else
-	// on the volume. Residual, not fixed here: a sparse clone whose
+	// so a later start clones the repository afresh instead of failing on the
+	// stub first. Never remove a .git that existed before the call, and touch
+	// nothing else on the volume. Residual, not fixed here: a sparse clone whose
 	// PlainCloneContext succeeded and whose reset failed keeps its .git (the
 	// A6 repair path owns that state); a staging dir the re-clone leaves with a
 	// stub is reclaimed as disposable scaffolding, never a pull target.
@@ -842,7 +842,7 @@ func (p *Puller) clone(ctx context.Context, repoURL, branch, destPath string) (r
 	if err != nil {
 		if gitBefore != nil && errors.Is(gitBefore, fs.ErrNotExist) {
 			if rmErr := vfs.removeAll(filepath.Join(destPath, ".git")); rmErr != nil {
-				p.logger.Warn("could not remove the .git left by a failed clone; a start may treat it as an existing checkout",
+				p.logger.Warn("could not remove the .git left by a failed clone; the next start decides from what the directory holds whether a checkout can be served",
 					"dest", destPath, "error", rmErr)
 			}
 		}

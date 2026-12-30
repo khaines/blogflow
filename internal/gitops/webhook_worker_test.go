@@ -586,10 +586,10 @@ func TestWebhookWorker_PullErrorSkipsRescan(t *testing.T) {
 	t.Run("checkout present is a Warn", func(t *testing.T) {
 		setWebhookGap(t, 0)
 		h := newWorkerHarness(t, func(p *fakeWorkerPuller) { p.err = errors.New("remote unreachable") })
-		// destPath is a fresh temp dir: create its .git so the checkout counts.
-		if err := os.MkdirAll(filepath.Join(h.ws.destPath, ".git"), 0o750); err != nil {
-			t.Fatalf("mkdir .git: %v", err)
-		}
+		// destPath is a fresh temp dir: give it a real checkout, so the
+		// checkout counts. A stub .git would not — the worker must not call one
+		// a checkout.
+		seedCheckout(t, h.ws.destPath)
 		h.start(t)
 
 		h.deliver(t, "192.0.2.25")
@@ -637,6 +637,28 @@ func TestWebhookWorker_PullErrorSkipsRescan(t *testing.T) {
 		waitForSyncRuns(t, h.logs, 2)
 		if got := h.reloads.count(); got != 1 {
 			t.Fatalf("reloads = %d after a failed pull and an unchanged run, want 1", got)
+		}
+	})
+
+	t.Run("stub .git is an Error", func(t *testing.T) {
+		setWebhookGap(t, 0)
+		h := newWorkerHarness(t, func(p *fakeWorkerPuller) { p.err = errors.New("remote unreachable") })
+		// The shape a killed clone leaves: an empty .git directory. It is no
+		// checkout, so the line is the ERROR arm and says so.
+		if err := os.MkdirAll(filepath.Join(h.ws.destPath, ".git"), 0o750); err != nil {
+			t.Fatalf("mkdir stub .git: %v", err)
+		}
+		h.start(t)
+
+		h.deliver(t, "192.0.2.28")
+		waitForSyncRuns(t, h.logs, 1)
+
+		out := h.logs.String()
+		if !strings.Contains(out, "level=ERROR") || !strings.Contains(out, "there is no checkout to serve") {
+			t.Errorf("expected the ERROR arm for a stub .git, got:\n%s", out)
+		}
+		if !strings.Contains(out, "checkout_present=false") {
+			t.Errorf("expected checkout_present=false, got:\n%s", out)
 		}
 	})
 }

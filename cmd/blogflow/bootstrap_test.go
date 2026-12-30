@@ -534,11 +534,10 @@ func TestBootstrapContent_FailedCloneLeavesNoCheckoutClaim(t *testing.T) {
 }
 
 // TestBootstrapContent_StubCheckoutArm pins the start-log arm for a leftover
-// stub .git: an empty .git directory on the volume. The post-attempt check
-// finds it, so the start takes the existing-checkout arm. The stub shape is
-// the residual that #535 tracks: a clone killed before the cleanup in
-// (*Puller).clone() can run leaves it, and the worker's checkout_present arms
-// read it too.
+// stub .git: an empty .git directory on the volume. A stub is no checkout — a
+// clone killed before the cleanup in (*Puller).clone() can run leaves it — so
+// the start must take the no-checkout arm and say there is no checkout to
+// serve, not claim an existing one.
 func TestBootstrapContent_StubCheckoutArm(t *testing.T) {
 	t.Parallel()
 
@@ -561,8 +560,12 @@ func TestBootstrapContent_StubCheckoutArm(t *testing.T) {
 
 	logs := &bufferLogger{}
 	_, _, _, _ = bootstrapContent(cfg, destDir, logs.logger())
-	if got := logs.String(); !strings.Contains(got, "serving the existing checkout") {
-		t.Fatalf("a leftover stub .git must take the existing-checkout arm, got: %s", got)
+	got := logs.String()
+	if !strings.Contains(got, "clone failed — no checkout to serve") {
+		t.Fatalf("a leftover stub .git must take the no-checkout arm, got: %s", got)
+	}
+	if strings.Contains(got, "serving the existing checkout") {
+		t.Fatalf("a leftover stub .git must not be reported as an existing checkout: %s", got)
 	}
 }
 

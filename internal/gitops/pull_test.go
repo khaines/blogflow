@@ -202,9 +202,9 @@ func TestCloneOrPull_CloneNew(t *testing.T) {
 
 // TestClone_FailedCloneRemovesStubGit pins the #380 cleanup: when a clone
 // fails and the call is what created <dest>/.git, the stub is removed so a
-// later start does not treat the directory as an existing checkout. A
-// pre-existing .git is never removed, and no other file on the volume is
-// touched.
+// later start clones the repository afresh instead of failing on the stub
+// first. A pre-existing .git is never removed, and no other file on the
+// volume is touched.
 func TestClone_FailedCloneRemovesStubGit(t *testing.T) {
 	t.Parallel()
 
@@ -293,7 +293,7 @@ func TestClone_StubRemovalFailureWarns(t *testing.T) {
 		t.Fatalf("the failed removal must leave the stub in place: %v", statErr)
 	}
 	out := logs.String()
-	if !strings.Contains(out, "could not remove the .git left by a failed clone; a start may treat it as an existing checkout") {
+	if !strings.Contains(out, "could not remove the .git left by a failed clone; the next start decides from what the directory holds whether a checkout can be served") {
 		t.Fatalf("expected the exact WARN text, got:\n%s", out)
 	}
 	if !strings.Contains(out, "dest="+destDir) {
