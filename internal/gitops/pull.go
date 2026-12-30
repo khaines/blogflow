@@ -838,6 +838,7 @@ func (p *Puller) clone(ctx context.Context, repoURL, branch, destPath string) (r
 	repo, err := git.PlainCloneContext(ctx, destPath, false, opts)
 	err = pullEnded(ctx, err)
 	err = fetchCap.ended(err) // #397: name the limit if the SSH data cap was passed
+	err = idleLimitError(err) // #524: keep the silence-limit text searchable
 	if err != nil {
 		if gitBefore != nil && errors.Is(gitBefore, fs.ErrNotExist) {
 			if rmErr := vfs.removeAll(filepath.Join(destPath, ".git")); rmErr != nil {
@@ -981,10 +982,12 @@ func (p *Puller) pull(ctx context.Context, repoURL, branch, destPath string, las
 		// site's content offline until a later clone succeeded, and with the poll
 		// strategy that would repeat on every tick.
 		fetchErr = pullEnded(ctx, fetchErr)
-		fetchErr = fetchCap.ended(fetchErr) // #397: name the limit if the SSH data cap was passed
-		if errors.Is(fetchErr, errFetchDataLimit) {
+		fetchErr = fetchCap.ended(fetchErr) // #397/#524: name the limit if the data cap or the silence limit was passed
+		fetchErr = idleLimitError(fetchErr) // #524: keep the silence-limit text searchable
+		if errors.Is(fetchErr, errFetchDataLimit) || errors.Is(fetchErr, errPullIdle) {
 			// The aborted fetch left a partial pack in the kept checkout; clear it
-			// now instead of leaving it for the next sync.
+			// now instead of leaving it for the next sync. An idle cut mid-pack
+			// leaves the same tmp_pack_* as a cap cut.
 			p.removePartialPacks(destPath)
 		}
 		return false, fetchErr

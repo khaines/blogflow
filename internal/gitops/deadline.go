@@ -56,15 +56,75 @@ func (d boundDialer) Dial(network, addr string) (net.Conn, error) {
 
 // DialContext ignores go-git's context, which go-git cancels as soon as the dial
 // returns. proxy.Dial is what go-git itself calls: ALL_PROXY still applies. The
-// connection is wrapped so the bytes it receives are counted against the fetch
-// data cap (#397).
+// dial itself is bounded by the silence limit too (#524): a server that does
+// not accept the connection within pullIdleTimeout fails the pull with the
+// same error a silent read produces, so HTTP and SSH carry the same
+// guarantee. The connection is wrapped so the bytes it receives are counted
+// against the fetch data cap (#397) and the reads against the silence limit.
 func (d boundDialer) DialContext(_ context.Context, network, addr string) (net.Conn, error) {
-	conn, err := proxy.Dial(d.ctx, network, addr)
+	// The limit is captured once: the connection's goroutines must not read
+	// the package var after the pull ends (a test lowers it and restores it
+	// through t.Cleanup; -race catches the overlap).
+	idle := pullIdleTimeout
+	dialCtx, cancel := context.WithTimeout(d.ctx, idle)
+	conn, err := proxy.Dial(dialCtx, network, addr)
+	// Classify from the dial's own budget, before cancel(): after it the
+	// child reads Canceled, and a timeout error alone does not say whose
+	// deadline fired — an OS connect timeout is a net.Error timeout while the
+	// budget is still live, and a startup pull's inherited total deadline can
+	// be the earlier one.
+	if err != nil {
+		dl, _ := dialCtx.Deadline()
+		pd, hasPD := d.ctx.Deadline()
+		err = dialIdleErr(idle, dialBudgetExpired(d.ctx.Err(), err, time.Now(), dl, pd, hasPD), err)
+	}
+	cancel()
 	if err != nil {
 		return nil, err
 	}
 	context.AfterFunc(d.ctx, func() { _ = conn.Close() })
-	return &cappedConn{Conn: conn, cap: d.cap}, nil
+	// Wrapper order, outermost first: cappedConn counts the bytes received
+	// against the fetch data cap (#397); idleConn re-arms the read deadline
+	// that ends the silence (#524). A timeout never carries bytes, so a
+	// capped read and an idle read cannot collide.
+	return &cappedConn{Conn: &idleConn{Conn: conn, cap: d.cap, idle: idle}, cap: d.cap}, nil
+}
+
+// dialBudgetExpired reports whether the dial's own silence budget had run out
+// when proxy.Dial returned. It compares DEADLINES, the way httpIdleWatch.run
+// does: a context's error can lag its deadline by the timer callback's
+// latency, and the netpoller can report the socket deadline before either
+// context's error is visible at all, so neither error alone says whose limit
+// fired. A pullErr means the pull ended first — a shutdown or the pull's own
+// total limit — not silence. totalWins keeps the startup shape: the dial's
+// deadline inherits the parent's, and when the pull's total is the earlier (or
+// equal) deadline, its expiry is the total limit's to report.
+func dialBudgetExpired(pullErr, dialErr error, now, dl, pd time.Time, hasPD bool) bool {
+	totalWins := hasPD && !dl.Before(pd)
+	expired := dialErr == context.DeadlineExceeded || !now.Before(dl)
+	return expired && pullErr == nil && !totalWins
+}
+
+// dialIdleErr classifies a failed SSH dial. The pull ends at the silence
+// limit only when the dial's own budget expired (dialBudgetExpired) while the
+// pull context was still alive, and the error is one a silent dial produces:
+// a net.Error whose Timeout() is true. That one arm matches every shape the
+// silence takes — a bare context.DeadlineExceeded (which satisfies net.Error
+// with Timeout() true) and every socket-deadline chain (*net.OpError around
+// poll.DeadlineExceededError) alike. The Timeout() requirement keeps a
+// refused or DNS error that lands at the expiry edge from being labelled
+// silence; with the budget gate, an OS connect timeout while the budget is
+// still live is outside it, so that case keeps its own error. Every other
+// failure keeps the original error, so the total-limit text stays truthful.
+func dialIdleErr(idle time.Duration, budget bool, err error) error {
+	if err == nil || !budget {
+		return err
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return &pullIdleError{idle: idle}
+	}
+	return err
 }
 
 // cappedConn counts the bytes read from an SSH connection and fails the pull
@@ -98,7 +158,7 @@ func bindSSH(ctx context.Context, fetchURL string) (transport.ProxyOptions, func
 	if err != nil || ep.Protocol != "ssh" {
 		return transport.ProxyOptions{}, func() {}, nil
 	}
-	fetchCap := &sshFetchCap{limit: maxPackBytes}
+	fetchCap := &sshFetchCap{limit: maxPackBytes, idle: pullIdleTimeout}
 	ctx, cancel := context.WithCancel(ctx)
 	id := strconv.FormatUint(boundSeq.Add(1), 10)
 	boundPulls.Store(id, &boundPull{ctx: ctx, cap: fetchCap})
