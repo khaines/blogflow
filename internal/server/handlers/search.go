@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -155,7 +156,7 @@ func SearchHandler(deps *Deps) http.HandlerFunc {
 
 		// Route registered but this generation's search index is nil: 503.
 		if si == nil {
-			logSearchUnavailable(span, snapshotGeneration(snap))
+			logSearchUnavailable(ctx, snapshotGeneration(snap))
 			data.Error = "Search is temporarily unavailable. Please try again shortly."
 			span.SetStatus(codes.Error, "search index unavailable")
 			deps.finishSearch(w, r, span, data, http.StatusServiceUnavailable, search.StatusError, start)
@@ -173,12 +174,12 @@ func SearchHandler(deps *Deps) http.HandlerFunc {
 				data.Error = "Search query is too complex. Please use fewer distinct words."
 				deps.finishSearch(w, r, span, data, http.StatusBadRequest, search.StatusInvalid, start)
 			case errors.Is(err, search.ErrIndexUnavailable):
-				logSearchUnavailable(span, snap.Generation)
+				logSearchUnavailable(ctx, snap.Generation)
 				data.Error = "Search is temporarily unavailable. Please try again shortly."
 				span.SetStatus(codes.Error, err.Error())
 				deps.finishSearch(w, r, span, data, http.StatusServiceUnavailable, search.StatusError, start)
 			default:
-				slog.Error("search failed", "error", err, "trace_id", traceID(span))
+				slog.ErrorContext(r.Context(), "search failed", "error", err)
 				span.SetStatus(codes.Error, err.Error())
 				search.RecordQuery(search.StatusError, time.Since(start))
 				http.Error(w, "Internal Server Error", http.StatusInternalServerError)
@@ -267,7 +268,7 @@ func (d *Deps) renderSearch(w http.ResponseWriter, r *http.Request, data *Search
 	var buf bytes.Buffer
 	if err := d.Theme.Render(r.Context(), &buf, "templates/search.html", pd); err != nil {
 		if r.Context().Err() != nil {
-			slog.Debug("search render aborted: client disconnected", "error", err)
+			slog.DebugContext(r.Context(), "search render aborted: client disconnected", "error", err)
 			return err
 		}
 		slog.ErrorContext(r.Context(), "template render failed", "template", "templates/search.html", "error", err)
@@ -282,8 +283,8 @@ func (d *Deps) renderSearch(w http.ResponseWriter, r *http.Request, data *Search
 
 // logSearchUnavailable emits the ERROR log required by design §7.1/§2.5 when
 // the search route is registered but the index is unavailable (503).
-func logSearchUnavailable(span trace.Span, generation uint64) {
-	slog.Error("search index unavailable", "generation", generation, "trace_id", traceID(span))
+func logSearchUnavailable(ctx context.Context, generation uint64) {
+	slog.ErrorContext(ctx, "search index unavailable", "generation", generation)
 }
 
 // snapshotGeneration returns the snapshot's generation, or 0 when nil.
@@ -292,15 +293,6 @@ func snapshotGeneration(snap *SiteSnapshot) uint64 {
 		return 0
 	}
 	return snap.Generation
-}
-
-// traceID returns the span's trace ID as a string for log correlation.
-func traceID(span trace.Span) string {
-	sc := span.SpanContext()
-	if !sc.HasTraceID() {
-		return ""
-	}
-	return sc.TraceID().String()
 }
 
 // populateSearchResults copies a SearchResponse into template data and computes

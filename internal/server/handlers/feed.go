@@ -2,6 +2,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/xml"
 	"log/slog"
 	"net/http"
@@ -101,7 +102,7 @@ func NewFeedHandler(deps *Deps) *FeedHandler {
 }
 
 func (h *FeedHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	doc, err := h.cache.get(h.deps.loadSiteState, buildFeed)
+	doc, err := h.cache.get(r.Context(), h.deps.loadSiteState, buildFeed)
 	if err != nil {
 		slog.ErrorContext(r.Context(), "XML encode failed", "error", err)
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
@@ -113,7 +114,7 @@ func (h *FeedHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // buildFeed serializes the feed in the format the published configuration asks
 // for. The format, the content type and every field come from st, the same
 // state the cached document is keyed on.
-func buildFeed(st siteState) ([]byte, string, error) {
+func buildFeed(_ context.Context, st siteState) ([]byte, string, error) {
 	if st.cfg.Feed.Type == "rss" {
 		return buildRSS(st)
 	}

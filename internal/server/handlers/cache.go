@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/xml"
 	"fmt"
@@ -49,8 +50,11 @@ type siteState struct {
 }
 
 // xmlBuilder serializes the document for st and returns it with its content
-// type. Both must be derived from st alone.
-type xmlBuilder func(st siteState) (body []byte, contentType string, err error)
+// type. ctx is for logging only: it names the request that happened to meet
+// the cache miss. The body, the content type and the ETag must be a function
+// of st alone — the body is cached and served to later requests — and the
+// build must not abort on ctx cancellation, for the same reason.
+type xmlBuilder func(ctx context.Context, st siteState) (body []byte, contentType string, err error)
 
 // xmlCache caches the serialized body of one anonymous XML route (the feed, the
 // sitemap) per published state. Feed and sitemap requests are unauthenticated
@@ -69,14 +73,15 @@ type xmlCache struct {
 
 // get returns the cached document for the state load reports, building it via
 // build on a miss. load must return the published state as one value; build must
-// be deterministic for it, so the cached ETag stays stable.
+// be deterministic for it, so the cached ETag stays stable. ctx is handed to
+// build for logging only; it never changes the document.
 //
 // The fast path compares the published key without taking the lock. On a miss
 // the state is read again under the lock, so a request never builds from a state
 // that was already replaced when it took the lock. A reload can still publish
 // during the build. The stored document is then out of date, but its key no
 // longer matches, so the next request builds again.
-func (c *xmlCache) get(load func() siteState, build xmlBuilder) (*cachedXML, error) {
+func (c *xmlCache) get(ctx context.Context, load func() siteState, build xmlBuilder) (*cachedXML, error) {
 	if doc := c.cur.Load(); doc != nil && doc.key == load().key {
 		return doc, nil
 	}
@@ -91,7 +96,7 @@ func (c *xmlCache) get(load func() siteState, build xmlBuilder) (*cachedXML, err
 		return doc, nil
 	}
 
-	body, contentType, err := build(st)
+	body, contentType, err := build(ctx, st)
 	if err != nil {
 		return nil, err
 	}
