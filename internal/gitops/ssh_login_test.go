@@ -144,11 +144,7 @@ func loginCaptureServer(t *testing.T, hostSigner ssh.Signer) (<-chan string, str
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
-	go func() {
-		conn, err := ln.Accept()
-		if err != nil {
-			return
-		}
+	go acceptConns(ln, func(conn net.Conn) {
 		sconn, chans, reqs, err := ssh.NewServerConn(conn, cfg)
 		if err != nil {
 			return
@@ -157,7 +153,7 @@ func loginCaptureServer(t *testing.T, hostSigner ssh.Signer) (<-chan string, str
 		for range chans {
 		}
 		_ = sconn.Close()
-	}()
+	}, func(error) {})
 	port := ln.Addr().(*net.TCPAddr).Port
 	known := filepath.Join(t.TempDir(), "known_hosts")
 	must(t, os.WriteFile(known,
