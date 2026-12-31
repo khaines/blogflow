@@ -156,7 +156,7 @@ functions:
 | `urlize`      | `(s string) string`                  | Convert to URL-safe slug: lowercase, spaces→hyphens, strip special chars. |
 | `postURL`     | `(slug string, base ...string) (string, error)` | Path of a post, with the slug encoded: `/posts/<slug>`. With `.Site.BaseURL` as the second argument (`$.Site.BaseURL` inside a `range`), the full URL. |
 | `pageURL`     | `(slug string, base ...string) (string, error)` | Path of a page, with the slug encoded: `/pages/<slug>`. The second argument works as for `postURL`. |
-| `tagURL`      | `(tag string) string`                | Path of a tag page, in lowercase and encoded: `/tags/<tag>`. |
+| `tagURL`      | `(tag string) string`                | Path of a tag page, in lowercase and encoded: `/tags/<tag>`. BlogFlow drops tags that cannot have a working link ([Tags and Categories](content-authoring.md#tags-and-categories)), so a tag on a post whose `tagURL` you render opens; a tag that only a page carries has no tag page. |
 | `add`         | `(a, b int) int`                     | Integer addition.                          |
 | `sub`         | `(a, b int) int`                     | Integer subtraction.                       |
 | `seq`         | `(start, end int) ([]int, error)`    | Generate an integer sequence. Max range: 10,000. |

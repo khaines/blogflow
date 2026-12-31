@@ -2597,6 +2597,22 @@ sum by (type) (increase(blogflow_content_views_total[24h]))
 | `type` | `post`, `page`, `tag`, `list`, `posts_list`, `home` | Content type served |
 | `slug` | e.g. `hello-world`, `about` | Content identifier (empty for list/posts\_list; page slug for home) |
 
+After each content reload that succeeds, BlogFlow drops the series of content the index
+no longer holds, so a removed or renamed post, page or tag does not keep its slug in
+`/metrics` until a restart. The `list` and `posts_list` series (empty slug) stay; the
+`home` series holds the slug of the homepage page and is dropped when that page is
+removed or the homepage moves to another page. A slug that comes back starts its counter
+at zero: `rate()` and `increase()` treat the restart as a counter reset, so no negative
+rate appears, and samples already stored in your Prometheus are not removed by this —
+only the ongoing `/metrics` exposure stops. To erase what was already scraped, delete
+the series through your Prometheus's delete-series API (or its remote storage) or wait
+for retention to expire; see [Visitor data in logs and traces](#visitor-data-in-logs-and-traces).
+A request already in flight when the reload runs can still add a dropped series back,
+until the next successful content reload or a restart. Each replica drops the series at
+its own reload, which need not be simultaneous; a pod whose content reload fails keeps
+the series until its next successful reload or restart. The bundled Grafana dashboard
+does not query this metric.
+
 ### OpenTelemetry (opt-in)
 
 OpenTelemetry is **disabled by default**. When the `OTEL_*` environment
@@ -3464,10 +3480,11 @@ be left-aligned.
 
 `/metrics` shows how often each post, page and tag was viewed, request counts and
 response times by route (including the webhook path), search totals, sync, webhook and
-content scan results, and overlay file system and Go runtime statistics. The numbers
-are totals: BlogFlow puts no visitor IP addresses, user agents, search terms or
-credentials in them. Keep them private anyway, because someone who reads them
-repeatedly can see what is read on your site, and when.
+content scan results, and overlay file system and Go runtime statistics. The series of
+content you remove is dropped at the next successful content reload — see [Content
+analytics](#content-analytics). The numbers are totals: BlogFlow puts no visitor IP
+addresses, user agents, search terms or credentials in them. Keep them private anyway,
+because someone who reads them repeatedly can see what is read on your site, and when.
 
 **If you still run v0.5.0 or older**, go to "Upgrading from v0.5.0 or older" below before
 you change a setting or restart BlogFlow.

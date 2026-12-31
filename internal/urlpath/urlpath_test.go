@@ -1,6 +1,7 @@
 package urlpath_test
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/khaines/blogflow/internal/urlpath"
@@ -59,6 +60,51 @@ func TestPostPathIsEncoded(t *testing.T) {
 			t.Parallel()
 			if tc.got != tc.want {
 				t.Errorf("got %q, want %q", tc.got, tc.want)
+			}
+		})
+	}
+}
+
+// TestUsableTag pins the keep/refuse rule of the scanner's tag filter: a tag
+// is kept only when its key can have a working link. The kept rows are the
+// tags a real site uses; the refused rows are the shapes the rule drops: an
+// empty key, a dot segment, a bare slash, or a non-printing character inside
+// the key.
+func TestUsableTag(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		tag  string
+		want bool
+	}{
+		// kept
+		{" go ", true},
+		// a trailing tab is trimmed by TagKey, so the key is "go" and the tag is
+		// kept; an interior tab is refused (the "a\tb" row below).
+		{"go\t", true},
+		{".net", true},
+		{"c++", true},
+		{"ci/cd", true},
+		{"%2F", true},
+		{"...", true},
+		{"a b", true},
+		{"日本語", true},
+		{"привет", true},
+		// refused
+		{"", false},
+		{"   ", false},
+		{".", false},
+		{"..", false},
+		{"/", false},
+		{"a\tb", false},
+		{"a\x1bb", false},
+		{"a\u200bb", false},
+		{"\u00a0", false},
+	}
+	for _, tc := range tests {
+		t.Run(fmt.Sprintf("%q", tc.tag), func(t *testing.T) {
+			t.Parallel()
+			if got := urlpath.UsableTag(tc.tag); got != tc.want {
+				t.Errorf("UsableTag(%q) = %v, want %v", tc.tag, got, tc.want)
 			}
 		})
 	}

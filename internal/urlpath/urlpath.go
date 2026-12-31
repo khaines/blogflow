@@ -13,6 +13,7 @@ package urlpath
 import (
 	"net/url"
 	"strings"
+	"unicode"
 )
 
 // Post returns the URL path of a post: /posts/ plus the slug, encoded as one
@@ -42,6 +43,29 @@ func TagKey(tag string) string {
 // Tag returns the URL path of a tag page: /tags/ plus the encoded key.
 func Tag(tag string) string {
 	return "/tags/" + url.PathEscape(TagKey(tag))
+}
+
+// UsableTag reports whether a tag can have a working link, so the content scanner keeps it. A tag is kept only
+// when its key (TagKey: trimmed and lowercased) is a single path segment a browser can build a request for and
+// the router serves: not empty (an empty key has no tag page), not "." or ".." (a URL parser removes a dot
+// segment before it builds the request), not "/" (the router's single-segment wildcard does not match a
+// segment that decodes to exactly a slash), and every character printable: a control or other non-printing
+// character (tab, escape, zero-width space) has no place in a URL a reader, a proxy or a log can carry safely.
+//
+// A key that holds a slash among other characters ("ci/cd") is fine: the link carries it as %2F and the router
+// decodes it back. Kept: " go " (-> go), ".net", "c++", "ci/cd", CJK and Cyrillic tags, "%2F" as literal text.
+// Refused: ".", "..", "/", "   ", and a tag whose key holds a tab, an escape or a zero-width space (whitespace at either end is trimmed first, so "go\t" is kept as "go").
+func UsableTag(tag string) bool {
+	key := TagKey(tag)
+	if key == "" || key == "." || key == ".." || key == "/" {
+		return false
+	}
+	for _, r := range key {
+		if !unicode.IsPrint(r) {
+			return false
+		}
+	}
+	return true
 }
 
 // Base returns baseURL without its trailing slashes, so that appending a path
