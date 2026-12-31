@@ -34,11 +34,13 @@ import (
 // "accept", "banner", "channel", "exec-request", "exec-reply", "refuse" (exec
 // refused) or "serve" (git upload-pack of repo).
 type fakeSSH struct {
-	addr    string
-	key     ssh.PublicKey
-	reached atomic.Bool   // the stage was reached
-	auths   atomic.Int64  // authentication attempts
-	closed  chan struct{} // the client closed a connection
+	addr          string
+	key           ssh.PublicKey
+	reached       atomic.Bool   // the stage was reached
+	auths         atomic.Int64  // authentication attempts
+	closed        chan struct{} // the client closed a connection
+	done          chan struct{} // closed when the accept loop returns
+	lastAcceptErr atomic.Value  // last transient Accept error (string), for the guard text (#544)
 }
 
 func newSigner(t *testing.T) ssh.Signer {
@@ -56,18 +58,25 @@ func newSigner(t *testing.T) ssh.Signer {
 
 func startFakeSSH(t *testing.T, stage, repo string) *fakeSSH {
 	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return startFakeSSHOn(t, l, stage, repo)
+}
+
+// startFakeSSHOn runs the fake SSH server on l, split out so a test can supply its own listener (#544).
+func startFakeSSHOn(t *testing.T, l net.Listener, stage, repo string) *fakeSSH {
+	t.Helper()
 	signer := newSigner(t)
-	f := &fakeSSH{key: signer.PublicKey(), closed: make(chan struct{}, 8)}
+	f := &fakeSSH{key: signer.PublicKey(), closed: make(chan struct{}, 8), done: make(chan struct{})}
+	f.lastAcceptErr.Store("")
 	cfg := &ssh.ServerConfig{PublicKeyCallback: func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) {
 		f.auths.Add(1)
 		return nil, nil
 	}}
 	cfg.AddHostKey(signer)
 
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
 	f.addr = l.Addr().String()
 	var mu sync.Mutex
 	var conns []net.Conn
@@ -80,18 +89,39 @@ func startFakeSSH(t *testing.T, stage, repo string) *fakeSSH {
 		}
 	})
 	go func() {
-		for {
-			c, err := l.Accept()
-			if err != nil {
-				return
-			}
-			mu.Lock()
-			conns = append(conns, c)
-			mu.Unlock()
-			go f.serve(c, cfg, stage, repo)
-		}
+		defer close(f.done)
+		acceptConns(l,
+			func(c net.Conn) {
+				mu.Lock()
+				conns = append(conns, c)
+				mu.Unlock()
+				go f.serve(c, cfg, stage, repo)
+			},
+			func(err error) { f.lastAcceptErr.Store(err.Error()) },
+		)
 	}()
 	return f
+}
+
+// acceptConns accepts from l until the listener closes, calling onConn per
+// connection; any non-net.ErrClosed error is retried with a small backoff rather
+// than ending the loop (#544). Test-only: every listener is closed in t.Cleanup.
+func acceptConns(l net.Listener, onConn func(net.Conn), onErr func(error)) {
+	var backoff time.Duration
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			onErr(err)
+			backoff = min(max(backoff*2, time.Millisecond), 20*time.Millisecond)
+			time.Sleep(backoff)
+			continue
+		}
+		backoff = 0
+		onConn(c)
+	}
 }
 
 func (f *fakeSSH) serve(c net.Conn, cfg *ssh.ServerConfig, stage, repo string) {
@@ -219,6 +249,7 @@ func TestCloneOrPull_StalledServerEndsAtTheLimit(t *testing.T) {
 				var p *Puller
 				var closed chan struct{}
 				reached := func() bool { return true }
+				acceptErr := func() string { return "" }
 				if stage == "http" {
 					closed = make(chan struct{}, 8)
 					srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
@@ -231,6 +262,7 @@ func TestCloneOrPull_StalledServerEndsAtTheLimit(t *testing.T) {
 				} else {
 					f := startFakeSSH(t, stage, "")
 					url, closed, reached = "ssh://git@"+f.addr+"/x.git", f.closed, f.reached.Load
+					acceptErr = func() string { s, _ := f.lastAcceptErr.Load().(string); return s }
 					p = anyHostKey(sshPuller(t))
 				}
 				dest := filepath.Join(t.TempDir(), "content")
@@ -249,7 +281,7 @@ func TestCloneOrPull_StalledServerEndsAtTheLimit(t *testing.T) {
 					t.Errorf("want the checkout kept, got: %v", err)
 				}
 				if !reached() {
-					t.Errorf("the server never reached the stage %q", stage)
+					t.Errorf("the server never reached the stage %q (accept loop: %v)", stage, acceptErr())
 				}
 				waitClosed(t, closed)
 			})
@@ -270,6 +302,53 @@ func TestCloneOrPull_RefusedExecClosesTheConnection(t *testing.T) {
 		t.Fatalf("want the refusal, got: %v", err)
 	}
 	waitClosed(t, f.closed) // the caller's context still lives
+}
+
+// flakyListener fails its first Accept calls with a transient error, then delegates (#544).
+type flakyListener struct {
+	net.Listener
+	fail int
+}
+
+func (l *flakyListener) Accept() (net.Conn, error) {
+	if l.fail > 0 {
+		l.fail--
+		return nil, errors.New("transient accept error")
+	}
+	return l.Listener.Accept()
+}
+
+// TestFakeSSH_AcceptSurvivesATransientError: the accept loop must retry transient
+// Accept errors and still serve, not give up (#544).
+func TestFakeSSH_AcceptSurvivesATransientError(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := startFakeSSHOn(t, &flakyListener{Listener: l, fail: 2}, "accept", "")
+
+	client, err := net.Dial("tcp", f.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !f.reached.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("the accept loop gave up on the transient errors")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_ = client.Close()
+	waitClosed(t, f.closed)
+	if got, _ := f.lastAcceptErr.Load().(string); got != "transient accept error" {
+		t.Fatalf("lastAcceptErr = %q, want the synthetic error %q", got, "transient accept error")
+	}
+	_ = l.Close()
+	select {
+	case <-f.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the accept loop did not end when the listener closed")
+	}
 }
 
 func TestCloneOrPull_SSHHostKey(t *testing.T) {
@@ -635,16 +714,10 @@ func TestCloneOrPull_SSHUsesAllProxy(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = l.Close() })
 	var reached atomic.Int64
-	go func() {
-		for {
-			c, err := l.Accept()
-			if err != nil {
-				return
-			}
-			reached.Add(1)
-			defer func() { _ = c.Close() }() // silent until the test ends
-		}
-	}()
+	go acceptConns(l, func(c net.Conn) {
+		reached.Add(1) // silent: drain the request, close when the peer goes away
+		go func() { _, _ = io.Copy(io.Discard, c); _ = c.Close() }()
+	}, func(error) {})
 
 	cmd := exec.Command(os.Args[0], "-test.run=^TestCloneOrPull_SSHUsesAllProxy$") //nolint:gosec // G204: this test binary
 	proxyURL := "socks5://" + l.Addr().String()
