@@ -15,14 +15,16 @@ import (
 
 // The bound on the error text a redactedError prints (#521).
 //
-// maxErrorTextBytes is the length at which a message is cut: at or below it
-// the text is what it would be without the bound, byte for byte. Above it the
-// printable filter runs first (the webhook echo's filter, so control
-// characters, bidi overrides and invalid UTF-8 cannot reach a log line) and
-// the message keeps its first maxErrorTextHead bytes and its last
-// maxErrorTextTail bytes, with the omission marker between them. The cut runs
-// after the redaction, never before: a cut taken first could remove the "@" of
-// a credential or the closing quote of a formatted URL and expose what the
+// The printable filter (the webhook echo's filter, so control characters,
+// bidi overrides and invalid UTF-8 cannot reach a log line) runs at every
+// length, before the bound. maxErrorTextBytes is the length at which a
+// message is cut: at or below it the text is not cut, and printable-only
+// text at or below the limit is returned unchanged, the filter being the
+// identity on printable text. Above it the message keeps its first
+// maxErrorTextHead bytes and its last maxErrorTextTail bytes, with the
+// omission marker between them. The cut runs after the redaction and the
+// filter, never before: a cut taken first could remove the "@" of a
+// credential or the closing quote of a formatted URL and expose what the
 // redaction would have removed.
 //
 // Why both ends. go-git's NewErr (transport/http/common.go) formats a failed
@@ -45,7 +47,7 @@ const (
 
 // omissionMarker is the confirmed marker contract: exactly "…[N bytes
 // omitted]…" ("…[1 byte omitted]…" for one byte), N the count of bytes
-// omitted from the redacted text in decimal. It is plain fixed text, appears
+// omitted from the filtered text in decimal. It is plain fixed text, appears
 // once between the kept head and the kept tail, and is never itself cut.
 func omissionMarker(omitted int) string {
 	if omitted == 1 {
@@ -56,16 +58,17 @@ func omissionMarker(omitted int) string {
 
 // boundedErrorText bounds an ALREADY-redacted error message: see the constants
 // above. It does not redact; the caller passes redactCredentials output. The
-// cut lands on a UTF-8 rune boundary at both ends, so the result is valid
-// UTF-8, and the omitted count plus the kept bytes equals the input length.
+// printable filter runs at every length, before the bound; the cut lands on a
+// UTF-8 rune boundary at both ends, so the result is valid UTF-8, and the
+// omitted count plus the kept bytes equals the length of the FILTERED text,
+// which can be shorter than the input (a dropped control character) or
+// longer (an invalid UTF-8 byte becomes a three-byte U+FFFD).
 func boundedErrorText(s string) string {
-	// Below the limit the text is returned unchanged, control characters and
-	// invalid UTF-8 included: the printable filter runs with the cut, not here.
-	// That is the pinned "byte-for-byte today's text" contract, and the gap it
-	// leaves is tracked in #542.
-	if len(s) <= maxErrorTextBytes {
-		return s
-	}
+	// The filter runs before the length check, so a message at or below the
+	// limit is cleaned too. The check stays after the filter: filtering can
+	// grow the text — each invalid UTF-8 byte becomes a three-byte U+FFFD —
+	// so a sub-limit input can cross the limit and be cut, and a filtered
+	// text that shrank back under it is returned whole.
 	s = printableOnly(s)
 	if len(s) <= maxErrorTextBytes {
 		return s
@@ -86,10 +89,9 @@ func boundedErrorText(s string) string {
 
 // printableOnly keeps only printable runes, so control and format characters
 // (terminal escapes, bidi overrides, zero-width joiners) never reach the line
-// or the header, and an invalid UTF-8 byte becomes U+FFFD. The webhook echo
-// (truncatedEcho) runs it at every length, before its cut; the bounded error
-// text runs it for a message OVER the limit, before its cut — below the limit
-// that text is returned unchanged, the residual tracked in #542.
+// or the header, and an invalid UTF-8 byte becomes U+FFFD. Both callers run
+// it at every length, before their cut: the webhook echo (truncatedEcho) and
+// the bounded error text (boundedErrorText).
 func printableOnly(value string) string {
 	var b strings.Builder
 	b.Grow(len(value))
@@ -119,7 +121,10 @@ var ambiguousPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)(?:[^/?#\
 
 // queryPattern matches a URL's query or fragment in free text, after group 1.
 // It runs to a line break, spaces included, because a server can redirect to
-// anything. A raw '"' does not end the match (#521): a quote typed into an
+// anything — true for the raw-input callers, panicText and panicStackText,
+// which redact unfiltered text. For redactedError text the filter has removed
+// the line breaks first, so the match runs to the end of the message. A raw '"'
+// does not end the match (#521): a quote typed into an
 // unquoted URL must not end the redaction and leave the text after it in the
 // clear; the cost is that the text after the closing quote of a %q-formatted
 // URL is swallowed to the end of the line as well. An escaped \" (the %q form
@@ -137,12 +142,21 @@ func redactCredentials(s string) string {
 // and stays bounded, while errors.Is / errors.As still see the original chain.
 type redactedError struct{ err error }
 
-// Error returns the redacted, bounded text. The bound runs after the
-// redaction, never before (see boundedErrorText), and Unwrap is untouched, so
-// the sentinel chain (transport.ErrAuthenticationRequired, errCheckoutKept,
-// …) still works through it. The text is not memoised: Error may be called
-// from more than one goroutine.
-func (e *redactedError) Error() string { return boundedErrorText(redactCredentials(e.err.Error())) }
+// Error returns the redacted, bounded text, in the order filter → redact →
+// bound/cut, and the order is load-bearing: a control character inside a URL
+// — a NUL in the scheme delimiter, a newline inside the userinfo — hides the
+// URL from the three redaction patterns, which then do not match, and the
+// filter would reassemble the credential into one contiguous string with no
+// redaction over it; the filter runs first, so the patterns see the URL. With
+// the line breaks gone, a query match runs to the END OF THE MESSAGE: a query
+// URL early in a multi-line error swallows the lines after it — fail-closed
+// over-redaction, accepted knowingly. The filter inside boundedErrorText is
+// then the identity on this text. Unwrap is untouched, so the sentinel chain
+// (transport.ErrAuthenticationRequired, errCheckoutKept, …) still works
+// through it. The text is not memoised: Error may run concurrently.
+func (e *redactedError) Error() string {
+	return boundedErrorText(redactCredentials(printableOnly(e.err.Error())))
+}
 func (e *redactedError) Unwrap() error { return e.err }
 
 // redactError returns err wrapped so its message has passed redactCredentials
