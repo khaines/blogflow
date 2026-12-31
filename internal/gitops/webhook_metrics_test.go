@@ -294,3 +294,61 @@ func TestWebhookHandler_InlineReloadMovesFreshnessGauge(t *testing.T) {
 		t.Errorf("the freshness gauge moved from %v to %v on a failed inline reload", after, got)
 	}
 }
+
+// captureHandler calls seen with every record. The package's lineHandler
+// filters on the outcome attribute, which the lines the two sync-metric
+// order tests capture do not carry, so they filter on the message.
+type captureHandler struct {
+	slog.Handler
+	seen func(slog.Record)
+}
+
+func (h captureHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h captureHandler) Handle(_ context.Context, r slog.Record) error {
+	h.seen(r)
+	return nil
+}
+
+// TestWebhookHandler_InlineSuccessRecordsGaugeBeforeTheLine pins the
+// record-before-log position of the inline no-puller path: the freshness
+// gauge is recorded before the "webhook delivery accepted" line, the same
+// rule the sync worker's successes follow. Moving the record after the line
+// must fail this test. Not parallel: the gauge is global.
+func TestWebhookHandler_InlineSuccessRecordsGaugeBeforeTheLine(t *testing.T) {
+	const secret = "test-secret-min-32-bytes-long!!!!"
+	body := []byte(`{"ref":"refs/heads/main"}`)
+
+	lines := 0
+	gaugeAtLine := 0.0
+	logger := slog.New(captureHandler{seen: func(r slog.Record) {
+		if r.Message != "webhook delivery accepted" {
+			return
+		}
+		lines++
+		gaugeAtLine = gaugeValue(t, "webhook")
+	}})
+
+	ws, err := NewWebhookStrategy(config.WebhookConfig{Path: "/hook", Secret: secret},
+		func() error { return nil }, logger, fixedIP("192.0.2.91"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/hook", bytes.NewReader(body))
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+
+	before := gaugeValue(t, "webhook")
+	rec := httptest.NewRecorder()
+	ws.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	if lines != 1 {
+		t.Fatalf("captured %d %q lines, want 1", lines, "webhook delivery accepted")
+	}
+	if !(gaugeAtLine > before) {
+		t.Errorf("the freshness gauge is %v at the line, want more than %v: the record must happen before the line", gaugeAtLine, before)
+	}
+}
