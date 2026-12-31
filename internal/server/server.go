@@ -561,11 +561,11 @@ func (s *Server) recoveryMiddleware(next http.Handler) http.Handler {
 				if len(panicStr) > 256 {
 					panicStr = panicStr[:256] + "...[truncated]"
 				}
-				s.logger.Error("panic recovered",
+				s.logger.ErrorContext(r.Context(), "panic recovered",
 					"panic_type", fmt.Sprintf("%T", rec),
 					"panic", panicStr,
 					"method", logMethod(r.Method),
-					"path", r.URL.Path,
+					"path", r.URL.EscapedPath(),
 					"stack", string(debug.Stack()),
 				)
 				if rw, ok := w.(*responseWriter); ok && rw.headerWritten {

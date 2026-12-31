@@ -208,7 +208,7 @@ func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
 				return
 			}
 			webhookRequestsTotal.WithLabelValues(outcome).Inc()
-			w.logger.Warn(msg, append([]any{"ip", ip}, logArgs...)...)
+			w.logger.WarnContext(r.Context(), msg, append([]any{"ip", ip}, logArgs...)...)
 			http.Error(rw, msg, status)
 		}
 
@@ -219,7 +219,7 @@ func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
 				return
 			}
 
-			w.logger.Warn(msg, logArgs...)
+			w.logger.WarnContext(r.Context(), msg, logArgs...)
 		}
 
 		// Validate IP against allowlist before reading anything else. The
@@ -303,7 +303,7 @@ func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
 			if payload.Ref != expectedRef {
 				webhookRequestsTotal.WithLabelValues(outcomeBranchSkipped).Inc()
 				ref := truncatedEcho(payload.Ref)
-				w.logger.Debug("ignoring push to non-matching branch",
+				w.logger.DebugContext(r.Context(), "ignoring push to non-matching branch",
 					"ref", ref, "filter", w.config.BranchFilter)
 				rw.Header().Set("X-Blogflow-Branch-Skipped", ref)
 				rw.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -330,7 +330,7 @@ func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
 			w.enqueuePull()
 
 			webhookRequestsTotal.WithLabelValues(outcomeOK).Inc()
-			w.logger.Info("webhook delivery accepted",
+			w.logger.InfoContext(r.Context(), "webhook delivery accepted",
 				"delivery_id", truncatedEcho(r.Header.Get("X-GitHub-Delivery")),
 			)
 			rw.WriteHeader(http.StatusOK)
@@ -342,7 +342,7 @@ func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
 		// Trigger content reload.
 		if err := w.reloader(); err != nil {
 			webhookRequestsTotal.WithLabelValues(outcomeReloadFailed).Inc()
-			w.logger.Error("content reload failed", "error", err)
+			w.logger.ErrorContext(r.Context(), "content reload failed", "error", err)
 			http.Error(rw, "reload failed", http.StatusInternalServerError)
 
 			return
@@ -350,7 +350,7 @@ func (w *WebhookStrategy) buildHandler(limits webhookLimits) http.HandlerFunc {
 
 		RecordSyncSuccess("webhook")
 		webhookRequestsTotal.WithLabelValues(outcomeOK).Inc()
-		w.logger.Info("webhook delivery accepted",
+		w.logger.InfoContext(r.Context(), "webhook delivery accepted",
 			"delivery_id", truncatedEcho(r.Header.Get("X-GitHub-Delivery")),
 		)
 		rw.WriteHeader(http.StatusOK)

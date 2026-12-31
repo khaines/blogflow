@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/xml"
 	"log/slog"
 	"net/http"
@@ -43,7 +44,7 @@ func NewSitemapHandler(deps *Deps) *SitemapHandler {
 }
 
 func (h *SitemapHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	doc, err := h.cache.get(h.deps.loadSiteState, buildSitemap)
+	doc, err := h.cache.get(r.Context(), h.deps.loadSiteState, buildSitemap)
 	if err != nil {
 		slog.ErrorContext(r.Context(), "XML encode failed", "error", err)
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
@@ -52,7 +53,7 @@ func (h *SitemapHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	writeCachedXML(w, r, doc)
 }
 
-func buildSitemap(st siteState) ([]byte, string, error) {
+func buildSitemap(ctx context.Context, st siteState) ([]byte, string, error) {
 	const contentType = "application/xml; charset=utf-8"
 
 	var idx *content.Index
@@ -97,7 +98,7 @@ func buildSitemap(st siteState) ([]byte, string, error) {
 
 	const maxURLs = 50_000
 	if len(urls) > maxURLs {
-		slog.Warn("sitemap truncated", "total", len(urls), "max", maxURLs)
+		slog.WarnContext(ctx, "sitemap truncated", "total", len(urls), "max", maxURLs)
 		urls = urls[:maxURLs]
 	}
 

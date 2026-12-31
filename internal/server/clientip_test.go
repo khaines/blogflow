@@ -315,8 +315,11 @@ func TestClientIP_TrustedProxy_XRealIPIgnoredWhenXFFPresent(t *testing.T) {
 	req.Header.Set("X-Forwarded-For", "10.0.0.2")
 	req.Header.Set("X-Real-IP", "6.6.6.6")
 
-	if got := resolver.ClientIP(req); got == "6.6.6.6" {
-		t.Errorf("ClientIP = %q; client-supplied X-Real-IP must not override XFF", got)
+	// Compare against the address the resolver must return, not merely against
+	// the X-Real-IP value: a resolver that answered with the peer address, or
+	// with anything else but the XFF peer, would pass a != check.
+	if got := resolver.ClientIP(req); got != "10.0.0.2" {
+		t.Errorf("ClientIP = %q, want 10.0.0.2: the XFF peer wins and the client-supplied X-Real-IP must not override it", got)
 	}
 }
 

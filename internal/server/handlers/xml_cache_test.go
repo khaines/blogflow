@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"errors"
 	"runtime"
 	"strings"
@@ -26,7 +27,7 @@ func testState(contentGen, cfgGen uint64) siteState {
 // builderOf returns a builder that records the generations it was called with
 // and produces a body that names them.
 func builderOf(calls *[]xmlKey) xmlBuilder {
-	return func(st siteState) ([]byte, string, error) {
+	return func(_ context.Context, st siteState) ([]byte, string, error) {
 		if calls != nil {
 			*calls = append(*calls, st.key)
 		}
@@ -74,11 +75,11 @@ func TestXMLCache_ReusesWithinGeneration(t *testing.T) {
 	st := testState(3, 1)
 	load := func() siteState { return st }
 
-	first, err := c.get(load, build)
+	first, err := c.get(context.Background(), load, build)
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}
-	second, err := c.get(load, build)
+	second, err := c.get(context.Background(), load, build)
 	if err != nil {
 		t.Fatalf("second get: %v", err)
 	}
@@ -101,15 +102,15 @@ func TestXMLCache_InvalidatesOnEitherGeneration(t *testing.T) {
 	st := testState(3, 1)
 	load := func() siteState { return st }
 
-	if _, err := c.get(load, build); err != nil {
+	if _, err := c.get(context.Background(), load, build); err != nil {
 		t.Fatalf("get: %v", err)
 	}
 	st = testState(4, 1) // content reload
-	if _, err := c.get(load, build); err != nil {
+	if _, err := c.get(context.Background(), load, build); err != nil {
 		t.Fatalf("get after a content reload: %v", err)
 	}
 	st = testState(4, 2) // config reload
-	if _, err := c.get(load, build); err != nil {
+	if _, err := c.get(context.Background(), load, build); err != nil {
 		t.Fatalf("get after a config reload: %v", err)
 	}
 	if len(calls) != 3 {
@@ -124,7 +125,7 @@ func TestXMLCache_ConcurrentMissesBuildOnce(t *testing.T) {
 
 	var c xmlCache
 	var builds atomic.Int64
-	build := func(siteState) ([]byte, string, error) {
+	build := func(context.Context, siteState) ([]byte, string, error) {
 		builds.Add(1)
 		time.Sleep(5 * time.Millisecond)
 		return []byte("<doc>slow</doc>"), "application/xml", nil
@@ -139,7 +140,7 @@ func TestXMLCache_ConcurrentMissesBuildOnce(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			doc, err := c.get(load, build)
+			doc, err := c.get(context.Background(), load, build)
 			if err != nil {
 				t.Errorf("get: %v", err)
 				return
@@ -173,7 +174,7 @@ func TestXMLCache_StateIsReadUnderTheLock(t *testing.T) {
 	// Seed the cache with an older state, so the next request takes the miss
 	// path.
 	seeded := testState(4, 0)
-	if _, err := c.get(func() siteState { return seeded }, build); err != nil {
+	if _, err := c.get(context.Background(), func() siteState { return seeded }, build); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 
@@ -195,12 +196,12 @@ func TestXMLCache_StateIsReadUnderTheLock(t *testing.T) {
 		}
 		return testState(6, 0)
 	}
-	slowBuild := func(st siteState) ([]byte, string, error) {
+	slowBuild := func(_ context.Context, st siteState) ([]byte, string, error) {
 		builtWith.Store(st.key.content)
 		return []byte("body"), "application/xml", nil
 	}
 
-	if _, err := c.get(load, slowBuild); err != nil {
+	if _, err := c.get(context.Background(), load, slowBuild); err != nil {
 		t.Fatalf("get: %v", err)
 	}
 	if got := loads.Load(); got != 2 {
@@ -226,17 +227,17 @@ func TestXMLCache_StoresRegardlessOfKeyOrder(t *testing.T) {
 	var calls []xmlKey
 	build := builderOf(&calls)
 
-	if _, err := c.get(func() siteState { return testState(6, 0) }, build); err != nil {
+	if _, err := c.get(context.Background(), func() siteState { return testState(6, 0) }, build); err != nil {
 		t.Fatalf("get 6: %v", err)
 	}
-	doc5, err := c.get(func() siteState { return testState(5, 0) }, build)
+	doc5, err := c.get(context.Background(), func() siteState { return testState(5, 0) }, build)
 	if err != nil {
 		t.Fatalf("get 5: %v", err)
 	}
 	if string(doc5.body) != "body-5-0" {
 		t.Fatalf("the request for 5 got %q", doc5.body)
 	}
-	if _, err := c.get(func() siteState { return testState(5, 0) }, build); err != nil {
+	if _, err := c.get(context.Background(), func() siteState { return testState(5, 0) }, build); err != nil {
 		t.Fatalf("second get 5: %v", err)
 	}
 	if len(calls) != 2 {
@@ -253,13 +254,13 @@ func TestXMLCache_FailedBuildIsRetried(t *testing.T) {
 
 	var c xmlCache
 	builds := 0
-	build := func(siteState) ([]byte, string, error) {
+	build := func(context.Context, siteState) ([]byte, string, error) {
 		builds++
 		return nil, "", errors.New("encode failed")
 	}
 	st := testState(7, 0)
 	for i := 0; i < 3; i++ {
-		if _, err := c.get(func() siteState { return st }, build); err == nil {
+		if _, err := c.get(context.Background(), func() siteState { return st }, build); err == nil {
 			t.Fatal("want an error")
 		}
 	}
@@ -281,7 +282,7 @@ func TestXMLCache_BuildPanicReleasesTheLock(t *testing.T) {
 	st := testState(1, 0)
 	func() {
 		defer func() { _ = recover() }()
-		_, _ = c.get(func() siteState { return st }, func(siteState) ([]byte, string, error) {
+		_, _ = c.get(context.Background(), func() siteState { return st }, func(context.Context, siteState) ([]byte, string, error) {
 			panic("boom in build")
 		})
 	}()
@@ -289,7 +290,7 @@ func TestXMLCache_BuildPanicReleasesTheLock(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if _, err := c.get(func() siteState { return st }, builderOf(nil)); err != nil {
+		if _, err := c.get(context.Background(), func() siteState { return st }, builderOf(nil)); err != nil {
 			t.Errorf("get after panic: %v", err)
 		}
 	}()

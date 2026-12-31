@@ -17,6 +17,10 @@ import (
 	"time"
 
 	"github.com/khaines/blogflow/internal/config"
+	blogotel "github.com/khaines/blogflow/internal/otel"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 func defaultTestConfig() *config.Config {
@@ -608,6 +612,76 @@ func TestRecoveryMiddleware(t *testing.T) {
 
 	if rec.Code != http.StatusInternalServerError {
 		t.Errorf("status = %d, want %d", rec.Code, http.StatusInternalServerError)
+	}
+}
+
+// TestRecoveryMiddleware_PanicLineMatchesAccessLine pins the correlation the
+// guide promises for the panic line: it carries the request's escaped path and,
+// with tracing on, the same trace ID as the request line of the same request.
+// The panic line reads the otelhttp span's context instead of logging without
+// one.
+func TestRecoveryMiddleware_PanicLineMatchesAccessLine(t *testing.T) {
+	exp := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+	prevTP := otel.GetTracerProvider()
+	prevProp := otel.GetTextMapPropagator()
+	otel.SetTracerProvider(tp)
+	otel.SetTextMapPropagator(blogotel.Propagator())
+	t.Cleanup(func() {
+		otel.SetTracerProvider(prevTP)
+		otel.SetTextMapPropagator(prevProp)
+		_ = tp.Shutdown(context.Background())
+	})
+
+	var buf bytes.Buffer
+	cfg := defaultTestConfig()
+	// The production logger wraps the text handler, which is what puts the
+	// span's IDs on the line (cmd/blogflow).
+	s := New(cfg, slog.New(blogotel.TraceHandler(slog.NewTextHandler(&buf, nil))))
+	panicOpts := testRouteOptions()
+	panicOpts.PostHandler = func(w http.ResponseWriter, r *http.Request) {
+		panic("test panic")
+	}
+	s.RegisterRoutes(panicOpts)
+
+	req := httptest.NewRequest(http.MethodGet, "/posts/x%3Fy", nil)
+	rec := httptest.NewRecorder()
+	s.httpServer.Handler.ServeHTTP(rec, req)
+
+	span := serverSpan(t, exp)
+	traceID := span.SpanContext.TraceID().String()
+	if traceID == "" {
+		t.Fatal("no trace ID on the server span")
+	}
+
+	var requestLine, panicLine string
+	for _, line := range strings.Split(buf.String(), "\n") {
+		switch {
+		case strings.Contains(line, "msg=request"):
+			requestLine = line
+		case strings.Contains(line, `msg="panic recovered"`):
+			panicLine = line
+		}
+	}
+	if requestLine == "" || panicLine == "" {
+		t.Fatalf("no request or panic line in the log:\n%s", buf.String())
+	}
+	// The panic line holds the same escaped path as the request line, never
+	// the decoded one.
+	if !strings.Contains(panicLine, "path=/posts/x%3Fy") {
+		t.Errorf("panic line has no path=/posts/x%%3Fy:\n%s", panicLine)
+	}
+	if strings.Contains(panicLine, "path=/posts/x?y") {
+		t.Errorf("panic line logged the decoded path:\n%s", panicLine)
+	}
+	if !strings.Contains(requestLine, "path=/posts/x%3Fy") {
+		t.Errorf("request line has no path=/posts/x%%3Fy:\n%s", requestLine)
+	}
+	// Both lines carry the request's trace ID.
+	for name, line := range map[string]string{"panic": panicLine, "request": requestLine} {
+		if !strings.Contains(line, "trace_id="+traceID) {
+			t.Errorf("%s line has no trace_id=%s:\n%s", name, traceID, line)
+		}
 	}
 }
 

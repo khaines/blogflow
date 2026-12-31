@@ -290,7 +290,7 @@ func HomeHandler(deps *Deps) http.HandlerFunc {
 		idx := deps.LoadIndex()
 		page, ok := idx.PageBySlug[slug]
 		if !ok {
-			slog.Warn("homepage page not found, falling back to post list",
+			slog.WarnContext(r.Context(), "homepage page not found, falling back to post list",
 				"slug", slug, "homepage", hp)
 			listFallback(w, r)
 			return
@@ -322,7 +322,7 @@ func serveStaticHome(w http.ResponseWriter, r *http.Request, deps *Deps, key xml
 
 	filePath := strings.TrimPrefix(hp, "static:")
 	if deps.Overlay == nil {
-		slog.Warn("static homepage: overlay FS not configured, falling back to post list",
+		slog.WarnContext(r.Context(), "static homepage: overlay FS not configured, falling back to post list",
 			"path", filePath, "homepage", hp)
 		fallback(w, r)
 		return
@@ -336,7 +336,7 @@ func serveStaticHome(w http.ResponseWriter, r *http.Request, deps *Deps, key xml
 			// published state (see staticHomeWarned), because every visitor to
 			// "/" would otherwise log the same line.
 			if last := deps.staticHomeWarned.Load(); (last == nil || *last != key) && deps.staticHomeWarned.CompareAndSwap(last, new(key)) {
-				slog.Warn("static homepage refused, falling back to post list",
+				slog.WarnContext(r.Context(), "static homepage refused, falling back to post list",
 					"path", filePath, "homepage", hp)
 			}
 			fallback(w, r)
@@ -344,7 +344,7 @@ func serveStaticHome(w http.ResponseWriter, r *http.Request, deps *Deps, key xml
 		}
 		// Not a refusal: the file is missing, unreadable, or the filesystem
 		// faulted. An unreadable file must not be reported as refused.
-		slog.Warn("static homepage file not found, falling back to post list",
+		slog.WarnContext(r.Context(), "static homepage file not found, falling back to post list",
 			"path", filePath, "homepage", hp, "error", err)
 		fallback(w, r)
 		return
@@ -674,10 +674,10 @@ func renderTemplate(w http.ResponseWriter, r *http.Request, deps *Deps, name str
 	var buf bytes.Buffer
 	if err := engine.Render(r.Context(), &buf, name, data); err != nil {
 		if r.Context().Err() != nil {
-			slog.Debug("render aborted: client disconnected", "template", name, "error", err)
+			slog.DebugContext(r.Context(), "render aborted: client disconnected", "template", name, "error", err)
 			return
 		}
-		slog.Error("template render failed", "template", name, "error", err)
+		slog.ErrorContext(r.Context(), "template render failed", "template", name, "error", err)
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}

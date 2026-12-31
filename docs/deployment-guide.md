@@ -2669,8 +2669,18 @@ seconds.
 
 When tracing is on, the access log line of each request (`msg=request`) has `trace_id` and
 `span_id`. Use them to open the request's trace in your backend. If you sample traces, many of
-these IDs have no stored trace. Other log lines may not have them. For what this links together
-about a visitor, see [Visitor data in logs and traces](#visitor-data-in-logs-and-traces).
+these IDs have no stored trace.
+
+The other lines written for that request — the search, sitemap and feed lines, `panic recovered`, and the
+webhook's lines — carry the request's `trace_id`, and the `span_id` of the span they are logged under: the
+`request` line's span, except for `search index unavailable`, which logs under the `search.Query` child span (the
+same `trace_id`, a different `span_id`). Two lines carry neither: `inbound correlation headers removed` and
+`failed to generate request ID`, which are written before tracing starts. Startup, content-scan, config-reload and
+sync lines carry neither, also when a webhook delivery starts a scan inline (no puller configured). A `sitemap
+truncated` or feed line written while the cache is built carries the `trace_id` of the request that built it. With
+tracing off, no line has these fields.
+
+For what this links together about a visitor, see [Visitor data in logs and traces](#visitor-data-in-logs-and-traces).
 
 ```
 level=INFO msg=request method=GET path=/ status=200 … request_id=e75a8fa6-… trace_id=fac52039… span_id=a19092fe…
