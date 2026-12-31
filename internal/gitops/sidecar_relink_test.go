@@ -833,3 +833,53 @@ func TestSidecarStep_NoRevisionWithoutAPublish(t *testing.T) {
 		t.Fatalf("a failed reload named a revision: %s", buf.String())
 	}
 }
+
+// TestSidecarStep_ContentUpdatedLineEndsInRevision pins the ordered attribute
+// contract of the sidecar "content updated" line: revisionAttrs puts revision
+// last. Both sidecar lines share revisionAttrs, so this single pin is
+// deliberate; a reorder must fail it. The message match is exact — the
+// "working again, content updated" line contains this message as a substring
+// and must not satisfy it. Not parallel: the gauge is global.
+func TestSidecarStep_ContentUpdatedLineEndsInRevision(t *testing.T) {
+	captured := 0
+	var keys []string
+	var revision string
+	logger := slog.New(captureHandler{seen: func(r slog.Record) {
+		if r.Message != "sidecar sync: content updated" {
+			return
+		}
+		captured++
+		keys = nil
+		revision = ""
+		r.Attrs(func(a slog.Attr) bool {
+			keys = append(keys, a.Key)
+			if a.Key == "revision" {
+				revision = a.Value.String()
+			}
+			return true
+		})
+	}})
+
+	reloads := &reloadCounter{}
+	stub := &relinkStub{dir: "/data/content/.worktrees/" + sidecarCommitA}
+	s := NewSidecarStrategy(reloads.reload, logger)
+	s.SetDir("/data/content/current")
+	s.SetRelinker(stub.relinker, sidecarCommitA)
+	stub.set("/data/content/.worktrees/"+sidecarCommitB, true, nil)
+
+	s.step(time.Now(), false)
+
+	if captured != 1 {
+		t.Fatalf("captured %d %q lines, want 1", captured, "sidecar sync: content updated")
+	}
+	if revision != sidecarCommitB {
+		t.Errorf("revision = %q, want %q", revision, sidecarCommitB)
+	}
+	last := ""
+	if len(keys) > 0 {
+		last = keys[len(keys)-1]
+	}
+	if last != "revision" {
+		t.Errorf("the last attribute is %q on keys %v, want revision last", last, keys)
+	}
+}
