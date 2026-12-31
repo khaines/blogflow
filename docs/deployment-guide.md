@@ -3798,10 +3798,11 @@ the old one can still be in stored logs, traces and backups, and in
 host name or the path of the URL, and logs it.
 
 With `BLOGFLOW_GIT_SSH_KEY`, BlogFlow logs in as the user name in the repository
-URL, and as `git` when the URL has none. In a `user@host:path` or `ssh://` URL,
-that is the part before the `@`. In `user@host:path`, BlogFlow logs the user
-name only if it is `git`, and shows any other as `[REDACTED]`; in an `ssh://`
-URL it removes the user name from the URL it logs. If you typed a token as the
+URL, and as `git` when the URL has none. In a `user@host:path` URL, that is the
+part before the `@`. In an `ssh://` URL, it is the name before the `@`, without
+a password after a `:`, and with percent escapes decoded:
+`ssh://deploy:pw@host/repo.git` logs in as `deploy`, and
+`ssh://deploy%40corp@host/repo.git` as `deploy@corp`. In `user@host:path`, BlogFlow logs the user name only if it is `git`, and shows any other as `[REDACTED]`: `deploy@github.com:org/repo.git` is shown as `[REDACTED]@github.com:org/repo.git`. A `user@host:path` URL that has a password, or a character that form does not allow, such as `%` or `+` in the user name, is shown as `[unparseable URL redacted]`. In an `ssh://` URL, BlogFlow removes the user name from the URL it logs. If you typed a token as the
 user name, write `git` instead and replace the token: BlogFlow now sends that
 name to the server, and v0.6.0 and older write it to the log and to trace
 spans for a `user@host:path` URL. If you keep the content volume, the old name

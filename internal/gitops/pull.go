@@ -281,10 +281,10 @@ func (p *Puller) CloneOrPull(ctx context.Context, repoURL, branch, destPath stri
 			if !errors.Is(pullErr, errAfterFetch) {
 				p.synced = last
 			}
-			// redactError again so the bound covers the WHOLE line: the wrapper
-			// adds the destination path around the already-bounded inner text,
-			// and the span records this error's text, not the inner one's.
-			// The re-bound bounds the whole line: the inner message can be under the cut, and the composed line can still exceed the limit.
+			// The re-bound: redactError again, because the wrapper adds the
+			// destination around the already-bounded inner text — the inner
+			// message can be under the cut while the composed line exceeds the
+			// limit — and the span records this error's text, not the inner one's.
 			keepErr := redactError(newKeepCheckoutError(destPath, pullErr))
 			span.SetAttributes(attribute.Bool("gitops.checkout_kept", true))
 			span.SetStatus(codes.Error, keepErr.Error())
@@ -803,12 +803,13 @@ func (p *Puller) resolveRemote(repoURL string) (string, transport.AuthMethod) {
 }
 
 // sshAuthFor returns the configured deploy key as the auth for repoURL, with
-// the user name the URL carries (#520): the part before the "@" of a
-// user@host:path or ssh:// URL, and "git" when the URL has none, when go-git
-// cannot parse the value, or when the endpoint is not SSH. The user name is
-// sent only to the host in the repository URL, over the SSH connection, and
-// only after the host key check passes; it is never logged (SanitizeURL is
-// unchanged) and the key is never re-read.
+// the user name the URL carries (#520): in a user@host:path URL the part
+// before the "@", in an ssh:// URL the name before the "@" without a password
+// after a ":" and with percent escapes decoded, and "git" when the URL has
+// none, when go-git cannot parse the value, or when the endpoint is not SSH.
+// The user name is sent only to the host in the repository URL, over the SSH
+// connection, and only after the host key check passes; it is never logged
+// (SanitizeURL is unchanged) and the key is never re-read.
 //
 // Each call gets its own copy of the key: the shared object built at
 // NewPuller keeps the "git" placeholder and is never mutated, so a URL
@@ -1353,12 +1354,14 @@ func (e *keepCheckoutError) Error() string {
 }
 
 // keepCheckoutDest renders the destination in the keep-checkout message. A
-// destination over keepCheckoutDestBudget is elided to its last non-empty
-// path element, and an element still over the budget is capped to it, so
-// the elided destination is at most keepCheckoutDestBudget bytes for any
-// path a filesystem can hold. Only the destination is rendered differently;
-// the rest of the message is unchanged.
+// destination over keepCheckoutDestBudget — measured after the printable
+// filter, which is the identity for ordinary paths — is elided to its last
+// non-empty path element, and an element still over the budget is capped to
+// it, so the elided destination is at most keepCheckoutDestBudget bytes for
+// any path a filesystem can hold. Only the destination is rendered
+// differently; the rest of the message is unchanged.
 func keepCheckoutDest(dest string) string {
+	dest = printableOnly(dest)
 	if len(dest) <= keepCheckoutDestBudget {
 		return dest
 	}
@@ -1529,7 +1532,11 @@ var errDownloadDeferred = errors.New("gitops: download deferred after repeated f
 // downloadDeferredError is the deferral a gated download returns. The last
 // reason is already redacted and travels as text, never as a wrapped chain: a
 // wrapped chain would let errors.Is see the old failure's sentinels through a
-// call that downloaded nothing, and a later errors.As would re-expose it.
+// call that downloaded nothing, and a later errors.As would re-expose it. The
+// reason can end with a query-redacted URL: the second redaction pass over the
+// composed text swallows the "; next attempt no earlier than <time>" tail; the
+// worker still logs the time in its separate next_attempt and retry_in_ms
+// fields.
 type downloadDeferredError struct {
 	reason  string
 	nextTry time.Time
