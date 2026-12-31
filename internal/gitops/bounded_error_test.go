@@ -167,9 +167,11 @@ func TestRedactedError_ShortAnswerControlCharsFiltered(t *testing.T) {
 	}
 }
 
-// The redaction order through the real Error() path: the printable filter runs
-// BEFORE redactCredentials, so a control character inside a URL cannot hide
-// the URL from the patterns. Whole-string equality: bare literals.
+// The redaction order through the real Error() path: the substitution step
+// (printableErrorText — the probe against the deleted form, then the filter)
+// runs BEFORE redactCredentials, so a control character or a line separator
+// inside a URL cannot hide the URL from the patterns. Whole-string equality:
+// bare literals.
 func TestRedactedError_ControlSplitURLsAreRedacted(t *testing.T) {
 	// The cut discriminator's input and exact output: a control-split
 	// credential straddling the head cut of an over-limit message —
@@ -179,13 +181,33 @@ func TestRedactedError_ControlSplitURLsAreRedacted(t *testing.T) {
 	tests := []struct{ name, in, want string }{
 		{"NUL-split scheme", "https:\x00//user:SECRET@host/r", "https://[REDACTED]@host/r"},
 		{"newline-split userinfo", "https://user:SE\nCRET@host/r", "https://[REDACTED]@host/r"},
-		// The newline is gone before the query match, which then runs to the end
-		// of the message: the split fragment is swallowed, not left.
+		// A CR, LF or CRLF becomes a space, or is dropped when the text is
+		// redacted — here the secret forces the drop — so the query match runs
+		// to the end of the message: the split fragment is swallowed, not left.
 		{"query-split swallowed whole", "Get \"https://host/r?access_token=SE\nCRET tail\": 403", "Get \"https://host/r?[REDACTED]"},
 		// The accepted over-redaction: a query URL early in a multi-line error
 		// swallows the lines after it. A restore-the-next-line edit fails here.
 		{"multi-line query swallows following lines", "fetch failed: see https://host/r?token=abc\nsecond line of the error", "fetch failed: see https://host/r?[REDACTED]"},
 		{"control-split credential over the limit", cutIn, cutWant},
+		// The Error()-path legibility transform (#543): a CR, LF or CRLF becomes
+		// a single space when the deleted form has nothing to redact.
+		{"two-line join becomes one space", "remove posts/old.md: permission denied\nread /data/content/private: permission denied", "remove posts/old.md: permission denied read /data/content/private: permission denied"},
+		{"CRLF becomes one space", "one\r\ntwo", "one two"},
+		// The fail-closed probe: the deleted form has something to redact, so
+		// the glued form wins and the credential never reaches the spaced form.
+		{"newline-split scheme returns the glued form", "https:\n//user:SECRET@host/r", "https://[REDACTED]@host/r"},
+		// Dropping the newline joins the two slashes into "://", so the
+		// deleted form carries real userinfo and the probe fires.
+		{"slash-split scheme returns the glued form", "https:/\n/user:pw@host", "https://[REDACTED]@host"},
+		// The probe's query and fragment arms: these rows kill a probe
+		// narrowed to userinfoPattern.MatchString(deleted) — under that mutant
+		// the spaced form is returned and queryPattern cannot match it, so
+		// both rows fail with the token in the clear.
+		{"scheme-split query stays redacted", "https:\n//host/r?token=SECRET", "https://host/r?[REDACTED]"},
+		{"scheme-split fragment stays redacted", "https:\n//host/r#SECRET", "https://host/r#[REDACTED]"},
+		// The spaced form can gain a match the deleted form lacks (the
+		// transform's doc states the reasoning).
+		{"trailing line break after ? is still redacted", "fetch https://h/r?\n", "fetch https://h/r?[REDACTED]"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -193,6 +215,28 @@ func TestRedactedError_ControlSplitURLsAreRedacted(t *testing.T) {
 				t.Errorf("redactError(%q).Error() = %q, want %q", tt.in, got, tt.want)
 			}
 		})
+	}
+}
+
+// The bound runs on the SPACED text, not the deleted form: a mutant that
+// bounded the deleted form would leave this message uncut (900 bytes), and
+// the omitted count is the sharpest pin — 200 line breaks cross the limit by
+// 200 bytes: 1100 raw, 900 deleted, 1100 spaced; the cut keeps 256+256 and
+// omits 588. Not a table row: a 537-byte literal would bloat it.
+func TestRedactedError_SpacedTextIsCut(t *testing.T) {
+	in := strings.Repeat("a\n", 200) + strings.Repeat("a", 700)
+	text := redactError(errors.New(in)).Error()
+	if len(text) > maxErrorTextBytes {
+		t.Fatalf("the text is %d bytes, over the limit %d", len(text), maxErrorTextBytes)
+	}
+	if n := strings.Count(text, "bytes omitted"); n != 1 {
+		t.Fatalf("the marker appears %d times, want once", n)
+	}
+	if !strings.Contains(text, omissionMarker(588)) {
+		t.Errorf("the text does not carry the omitted count 588: %d bytes", len(text))
+	}
+	if !strings.HasSuffix(text, strings.Repeat("a", 256)) {
+		t.Error("the trailing a-run is not readable")
 	}
 }
 
@@ -409,6 +453,18 @@ func TestKeepCheckoutError_LongDestinations(t *testing.T) {
 			t.Errorf("the composed text is not cut (marker count %d): %d bytes", n, len(text))
 		}
 	})
+}
+
+// The destination budget is in FILTERED bytes (#543): a destination at the
+// budget that carries an invalid byte grows past it under the printable
+// filter, so the filter runs at the top of keepCheckoutDest and the rendered
+// destination still fits the budget after the filter. Removing that line
+// fails this test: the raw destination is kept and filters to budget+2.
+func TestKeepCheckoutDest_InvalidByte(t *testing.T) {
+	dest := strings.Repeat("a", keepCheckoutDestBudget-1) + "\xff"
+	if got := printableOnly(keepCheckoutDest(dest)); len(got) > keepCheckoutDestBudget {
+		t.Errorf("the filtered destination is %d bytes, over the budget %d: %q", len(got), keepCheckoutDestBudget, got)
+	}
 }
 
 // The re-bound is load-bearing: the inner message can be up to the limit un

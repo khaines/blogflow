@@ -38,7 +38,10 @@ import (
 // deferral path stores the bounded reason and deferDownload re-wraps the
 // composed deferred text (framing of roughly 110 bytes) in redactError again,
 // so the limit must stay above N + M + len(marker) + ~250 bytes or the second
-// pass would cut the already-bounded text a second time.
+// pass would cut the already-bounded text a second time. The Error()-path
+// substitution keeps a byte per CR, LF or CRLF the old filter dropped —
+// unbounded in the number of them — so a message just under the limit can
+// cross the cut; fail-closed, consistent with #542.
 const (
 	maxErrorTextBytes = 1024 // the whole message stays at or below this
 	maxErrorTextHead  = 256  // bytes kept from the start
@@ -89,9 +92,12 @@ func boundedErrorText(s string) string {
 
 // printableOnly keeps only printable runes, so control and format characters
 // (terminal escapes, bidi overrides, zero-width joiners) never reach the line
-// or the header, and an invalid UTF-8 byte becomes U+FFFD. Both callers run
-// it at every length, before their cut: the webhook echo (truncatedEcho) and
-// the bounded error text (boundedErrorText).
+// or the header, and an invalid UTF-8 byte becomes U+FFFD. Callers: the
+// webhook echo (truncatedEcho) and the bounded error text (boundedErrorText),
+// each at every length before their cut; the failed-pull error text
+// (printableErrorText), before redaction — twice, once for the probe and once
+// for the spaced form; and keepCheckoutDest, before its budget check, so the
+// elision arithmetic is in filtered bytes.
 func printableOnly(value string) string {
 	var b strings.Builder
 	b.Grow(len(value))
@@ -122,13 +128,14 @@ var ambiguousPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)(?:[^/?#\
 // queryPattern matches a URL's query or fragment in free text, after group 1.
 // It runs to a line break, spaces included, because a server can redirect to
 // anything — true for the raw-input callers, panicText and panicStackText,
-// which redact unfiltered text. For redactedError text the filter has removed
-// the line breaks first, so the match runs to the end of the message. A raw '"'
-// does not end the match (#521): a quote typed into an
-// unquoted URL must not end the redaction and leave the text after it in the
-// clear; the cost is that the text after the closing quote of a %q-formatted
-// URL is swallowed to the end of the line as well. An escaped \" (the %q form
-// of a quote inside the URL) still does not end it, via \\".
+// which redact unfiltered text. For redactedError text the line breaks are
+// replaced by a space (dropped where redaction needs it), so the match runs
+// to the end of the message. A raw '"' does not end the match (#521): a
+// quote typed into an unquoted URL must not end the redaction and leave the
+// text after it in the clear; the cost is that the text after the closing
+// quote of a %q-formatted URL is swallowed to the end of the line as well. An
+// escaped \" (the %q form of a quote inside the URL) still does not end it,
+// via \\".
 var queryPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://(?:[^?#\r\n\\]|\\.)*[?#])(?:[^\r\n\\]|\\.)+`)
 
 // redactCredentials removes userinfo, query and fragment of the "scheme://" URLs.
@@ -144,18 +151,52 @@ type redactedError struct{ err error }
 
 // Error returns the redacted, bounded text, in the order filter → redact →
 // bound/cut, and the order is load-bearing: a control character inside a URL
-// — a NUL in the scheme delimiter, a newline inside the userinfo — hides the
-// URL from the three redaction patterns, which then do not match, and the
-// filter would reassemble the credential into one contiguous string with no
-// redaction over it; the filter runs first, so the patterns see the URL. With
-// the line breaks gone, a query match runs to the END OF THE MESSAGE: a query
-// URL early in a multi-line error swallows the lines after it — fail-closed
-// over-redaction, accepted knowingly. The filter inside boundedErrorText is
-// then the identity on this text. Unwrap is untouched, so the sentinel chain
-// (transport.ErrAuthenticationRequired, errCheckoutKept, …) still works
-// through it. The text is not memoised: Error may run concurrently.
+// hides the URL from the three redaction patterns, and the filter would
+// reassemble the credential into one contiguous string with no redaction over
+// it; the filter step (printableErrorText) runs first, so the patterns see
+// the URL. In that step a CR, LF or CRLF becomes a single space in the common
+// case, and is dropped in the fallback where the deleted form has something
+// to redact — so a query match still runs to the END OF THE MESSAGE: a query
+// URL early in a multi-line error swallows the lines after it, and a stored
+// deferral reason ending with a query-redacted URL takes the same swallow on
+// the second pass: the "; next attempt no earlier than <time>" tail is lost
+// from the error text, while the worker still names the time in its separate
+// next_attempt and retry_in_ms log fields. The substitution and the filter
+// are part of the redacted-text contract: any new carrier of error text must
+// route through redactError. The panic paths are raw-input carriers outside
+// this contract: `panicText` redacts and then filters — the order #557 tracks
+// — while `panicStackText` redacts and bounds the stack without the printable
+// filter; the stack carries no panic value and no server text, and #557
+// triaged it as not needing one. The filter inside boundedErrorText is then
+// the identity on this text. Unwrap is untouched, so the sentinel chain still
+// works through it, and the text is not memoised: Error may run concurrently.
 func (e *redactedError) Error() string {
-	return boundedErrorText(redactCredentials(printableOnly(e.err.Error())))
+	return boundedErrorText(redactCredentials(printableErrorText(e.err.Error())))
+}
+
+// lineBreakReplacer: CR, LF or CRLF to a single space (#543); CRLF first, so
+// it maps to one space.
+var lineBreakReplacer = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ")
+
+// printableErrorText is the Error()-path legibility transform (#543), used
+// only by redactedError.Error(): a CR, LF or CRLF becomes a single space, so
+// joined multi-line errors stay readable, and the result still passes the
+// printable filter. printableOnly is deliberately unchanged: the webhook echo
+// (#457) pins its drop. The probe is fail-closed: a space is admitted inside
+// all three redaction pattern classes and only breaks the contiguous
+// scheme:// prefix, so a match the spaced form loses is one the deleted form
+// still has; the deleted form is checked first — if it has anything to
+// redact, the credential-exposing deletion wins and the glued form is
+// returned, as today's filter leaves it; otherwise the spaced form is
+// returned, and a space satisfies queryPattern's one-character minimum, so
+// the spaced form can gain a match the deleted form lacks — over-redaction,
+// which fails closed (the claim is one-directional, not a two-way subset).
+func printableErrorText(raw string) string {
+	deleted := printableOnly(raw)
+	if redactCredentials(deleted) != deleted {
+		return deleted
+	}
+	return printableOnly(lineBreakReplacer.Replace(raw))
 }
 func (e *redactedError) Unwrap() error { return e.err }
 
