@@ -95,6 +95,7 @@ categories: ["backend"]
 ```
 
 - Tags appear in post metadata and generate `/tags/{tag}` listing pages. Capital letters make no difference: `Go` and `go` are one tag, listed at `/tags/go`, and each post shows the tag as you wrote it.
+- A tag must be able to have a working link. BlogFlow trims whitespace at either end of a tag first (a tag written `go` followed by a tab is listed as `go`), then drops a tag that is empty or only spaces, is `.` or `..`, is exactly `/`, or holds a control or other non-printing character inside it (a tab, an escape, a zero-width space): it then appears in neither the post's tags nor a tag page, and the post is still published with its other tags. Tags a real site uses are fine — ` go ` (listed as `go`), `.net`, `ci/cd`, or CJK characters. To stop the warning, remove the tag or change it to one that can have a link: the scan logs one `tags without a working link refused` line for each published post or page that holds one, with the file in `path` and the number in `refused_tags`.
 - Categories are a broader grouping mechanism. They are case-sensitive, so use lowercase consistently.
 
 ### Draft Posts

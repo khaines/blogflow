@@ -415,6 +415,14 @@ func (s *Scanner) scanDir(contentFS fs.FS, dir string, idx *Index, isPage, bestE
 			return nil
 		}
 
+		// Drop the tags that cannot have a working link (urlpath.UsableTag): a
+		// tag is not a file, so this drops part of the post, not the post. The
+		// WARN below never names the refused values: they are author content.
+		keptTags, refusedTags := dropUnusableTags(fm.Tags)
+		if refusedTags > 0 {
+			fm.Tags = keptTags
+		}
+
 		// Build summary (strip HTML, truncate)
 		summary := truncateText(stripHTML(string(rendered)), s.summaryLen)
 
@@ -469,9 +477,31 @@ func (s *Scanner) scanDir(contentFS fs.FS, dir string, idx *Index, isPage, bestE
 			blockedTotal += blocked
 		}
 
+		if refusedTags > 0 {
+			s.logger.Warn("tags without a working link refused",
+				"path", filePath,
+				"refused_tags", refusedTags,
+			)
+		}
+
 		return nil
 	})
 	return blockedTotal, err
+}
+
+// dropUnusableTags splits tags into the ones urlpath.UsableTag keeps and the
+// count it refuses. A refused tag renders a link a reader, proxy or log cannot
+// carry safely.
+func dropUnusableTags(tags []string) (kept []string, refused int) {
+	kept = make([]string, 0, len(tags))
+	for _, tag := range tags {
+		if urlpath.UsableTag(tag) {
+			kept = append(kept, tag)
+		} else {
+			refused++
+		}
+	}
+	return kept, refused
 }
 
 // The largest file the scanner will read. A file is front matter plus body, and

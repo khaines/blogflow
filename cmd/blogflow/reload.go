@@ -106,7 +106,8 @@ type contentInvalidator interface {
 }
 
 // newContentReloader builds a ContentReloader that reloads config, theme
-// templates, and content (in that order).
+// templates, and content (in that order), and after a successful content scan
+// drops the view series of content the new index no longer holds.
 // Config and theme reload failures are logged but do not prevent content
 // from being served — partial reload is better than no reload.
 //
@@ -185,6 +186,12 @@ func newContentReloader(
 			}
 		}
 		publishContentSnapshot(context.Background(), deps, newIdx, deps.SearchEnabled(), searchCfg, logger)
+
+		// 5. Drop the view series of content the new snapshot no longer holds. A
+		// failed scan returned above, so a failed rescan prunes nothing; the
+		// prune runs after the publish so a just-indexed slug is never dropped.
+		handlers.PruneContentViews(newIdx, deps.LoadConfig().Site.Homepage)
+
 		logger.Info("content reloaded", "posts", len(newIdx.Posts), "pages", len(newIdx.Pages))
 		return nil
 	}

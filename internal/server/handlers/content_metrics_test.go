@@ -2,14 +2,19 @@ package handlers
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+
+	"github.com/khaines/blogflow/internal/content"
 )
 
 // spanFromRecorder starts a span, runs fn with the span's context injected
@@ -209,5 +214,166 @@ func assertNoAttr(t *testing.T, attrs []attribute.KeyValue, key string) {
 			t.Errorf("attribute %s should not be present, got %v", key, a.Value)
 			return
 		}
+	}
+}
+
+// newTestViews returns a fresh CounterVec for the prune tests: they run
+// against their own vector, never the registered contentViewsTotal, and never
+// in parallel with the tests of this package that record views on it.
+func newTestViews(t *testing.T) *prometheus.CounterVec {
+	t.Helper()
+	return prometheus.NewCounterVec(
+		prometheus.CounterOpts{Name: "test_content_views_total"},
+		[]string{"type", "slug"},
+	)
+}
+
+// pruneKey is the live-set key format of PruneContentViews.
+func pruneKey(contentType, slug string) string { return contentType + "\x00" + slug }
+
+// TestPruneContentViews keeps one row per ContentType* constant: the live
+// series of that type survives the prune, and a stale series of the same type
+// does not — including the home series of a page that is no longer in the
+// index and the list types, which live under the empty slug.
+func TestPruneContentViews(t *testing.T) {
+	for _, row := range []struct{ contentType, slug string }{
+		{ContentTypePost, "hello"},
+		{ContentTypePage, "about"},
+		{ContentTypeTag, "go"},
+		{ContentTypeList, ""},
+		{ContentTypePostsList, ""},
+		{ContentTypeHome, "about"},
+	} {
+		vec := newTestViews(t)
+		vec.WithLabelValues(row.contentType, row.slug).Inc()
+		vec.WithLabelValues(row.contentType, "stale").Inc()
+		pruneContentViews(vec, map[string]bool{pruneKey(row.contentType, row.slug): true})
+
+		// One series left proves the stale one went; reading the live one
+		// proves it was not modified (reading a missing series recreates it
+		// at zero, which fails the value check below).
+		if got := testutil.CollectAndCount(vec); got != 1 {
+			t.Errorf("%s/%q: %d series survived, want 1", row.contentType, row.slug, got)
+			continue
+		}
+		if got := testutil.ToFloat64(vec.WithLabelValues(row.contentType, row.slug)); got != 1 {
+			t.Errorf("%s/%q: the live series = %v, want 1", row.contentType, row.slug, got)
+		}
+	}
+}
+
+// prunedSeriesKeys returns the set of "type\x00slug" keys a fresh gather of vec
+// holds. It gathers through a temporary registry so reading the keys never
+// recreates a series the way testutil.ToFloat64 does.
+func prunedSeriesKeys(t *testing.T, vec *prometheus.CounterVec) map[string]bool {
+	t.Helper()
+	reg := prometheus.NewRegistry()
+	if err := reg.Register(vec); err != nil {
+		t.Fatalf("registering the test vector: %v", err)
+	}
+	fams, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gathering the test vector: %v", err)
+	}
+	keys := make(map[string]bool)
+	for _, f := range fams {
+		for _, m := range f.GetMetric() {
+			var ctype, slug string
+			for _, lp := range m.GetLabel() {
+				switch lp.GetName() {
+				case "type":
+					ctype = lp.GetValue()
+				case "slug":
+					slug = lp.GetValue()
+				}
+			}
+			keys[ctype+"\x00"+slug] = true
+		}
+	}
+	return keys
+}
+
+// TestPruneContentViewsForLiveSet exercises the live-set construction of
+// PruneContentViews through pruneContentViewsFor — one live and one stale series
+// per ContentType* constant. The stale series of each type is gone and the live
+// series survives. Removing a live-set row from pruneContentViewsFor (the
+// BySlug, PageBySlug or ByTag loop, the home row, or either list row) drops that
+// type's live series and fails this test; TestPruneContentViews keeps the
+// deleter itself pinned.
+func TestPruneContentViewsForLiveSet(t *testing.T) {
+	idx := &content.Index{
+		BySlug:     map[string]*content.Post{"live-post": {Slug: "live-post"}},
+		PageBySlug: map[string]*content.Post{"live-page": {Slug: "live-page"}, "home-page": {Slug: "home-page"}},
+		ByTag:      map[string][]*content.Post{"live-tag": {{Slug: "live-post"}}},
+	}
+	homepage := "page:home-page"
+
+	vec := newTestViews(t)
+	live := [][2]string{
+		{ContentTypePost, "live-post"},
+		{ContentTypePage, "live-page"},
+		{ContentTypeTag, "live-tag"},
+		{ContentTypeList, ""},
+		{ContentTypePostsList, ""},
+		{ContentTypeHome, "home-page"},
+	}
+	for _, lv := range live {
+		vec.WithLabelValues(lv[0], lv[1]).Inc()   // the live series of the type
+		vec.WithLabelValues(lv[0], "stale").Inc() // a stale series of the same type
+	}
+
+	pruneContentViewsFor(vec, idx, homepage)
+
+	keys := prunedSeriesKeys(t, vec)
+	for _, lv := range live {
+		if keys[pruneKey(lv[0], "stale")] {
+			t.Errorf("%s: the stale series survived the prune", lv[0])
+		}
+		if !keys[pruneKey(lv[0], lv[1])] {
+			t.Errorf("%s/%q: the live series is gone", lv[0], lv[1])
+		}
+	}
+	if got := len(keys); got != len(live) {
+		t.Errorf("%d series survived, want %d", got, len(live))
+	}
+}
+
+// TestPruneThenRecordResidual pins the delete-then-count residual: a series
+// the prune dropped comes back, at zero, when content of that slug is served
+// again — a slug that comes back starts at zero.
+func TestPruneThenRecordResidual(t *testing.T) {
+	vec := newTestViews(t)
+	vec.WithLabelValues(ContentTypePost, "gone").Inc()
+	pruneContentViews(vec, map[string]bool{})
+	if got := testutil.CollectAndCount(vec); got != 0 {
+		t.Fatalf("%d series survived the prune, want 0", got)
+	}
+	vec.WithLabelValues(ContentTypePost, "gone").Inc()
+	if got := testutil.ToFloat64(vec.WithLabelValues(ContentTypePost, "gone")); got != 1 {
+		t.Errorf("the series that came back = %v, want 1", got)
+	}
+}
+
+// TestPruneManySeriesNoDeadlock: Collect holds the vector's read lock for the
+// whole walk and DeleteLabelValues needs its write lock, so a prune that
+// deleted while the collect was still sending deadlocks once one send blocks —
+// one series does not hang, so the vector holds many stale series.
+func TestPruneManySeriesNoDeadlock(t *testing.T) {
+	vec := newTestViews(t)
+	for i := range 60 {
+		vec.WithLabelValues(ContentTypePost, fmt.Sprintf("post-%d", i)).Inc()
+	}
+	done := make(chan struct{})
+	go func() {
+		pruneContentViews(vec, map[string]bool{})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("pruning deadlocked on a many-series vector")
+	}
+	if got := testutil.CollectAndCount(vec); got != 0 {
+		t.Errorf("%d series survived, want 0", got)
 	}
 }

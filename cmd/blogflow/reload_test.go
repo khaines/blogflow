@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"io/fs"
 	"log/slog"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -455,5 +458,63 @@ func TestContentReloaderReloadErrorCounter(t *testing.T) {
 	gitops.RecordReloadError("not-a-kind")
 	if n, _ := testutil.GatherAndCount(prometheus.DefaultGatherer, family); n != 2 {
 		t.Errorf("the reload errors family has %d series, want 2", n)
+	}
+}
+
+// TestContentReloaderScanFailureKeepsPreviousIndex is the existing-behaviour
+// regression check of the failed-scan clause: a content scan that fails returns
+// above the publish and above the prune, so the previous index stays online AND
+// a failed scan prunes nothing — a live series survives, and the failed reload
+// logs neither a pruning failure (the prune never ran) nor a second "content
+// reloaded" line. Moving the prune call above the error return would log the
+// pruning failure and fail this. Not parallel: the counters and the default
+// logger are global.
+func TestContentReloaderScanFailureKeepsPreviousIndex(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	// PruneContentViews logs its recover through slog.Default(), so the default
+	// logger is pointed at the same buffer for the duration of this test.
+	prevDefault := slog.Default()
+	slog.SetDefault(logger)
+	t.Cleanup(func() { slog.SetDefault(prevDefault) })
+
+	scanner := content.NewScanner(content.NewRenderer(), "posts", "pages", 200, nil)
+	idx, err := scanner.Scan(testFS())
+	if err != nil {
+		t.Fatalf("initial scan: %v", err)
+	}
+	deps := handlers.NewDeps(nil, idx, nil)
+	sfs := &switchableDeniedFS{inner: testFS()}
+	reloader := newContentReloader(scanner, sfs, deps, nil, nil, logger)
+
+	if err := reloader(); err != nil {
+		t.Fatalf("the first reload should succeed: %v", err)
+	}
+	before := deps.LoadIndex()
+
+	// Record a live post's series through the real recorder: a failed scan must
+	// leave it in place, because the prune runs only after a successful scan.
+	handlers.RecordContentView(httptest.NewRequest(http.MethodGet, "/posts/hello", nil),
+		handlers.ContentTypePost, "hello", "Hello", nil)
+	if !hasViewSeries(handlers.ContentTypePost, "hello") {
+		t.Fatal("the post series is not recorded before the failed reload")
+	}
+	reloadsBefore := strings.Count(logBuf.String(), "content reloaded")
+
+	sfs.broken = true
+	if err := reloader(); err == nil {
+		t.Fatal("a broken content filesystem should fail the reload")
+	}
+	if deps.LoadIndex() != before {
+		t.Error("the failed scan replaced the previous index")
+	}
+	if !hasViewSeries(handlers.ContentTypePost, "hello") {
+		t.Error("the failed scan dropped the live post series")
+	}
+	if got := strings.Count(logBuf.String(), "content view series pruning failed"); got != 0 {
+		t.Errorf("the failed reload logged %d pruning-failure lines, want 0", got)
+	}
+	if got := strings.Count(logBuf.String(), "content reloaded") - reloadsBefore; got != 0 {
+		t.Errorf("the failed reload logged %d new content-reloaded lines, want 0", got)
 	}
 }
