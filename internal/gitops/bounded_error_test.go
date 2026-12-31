@@ -51,7 +51,7 @@ func TestBoundedErrorText_ConstantsPinned(t *testing.T) {
 }
 
 func TestBoundedErrorText_Shape(t *testing.T) {
-	// Below the limit: byte-for-byte what it is today, no marker.
+	// Below the limit: printable text is unchanged, no marker.
 	small := strings.Repeat("a", maxErrorTextBytes)
 	if got := boundedErrorText(small); got != small {
 		t.Fatal("a message at the limit must be unchanged")
@@ -109,15 +109,90 @@ func TestBoundedErrorText_RuneBoundary(t *testing.T) {
 func TestBoundedErrorText_ControlCharsFiltered(t *testing.T) {
 	// Over the limit: the printable filter runs before the cut.
 	s := "HEAD" + strings.Repeat("x", 2000) + "\x1b[31mTAIL"
-	got := boundedErrorText(s)
-	if strings.ContainsRune(got, '\x1b') {
+	if got := boundedErrorText(s); strings.ContainsRune(got, '\x1b') {
 		t.Errorf("a control character survived the bound: %q", got)
 	}
-	// Below the limit the text is byte-for-byte today's, control characters
-	// included: the filter runs with the cut, not before the length check.
-	small := "ok\x00end"
-	if boundedErrorText(small) != small {
-		t.Error("a message below the limit must be unchanged")
+	// Below the limit the filter runs too, with the webhook echo's semantics:
+	// non-printable runes are dropped, an invalid UTF-8 byte becomes U+FFFD,
+	// and the growth the expansion can cause stays bounded. Convention: whole-
+	// string equality for bare literals; strings.Contains is for text arriving
+	// through CloneOrPull/go-git, whose framing must not be pinned here.
+	ordinary := "clone https://git.example.com/o/r.git failed: authorization failed"
+	tests := []struct{ name, in, want string }{
+		{"NUL dropped", "ok\x00end", "okend"},
+		{"ESC dropped, the rest kept", "a\x1b[31mb", "a[31mb"},
+		{"bidi override dropped", "ok\u202End", "oknd"},
+		{"invalid byte becomes U+FFFD", "ok\xffend", "ok\ufffdend"},
+		{"printable text at the limit unchanged", strings.Repeat("a", maxErrorTextBytes), strings.Repeat("a", maxErrorTextBytes)},
+		// The shrink pin: an over-limit input whose non-printables drop it
+		// back under the limit comes back whole — the check after the filter stays.
+		{"over-limit input shrinks back under", strings.Repeat("a\x00", 600), strings.Repeat("a", 600)},
+		// The ordinary control: bare printable text comes back byte for byte.
+		{"ordinary text unchanged", ordinary, ordinary},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := boundedErrorText(tt.in)
+			if got != tt.want || !utf8.ValidString(got) {
+				t.Errorf("boundedErrorText(%q) = %q, want %q (valid UTF-8: %v)", tt.in, got, tt.want, utf8.ValidString(got))
+			}
+		})
+	}
+	// The invalid-byte expansion can grow a sub-limit input past the limit
+	// (two invalid bytes: 1022 raw, 1026 filtered): it is cut like any other,
+	// and never over the limit.
+	grow := strings.Repeat("a", maxErrorTextBytes-4) + "\xff\xff"
+	if got := boundedErrorText(grow); len(got) > maxErrorTextBytes || !strings.Contains(got, "bytes omitted") {
+		t.Errorf("the growth-case text is %d bytes, over the limit or uncut: %q", len(got), got)
+	}
+}
+
+// A short server answer carrying a terminal escape: the escape is dropped and
+// the printable remainder survives in the error text that reaches the log, the
+// stored deferral reason and the spans.
+func TestRedactedError_ShortAnswerControlCharsFiltered(t *testing.T) {
+	body := "\x1b[1mboom"
+	srv := answer403Server(t, body)
+	p := discardPuller(t)
+	_, err := p.CloneOrPull(context.Background(), srv.URL+"/o/r.git", "master", filepath.Join(t.TempDir(), "dst"))
+	if err == nil {
+		t.Fatal("expected a failed clone")
+	}
+	text := err.Error()
+	if strings.ContainsRune(text, '\x1b') {
+		t.Errorf("a terminal escape survived into the error text: %q", text)
+	}
+	if !strings.Contains(text, "[1mboom") {
+		t.Errorf("the printable remainder of the answer did not survive: %q", text)
+	}
+}
+
+// The redaction order through the real Error() path: the printable filter runs
+// BEFORE redactCredentials, so a control character inside a URL cannot hide
+// the URL from the patterns. Whole-string equality: bare literals.
+func TestRedactedError_ControlSplitURLsAreRedacted(t *testing.T) {
+	// The cut discriminator's input and exact output: a control-split
+	// credential straddling the head cut of an over-limit message —
+	// redacted whole, never a fragment.
+	cutIn := "https:\x00//user:SECRET@" + strings.Repeat("h", 300) + "/" + strings.Repeat("x", 800)
+	cutWant := "https://[REDACTED]@" + strings.Repeat("h", 237) + omissionMarker(608) + strings.Repeat("x", 256)
+	tests := []struct{ name, in, want string }{
+		{"NUL-split scheme", "https:\x00//user:SECRET@host/r", "https://[REDACTED]@host/r"},
+		{"newline-split userinfo", "https://user:SE\nCRET@host/r", "https://[REDACTED]@host/r"},
+		// The newline is gone before the query match, which then runs to the end
+		// of the message: the split fragment is swallowed, not left.
+		{"query-split swallowed whole", "Get \"https://host/r?access_token=SE\nCRET tail\": 403", "Get \"https://host/r?[REDACTED]"},
+		// The accepted over-redaction: a query URL early in a multi-line error
+		// swallows the lines after it. A restore-the-next-line edit fails here.
+		{"multi-line query swallows following lines", "fetch failed: see https://host/r?token=abc\nsecond line of the error", "fetch failed: see https://host/r?[REDACTED]"},
+		{"control-split credential over the limit", cutIn, cutWant},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := redactError(errors.New(tt.in)).Error(); got != tt.want {
+				t.Errorf("redactError(%q).Error() = %q, want %q", tt.in, got, tt.want)
+			}
+		})
 	}
 }
 
