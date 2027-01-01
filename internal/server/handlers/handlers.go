@@ -670,7 +670,20 @@ func renderTemplate(w http.ResponseWriter, r *http.Request, deps *Deps, name str
 	if data.Search == nil {
 		data.Search = &SearchData{Enabled: deps.searchEnabled}
 	}
+	// A HEAD response carries no body, so the page is not built for it. A
+	// template that parses but fails at execution still answers the success
+	// status: CheckTemplate cannot see it. The error is already handled inside
+	// answerHead: logged and answered with a 500, or — on client cancellation —
+	// logged at debug with no response written, as the GET branch does. This
+	// route has nothing to record from it.
+	if r.Method == http.MethodHead {
+		_ = answerHead(w, r, deps, name, statusCode, routeHasDiagram(data))
+		return
+	}
 	engine := deps.Theme
+	// The page is buffered, not streamed into w: a failed render must answer
+	// 500 without partial content, and the CSP decision below reads the whole
+	// page before the header is written. One buffer, one copy of the page.
 	var buf bytes.Buffer
 	if err := engine.Render(r.Context(), &buf, name, data); err != nil {
 		if r.Context().Err() != nil {
@@ -700,10 +713,8 @@ func renderTemplate(w http.ResponseWriter, r *http.Request, deps *Deps, name str
 // page. The route's post or page counts by its body. A listed post counts if the
 // template printed its body.
 func showsDiagram(page []byte, data *PageData) bool {
-	for _, p := range []*content.Post{data.Post, data.Page} {
-		if p != nil && p.HasMermaid() {
-			return true
-		}
+	if routeHasDiagram(data) {
+		return true
 	}
 	for _, p := range data.Posts {
 		// A body longer than the page was not printed. This test comes first because
@@ -713,6 +724,57 @@ func showsDiagram(page []byte, data *PageData) bool {
 		}
 	}
 	return false
+}
+
+// routeHasDiagram reports whether the route's own post or page holds a Mermaid
+// diagram. It reads the post bodies, not the finished page, so a HEAD request
+// can decide the policy without building one. HasMermaid on a large post costs
+// up to ~75 ms of CPU per call; GET pays it too, and it is not memory.
+func routeHasDiagram(data *PageData) bool {
+	for _, p := range []*content.Post{data.Post, data.Page} {
+		if p != nil && p.HasMermaid() {
+			return true
+		}
+	}
+	return false
+}
+
+// answerHead answers a HEAD request with the status and headers a GET of the
+// same route sends, without building the page: a HEAD response carries no
+// body, so the memory a GET spends on the page is not spent. It checks the
+// template first, so a missing or unparseable page template answers 500
+// exactly as GET does. A template that parses but fails at execution still
+// answers the success status: that failure is only known while building the
+// page (the residual CheckTemplate documents).
+//
+// inlineStyle widens the policy only when the caller has already decided the
+// route's own post or page shows a Mermaid diagram (routeHasDiagram). A list
+// route's diagram check reads the finished page, so HEAD on a list keeps the
+// strict policy: a response with no body enforces no policy, and a HEAD
+// answer is never wider than the GET's. renderSearch passes false: the search
+// page never widens.
+//
+// The template-check error is returned after it is logged and the 500 is
+// written — the shape renderSearch's GET branch returns — so a caller that
+// records metrics from the render result classifies a failed HEAD the same
+// way as a failed GET. On client cancellation it is returned after a debug
+// log with no response written, as the GET branch does.
+func answerHead(w http.ResponseWriter, r *http.Request, deps *Deps, name string, statusCode int, inlineStyle bool) error {
+	if err := deps.Theme.CheckTemplate(r.Context(), name); err != nil {
+		if r.Context().Err() != nil {
+			slog.DebugContext(r.Context(), "render aborted: client disconnected", "template", name, "error", err)
+			return err
+		}
+		slog.ErrorContext(r.Context(), "template render failed", "template", name, "error", err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return err
+	}
+	if inlineStyle {
+		w.Header().Set("Content-Security-Policy", deps.inlineCSP)
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(statusCode)
+	return nil
 }
 
 // queryInt reads an integer query parameter with a default value.

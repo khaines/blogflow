@@ -5,7 +5,6 @@
 package theme
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -22,6 +21,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -64,6 +64,18 @@ func NewEngine(fsys fs.FS) (*Engine, error) {
 // block overrides ({{define "content"}}, {{define "title"}}, etc.).
 // The page template set is parsed once at load time; renders only execute it.
 // The context allows callers to cancel long-running renders.
+//
+// The template writes straight into w, so a request holds one copy of the
+// page rather than two. The contract that comes with it: on a mid-render
+// failure w may already hold partial output. A caller that must send nothing
+// on failure, or that must read the whole page before writing a header,
+// passes a buffer — renderTemplate and renderSearch both do, so a failed
+// render answers 500 without partial content and the Content-Security-Policy
+// header can still be decided from the finished page.
+//
+// HEAD requests are answered by CheckTemplate, which cannot see an execution
+// failure: a template that parses but fails at execution still answers the
+// success status on HEAD.
 func (e *Engine) Render(ctx context.Context, w io.Writer, name string, data any) error {
 	tracer := otel.Tracer("github.com/khaines/blogflow/theme")
 	ctx, span := tracer.Start(ctx, "theme.Render")
@@ -72,43 +84,93 @@ func (e *Engine) Render(ctx context.Context, w io.Writer, name string, data any)
 	// No error text on the span: it can quote a page-data value, and the export filter
 	// covers neither status text nor events. The five texts are what operators search for.
 
+	page, err := e.pageForRender(ctx, span, name)
+	if err != nil {
+		return err
+	}
+
+	rec := &writeErrorRecorder{w: w}
+	execErr := page.ExecuteTemplate(rec, "templates/base.html", data)
+	// The recorded write error is checked first, whether or not
+	// ExecuteTemplate returned an error: it is the error the caller's writer
+	// produced, and the guard holds even if a future Go version stops
+	// returning a write error from ExecuteTemplate.
+	if rec.err != nil {
+		span.SetStatus(codes.Error, "response write failed")
+		return rec.err
+	}
+	if execErr != nil {
+		span.SetStatus(codes.Error, "template execution failed")
+		return execErr
+	}
+	return nil
+}
+
+// CheckTemplate reports whether the named page template can be executed: it
+// exists, it parsed at load time, and ctx has not been cancelled. It executes
+// nothing, so it costs no page memory. renderTemplate and renderSearch use it
+// for HEAD requests, which carry no body and answer 500 for a missing or
+// broken template exactly as GET does. A template that parses but fails at
+// execution is not caught here: that failure is only known while building the
+// page, so HEAD still answers the success status for it.
+func (e *Engine) CheckTemplate(ctx context.Context, name string) error {
+	tracer := otel.Tracer("github.com/khaines/blogflow/theme")
+	ctx, span := tracer.Start(ctx, "theme.CheckTemplate")
+	defer span.End()
+	span.SetAttributes(attribute.String("theme.template_name", name))
+	_, err := e.pageForRender(ctx, span, name)
+	return err
+}
+
+// pageForRender resolves the parsed page template for name and applies the
+// checks that must run before execution: the template exists, it parsed at
+// load time, and ctx is not cancelled. It is the one home of those checks,
+// shared by Render and CheckTemplate, so the span status texts stay one.
+func (e *Engine) pageForRender(ctx context.Context, span trace.Span, name string) (*template.Template, error) {
 	pages := *e.pages.Load()
 	entry, ok := pages[name]
 	if !ok {
 		err := fmt.Errorf("theme: template %q not found", name)
 		span.SetStatus(codes.Error, "template not found")
-		return err
+		return nil, err
 	}
 	// A page template that did not compile answers on its own route with the
 	// parse error, exactly as it did when parsing happened per request.
 	if entry.err != nil {
 		span.SetStatus(codes.Error, "template parse failed")
-		return entry.err
+		return nil, entry.err
 	}
-	page := entry.tmpl
-
 	// Check for cancellation before expensive template execution.
 	select {
 	case <-ctx.Done():
-		err := ctx.Err()
 		span.SetStatus(codes.Error, "render cancelled")
-		return err
+		return nil, ctx.Err()
 	default:
 	}
-
-	var buf bytes.Buffer
-	if err := page.ExecuteTemplate(&buf, "templates/base.html", data); err != nil {
-		span.SetStatus(codes.Error, "template execution failed")
-		return err
-	}
-	_, writeErr := buf.WriteTo(w)
-	if writeErr != nil {
-		span.SetStatus(codes.Error, "response write failed")
-	}
-	return writeErr
+	return entry.tmpl, nil
 }
 
-// RenderToString renders a named template to a string.
+// writeErrorRecorder records the first write error of a Render so the span
+// can tell a write failure from a template execution failure. It never
+// swallows an error and never returns nil for a failed write: a swallowed
+// write error would let a caller report success over a truncated body. One
+// recorder per Render, never shared.
+type writeErrorRecorder struct {
+	w   io.Writer
+	err error
+}
+
+func (r *writeErrorRecorder) Write(p []byte) (int, error) {
+	n, err := r.w.Write(p)
+	if err != nil && r.err == nil {
+		r.err = err
+	}
+	return n, err
+}
+
+// RenderToString renders a named template to a string. Like Render, a
+// mid-render failure may leave partial output in the builder; the string is
+// returned only when the render succeeded.
 func (e *Engine) RenderToString(ctx context.Context, name string, data any) (string, error) {
 	var b strings.Builder
 	if err := e.Render(ctx, &b, name, data); err != nil {
