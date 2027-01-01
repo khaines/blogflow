@@ -18,7 +18,7 @@ BlogFlow is a single-binary blog engine written in Go. It embeds a complete defa
 docker run -p 8080:8080 ghcr.io/khaines/blogflow:latest
 ```
 
-Open [http://localhost:8080](http://localhost:8080) — a working blog with embedded sample content.
+Open [http://localhost:8080](http://localhost:8080) — a working blog. The built-in About page is at [http://localhost:8080/pages/about](http://localhost:8080/pages/about); the home page lists posts and stays empty until you add some.
 
 To serve your own posts from `./content/posts`:
 

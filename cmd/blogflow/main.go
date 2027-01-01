@@ -153,8 +153,10 @@ func main() {
 	ensureDirectory(logger, "theme", *themePath, sidecar)
 	ensureDirectory(logger, "content", *contentPath, sidecar)
 
-	// 2. Build overlay FS for content (4-layer: theme → content → config → defaults)
-	contentOverlay, err := overlayfs.NewFromPaths(*themePath, *contentPath, *configPath, blogflow.Defaults)
+	// 2. Build overlay FS for content (theme → content → config → defaults). When
+	// --content is empty the defaults layer also mounts the defaults' content tree,
+	// so a start without flags serves the built-in About page (see contentOverlay).
+	contentOverlay, err := contentOverlay(*themePath, *contentPath, *configPath)
 	if err != nil {
 		logger.Error("failed to create overlay filesystem", "error", err)
 		os.Exit(1)
@@ -400,6 +402,30 @@ func main() {
 		}
 	}
 	logger.Info("server stopped")
+}
+
+// contentOverlay builds the content overlay: the theme, content and config
+// layers over the defaults layer (overlayfs.NewFromPaths). When --content is
+// empty, the defaults layer is a nested overlay that mounts the defaults'
+// content tree above the embedded defaults, so a start without flags serves
+// the built-in About page at /pages/about. To the outer overlay the nested
+// overlay is one layer named "defaults", and the operator layers still come
+// first. When --content is set, the embedded defaults pass through unchanged:
+// the defaults' content tree is not mounted at the overlay root, so with the
+// default posts and pages directories the scanner does not walk the built-in
+// page and a site with content of its own does not show it; a
+// content.pages_dir that names content/pages reaches the file in the defaults
+// layer.
+func contentOverlay(themePath, contentPath, configPath string) (*overlayfs.OverlayFS, error) {
+	defaults := fs.FS(blogflow.Defaults)
+	if contentPath == "" {
+		sub, err := fs.Sub(blogflow.Defaults, "content")
+		if err != nil {
+			return nil, fmt.Errorf("embedded content defaults: %w", err)
+		}
+		defaults = overlayfs.NewOverlayFS(sub, blogflow.Defaults)
+	}
+	return overlayfs.NewFromPaths(themePath, contentPath, configPath, defaults)
 }
 
 // ensureDirectory makes a directory the run was given exist, and reports whether
