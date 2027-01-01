@@ -265,6 +265,17 @@ func (d *Deps) renderSearch(w http.ResponseWriter, r *http.Request, data *Search
 		Title:  searchTitle(data.Query),
 		Search: data,
 	}
+	// A HEAD response carries no body, so the page is not built for it. A
+	// template that parses but fails at execution still answers the success
+	// status: CheckTemplate cannot see it. The search page never widens its
+	// policy, so no CSP is set here: the strict one from the middleware stands.
+	// The check error is returned like the GET branch's render error, so
+	// finishSearch records a failed HEAD the same way it records a failed GET.
+	if r.Method == http.MethodHead {
+		return answerHead(w, r, d, "templates/search.html", status, false)
+	}
+	// The page is buffered, not streamed into w: a failed render must answer
+	// 500 without partial content. One buffer, one copy of the page.
 	var buf bytes.Buffer
 	if err := d.Theme.Render(r.Context(), &buf, "templates/search.html", pd); err != nil {
 		if r.Context().Err() != nil {
