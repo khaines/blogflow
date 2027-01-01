@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/khaines/blogflow/internal/envfile"
 )
@@ -142,12 +143,24 @@ func (l *Loader) Load() (*Config, error) {
 			return nil, fmt.Errorf("config file exceeded 1 MB limit (actual: %d bytes)", len(data))
 		}
 
-		if secretErr := scanForSecrets(data); secretErr != nil {
-			return nil, secretErr
+		// One order for every input check of site.yaml: size, then encoding,
+		// then the secret scan, then the parse. A UTF-8 byte order mark is
+		// allowed and is stripped once here, so the size check above counts the
+		// file's real bytes and every check below sees the same bytes.
+		sizeBytes := len(data)
+		data = bytes.TrimPrefix(data, utf8BOM)
+		// yaml.v3 decodes a UTF-16 file that carries a byte order mark, and the
+		// secret scan is a byte scan over single-byte text: in UTF-16 a zero
+		// byte sits between the letters, so the scan finds nothing. FF FE and
+		// FE FF are not valid UTF-8; a UTF-16 file without a mark holds zero
+		// bytes between its letters; no valid site.yaml holds a raw zero byte,
+		// because yaml.v3 refuses U+0000 anywhere.
+		if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
+			return nil, errors.New("site.yaml is not UTF-8, or holds a zero byte: save the file as UTF-8, without a zero byte (a UTF-8 byte order mark is allowed); a UTF-16 file is not read")
 		}
 
-		if aliasErr := scanForAnchorsAliases(data); aliasErr != nil {
-			return nil, aliasErr
+		if secretErr := scanForSecrets(data); secretErr != nil {
+			return nil, secretErr
 		}
 
 		if len(bytes.TrimSpace(data)) > 0 {
@@ -158,7 +171,7 @@ func (l *Loader) Load() (*Config, error) {
 
 		l.logger.Info("config file loaded",
 			"path", "site.yaml",
-			"size_bytes", len(data),
+			"size_bytes", sizeBytes,
 			"duration", time.Since(start),
 		)
 	} else {
@@ -231,6 +244,9 @@ func (l *Loader) Load() (*Config, error) {
 	return cfg, nil
 }
 
+// utf8BOM is the UTF-8 byte order mark, which a site.yaml may carry.
+var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
+
 // secretPatterns are scanned against raw YAML bytes before parsing.
 var secretPatterns = []struct {
 	pattern *regexp.Regexp
@@ -266,50 +282,6 @@ func scanForSecrets(data []byte) error {
 		}
 	}
 	return nil
-}
-
-// scanForAnchorsAliases rejects YAML containing bare anchor (&) or
-// alias (*) tokens to prevent billion-laughs attacks. Characters
-// inside quoted strings are not flagged.
-func scanForAnchorsAliases(data []byte) error {
-	lines := bytes.Split(data, []byte("\n"))
-	for _, line := range lines {
-		stripped := bytes.TrimSpace(line)
-		if len(stripped) == 0 || stripped[0] == '#' {
-			continue
-		}
-
-		// Walk through the line tracking quote state
-		inSingle := false
-		inDouble := false
-		for i := 0; i < len(stripped); i++ {
-			ch := stripped[i]
-			switch {
-			case ch == '\'' && !inDouble:
-				inSingle = !inSingle
-			case ch == '"' && !inSingle:
-				inDouble = !inDouble
-			case (ch == '&' || ch == '*') && !inSingle && !inDouble:
-				// Check this is a YAML anchor/alias: preceded by
-				// whitespace (or start-of-line) and followed by a
-				// word character.
-				prevOK := i == 0 || stripped[i-1] == ' ' || stripped[i-1] == '\t' || stripped[i-1] == ':'
-				nextOK := i+1 < len(stripped) && isWordChar(stripped[i+1])
-				if prevOK && nextOK {
-					kind := "anchor"
-					if ch == '*' {
-						kind = "alias"
-					}
-					return fmt.Errorf("YAML %s detected in config file — anchors and aliases are not allowed", kind)
-				}
-			}
-		}
-	}
-	return nil
-}
-
-func isWordChar(c byte) bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
 }
 
 // envMap maps BLOGFLOW_* env var names to setter functions.

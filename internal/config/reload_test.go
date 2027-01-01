@@ -125,6 +125,14 @@ server:
   : 2
   <<: {title: Bad}
 `,
+		// A second document sets a value that is never read.
+		"a second document": `site:
+  title: "Good"
+  base_url: "http://localhost:8080"
+---
+site:
+  title: "Bad"
+`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()

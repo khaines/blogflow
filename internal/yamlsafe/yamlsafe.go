@@ -56,6 +56,10 @@ func Guard(decode func() error) (err error) {
 // Parse parses the first document of data and refuses what would be costly to
 // decode. The node is returned without an error, and with ErrTooCostly, so that
 // the caller can still name the repeated keys.
+//
+// The parse runs ahead far enough to raise a scanner error inside a second
+// document — a tab as its first word fails here — but a lexically valid second
+// document is not parsed at all; the config loader reads it on its own.
 func Parse(data []byte) (*yaml.Node, error) {
 	// Without its zero bytes, UTF-16 text reads like ASCII.
 	if tagDirective.Match(bytes.ReplaceAll(data, []byte{0}, nil)) {

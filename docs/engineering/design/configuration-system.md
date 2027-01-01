@@ -126,8 +126,9 @@ sequenceDiagram
         OFS-->>Cfg: []byte (default YAML)
     end
     Cfg->>Cfg: CheckFileSize(≤ 1 MB)
-    Cfg->>Cfg: StrictUnmarshal(yaml → Config struct)
+    Cfg->>Cfg: CheckEncoding(UTF-8 only; a UTF-8 BOM is stripped)
     Cfg->>Cfg: RejectSecretPatterns(yaml content)
+    Cfg->>Cfg: StrictUnmarshal(yaml → Config struct)
     Cfg->>Env: Read BLOGFLOW_* env vars
     Cfg->>Cfg: ApplyEnvOverrides(Config struct)
     Cfg->>Cfg: Validate(Config struct)
@@ -663,6 +664,10 @@ If any pattern is detected, config loading fails with a `SecretInYAMLError` dire
 | 39 | Costly or unsafe structure | A key that is a list or a mapping, an alias, or too many keys | Return an error, exit code 1; a reload keeps the running configuration |
 | 40 | Port, HSTS or puller setting changed on reload | `site.yaml` changes `server.port`, `server.ops_port`, `server.ops_host`, `server.cross_origin_resource_policy`, `server.tls_terminated`, `server.hsts_max_age`, `sync.clone_depth` or `sync.sparse_dirs` | Reload succeeds, the process keeps the startup value and logs a WARN as described in the note "Listeners, HSTS and the git puller" in [2.6 Dependencies](#26-dependencies) |
 | 41 | Ops host variable without an address | `BLOGFLOW_SERVER_OPS_HOST=` (or only spaces) | Refused: startup exits 1, and a reload keeps the running configuration |
+| 42 | A second YAML document | A `site.yaml` holds one YAML document; a file that holds only comments uses the defaults | Refused: the line the decoder reports for that document is named, and none is named when the decoder reports none. A document that is empty (`---` alone, or `~`) is accepted. A second document whose first token is a scanner error is refused by the first-document parse as `not valid YAML near line N`. Startup exits 1, and a reload keeps the running configuration. The error holds no value of the file. The messages and the empty exception are in §5.4 and in `TestLoad_SiteYAMLErrorsHoldNoValue`. |
+| 43 | A document that is empty | A trailing `---` with nothing after it; `---` and `~` between documents | Not a second document: the settings of the first document load. A null document between the first and a real second does not excuse it: the real second is refused by the rule in row 42 |
+| 44 | A file that holds only comments | `site.yaml` holds comments and whitespace only | The defaults apply, as they do for an empty file; the `config file loaded` line is logged |
+| 45 | A file that is not UTF-8 | `site.yaml` saved as UTF-16, with or without a byte order mark, in either byte order; invalid UTF-8; a zero byte | Refused: `site.yaml is not UTF-8, or holds a zero byte: save the file as UTF-8, without a zero byte (a UTF-8 byte order mark is allowed); a UTF-16 file is not read`. A UTF-8 byte order mark is stripped first and still accepted, and the secret scan sees the bytes without it |
 
 ### 3.3 Integration Test Boundaries
 
@@ -780,12 +785,13 @@ The config system does not handle authentication or authorization. It is an inte
 | Layer | Check | Implementation | Threat Mitigated |
 |-------|-------|---------------|-----------------|
 | 1 | File size limit | `len(bytes) ≤ 1 MB` before parsing | Resource exhaustion via large config |
-| 2 | Secret pattern scan | Regex scan of raw bytes before parsing | Accidental secret commit to config repo |
-| 3 | Structure check on the parsed tree | `yamlsafe.Parse`: no alias, no `%TAG` directive, a budget on pairs of keys | Resource exhaustion while decoding |
-| 4 | Strict unmarshalling | `yaml.Decoder.KnownFields(true)` | Typosquatting, unexpected field injection |
-| 5 | Struct tag validation | `validate:"required,min=1,max=65535"` etc. | Out-of-range values, missing required fields |
-| 6 | Semantic validation | Custom rules (e.g., `server.ops_port ≠ server.port`, `server.ops_host` needs an ops port, `search.max_query_length ≥ search.min_query_length`) | Logically inconsistent configurations |
-| 7 | Repository transport and credential rule | `ValidateRepoURL` → `CheckRepoURLCredentials` over go-git's own `transport.NewEndpoint` | A git token or a URL credential sent over an unencrypted transport, a query or fragment in the URL, and a URL that would silently be read as a local path |
+| 2 | Encoding check | A UTF-8 byte order mark is stripped; the file is refused when it is not valid UTF-8 or holds a zero byte | A secret hidden from the byte scan by a UTF-16 file, which yaml.v3 would otherwise decode |
+| 3 | Secret pattern scan | Regex scan of raw bytes before parsing | Accidental secret commit to config repo |
+| 4 | Structure check on the parsed tree | `yamlsafe.Parse`: no alias, no `%TAG` directive, a budget on pairs of keys | Resource exhaustion while decoding |
+| 5 | Strict unmarshalling | `yaml.Decoder.KnownFields(true)` | Typosquatting, unexpected field injection |
+| 6 | Struct tag validation | `validate:"required,min=1,max=65535"` etc. | Out-of-range values, missing required fields |
+| 7 | Semantic validation | Custom rules (e.g., `server.ops_port ≠ server.port`, `server.ops_host` needs an ops port, `search.max_query_length ≥ search.min_query_length`) | Logically inconsistent configurations |
+| 8 | Repository transport and credential rule | `ValidateRepoURL` → `CheckRepoURLCredentials` over go-git's own `transport.NewEndpoint` | A git token or a URL credential sent over an unencrypted transport, a query or fragment in the URL, and a URL that would silently be read as a local path |
 
 **Repository URL guarantee.** `sync.repo`, `BLOGFLOW_SYNC_REPO` and
 `--content-repo` are governed by one decision (`CheckRepoURLCredentials`), used by
@@ -869,7 +875,35 @@ is what fails. No special case exists for it.
 
 **Config isolation from content/theme repos**: The most critical security property of the config system is that it reads ONLY from the config and defaults layers. A compromised content or theme repository cannot inject a `site.yaml` that changes the server port, disables webhook signature verification, or alters sync behavior. This is enforced architecturally — `NewLoader` constructs a 2-layer overlay, not a 4-layer overlay.
 
-**YAML anchor/alias rejection**: Aliases (`*name`) in config files are refused: by the pre-validation scan of the raw bytes, and then by the check of the parsed tree, which sees the forms that the scan misses. The scan also refuses most anchors (`&name`); characters inside quoted strings (e.g., `branch_filter: "feature/*"`) are not rejected. The 1 MB file size limit and a budget on pairs of keys bound what is left to decode.
+**YAML input rules**: `site.yaml` must be valid UTF-8 with no zero byte — a
+UTF-8 byte order mark is allowed and is stripped once before the checks. One
+document is read: a document after the first is refused, whatever it holds,
+unless it is empty (`---` alone, or `~`); a file that holds only comments uses
+the defaults. Anchors (`&name`) are allowed, and plain text such as `Q &A` or
+`feature/*` inside a value is accepted. The 1 MB file size limit and a budget
+on pairs of keys bound what is left to decode.
+
+This block is the arm-keyed home of the alias and second-document refusal
+texts. Each arm is keyed to a code arm and to a named row of
+`TestLoad_SiteYAMLErrorsHoldNoValue` in `internal/config/yamlerrors_test.go`.
+No other document quotes an arm's
+condition; each states the guarantee and points here.
+
+| Arm | Shape | Text printed | Line | Canary row |
+|---|---|---|---|---|
+| A1 | an alias in the first document whose anchor is already defined above it | `line N: YAML aliases (*name) are not allowed: write the value out in full` | the alias's line | `alias in a flow list`, `alias in a block merge` |
+| A2 | an alias whose anchor is further down or absent | `a value starts with *, which YAML reads as a reference to an anchor that does not exist: put quotes around the value` | none | `unknown anchor` |
+| B1 | a later document whose start line the decoder reports | `line N: a second document starts here and is not read: BlogFlow reads only the first document of site.yaml; remove everything after the first document` | the second document's line | `second document`, `third document after a null one`, `empty mapping second document` |
+| B2 | a later document the decoder reports no line for, as after `...` | `a second document (a second --- line) follows the first and is not read: BlogFlow reads only the first document of site.yaml; remove everything after the first document` | none | `dots-separated second document` |
+| B3 | a remainder the decoder cannot read, that the first-document parse does not reject | the B2 text | none | `second document with an undefined alias`, `second document the decoder cannot read` |
+| S | a later document that the first-document parse itself rejects (a tab as its first token, for example) | the first-document parse's `not valid YAML near line N (the cause can be above or below it): …` | the parser's line | `second document with a tab as its first token` |
+
+An alias in a later document never produces either of the two alias texts: the
+file is refused by the later-document rule, or, when the first-document parse
+rejects it, by the first-document parse. A forward reference — an
+alias whose anchor is declared further down in the same document — takes arm
+A2: the `yamlsafe.Parse` unmarshal raises `unknown anchor` before the tree
+walk runs.
 
 **No template execution in config**: Config values are never passed through `text/template` or `html/template`. The `${BLOGFLOW_WEBHOOK_SECRET}` syntax in YAML is **not** variable interpolation — it is detected as a secret pattern and rejected. Env var values are applied programmatically, not via string substitution.
 
@@ -1111,6 +1145,8 @@ graph LR
 | 5 | Should the config system validate that `content.posts_dir` and related paths actually exist at startup? | ✅ Resolved | No. The config system validates the config schema. Directory existence is validated by the content pipeline when it initializes. Separation of concerns — config validates structure, consumers validate runtime preconditions. |
 | 6 | Should `defaults.yaml` be a separate file in `embed.FS` or should defaults be defined as Go struct literal zero-values? | ✅ Resolved | Separate YAML file in `defaults/config/defaults.yaml`. This keeps defaults human-readable, inspectable, and consistent with the overlay FS architecture. Go struct zero-values are not meaningful defaults (e.g., `int` zero is not a valid port). |
 | 7 | Should `server.*_timeout` have upper bounds or a `write_timeout ≥ read_timeout` rule? | ✅ Resolved | Not now. Only the 1s floor is enforced. The maxima this document used to list (60s, 300s, 600s) were never implemented and would refuse valid setups: some load balancers need a backend keep-alive above 600s, and large downloads to slow clients can need a write timeout above 300s. `net/http` does not require `write_timeout ≥ read_timeout`, but the write clock starts once the headers are read, so a handler that reads a slow body needs a write timeout that covers the body too. Upper bounds are tracked in #411. |
+| 8 | Should a second YAML document in `site.yaml` be refused or logged? | ✅ Resolved | Refused: silent loss is the defect — a WARN would still apply the first document and lose the settings. A document that is empty (`---` alone, or `~`) is not a second document. #486 |
+| 9 | Should `site.yaml` be read in any encoding, or UTF-8 only? | ✅ Resolved | UTF-8 only, with or without a byte order mark: the secret scan is a byte scan over text, and a UTF-16 file hides a token from it while yaml.v3 decodes the file. Refusing non-UTF-8 closes the blind spot. #487 |
 
 ---
 
