@@ -372,3 +372,138 @@ func TestStaticHome_RefusalWarnedAfterOvertakenRequest(t *testing.T) {
 		}
 	}
 }
+
+// TestHomeHandler_StaticHomepageMissingWarnedOncePerState: a missing static
+// homepage file logs one WARN for each published state, not one per visit
+// (#499). A content reload makes it worth repeating once.
+func TestHomeHandler_StaticHomepageMissingWarnedOncePerState(t *testing.T) {
+	log := captureDefaultLog(t)
+	root := t.TempDir() // no home.html at all
+	deps := staticHomeDeps(t, root, "missing.html")
+	for i := 0; i < 10; i++ {
+		rec := serveHome(t, deps)
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "posts=") {
+			t.Fatalf("GET / = %d %q, want the post list", rec.Code, rec.Body.String())
+		}
+	}
+	if got := strings.Count(log.String(), "static homepage file not found"); got != 1 {
+		t.Fatalf("missing-file WARNs = %d, want 1 for ten requests\n%s", got, log.String())
+	}
+	deps.SetIndex(deps.LoadIndex()) // a content reload
+	serveHome(t, deps)
+	if got := strings.Count(log.String(), "static homepage file not found"); got != 2 {
+		t.Fatalf("missing-file WARNs = %d, want 2 after a content reload\n%s", got, log.String())
+	}
+}
+
+// TestHomeHandler_StaticHomepageMissingThenRefusedLogsBoth: a missing file and
+// a refused link are different messages for an operator. Within one published
+// state, a file that is missing and then replaced by a refused link logs both
+// (#499): each message has its own slot, so the refusal is logged even though
+// the published state has not changed. After a reload the refusal logs once
+// more while the missing message stays at its one.
+func TestHomeHandler_StaticHomepageMissingThenRefusedLogsBoth(t *testing.T) {
+	log := captureDefaultLog(t)
+	root := t.TempDir()
+	writeHomeFile(t, filepath.Join(root, ".env"), "SECRET_TOKEN=home")
+	// Build the deps inline so the test keeps the overlay and can clear its
+	// negative cache without a content reload.
+	ofs, err := overlayfs.NewFromPaths("", root, "", nil)
+	if err != nil {
+		t.Fatalf("NewFromPaths: %v", err)
+	}
+	view, err := ofs.PublicSub(".")
+	if err != nil {
+		t.Fatalf("PublicSub: %v", err)
+	}
+	deps := testDeps(t, []*content.Post{makePost("a", "Alpha", nil)}, nil)
+	deps.Overlay = view
+	cfg := *deps.LoadConfig()
+	cfg.Site.Homepage = "static:home.html"
+	deps.SetConfig(&cfg)
+
+	// The file is missing: one WARN, not one per visit.
+	serveHome(t, deps)
+	serveHome(t, deps)
+	if got := strings.Count(log.String(), "static homepage file not found"); got != 1 {
+		t.Fatalf("missing-file WARNs = %d, want 1\n%s", got, log.String())
+	}
+
+	// The file appears as a refused link, within the same published state. Clear
+	// the overlay's negative cache so the link is seen without a reload; the
+	// refusal is a different message and logs once, even though the state key is
+	// unchanged.
+	if err := os.Symlink(".env", filepath.Join(root, "home.html")); err != nil {
+		t.Fatal(err)
+	}
+	checkFixtureLinks(t, root)
+	ofs.InvalidateAll()
+	rec := serveHome(t, deps)
+	if !strings.Contains(rec.Body.String(), "posts=") {
+		t.Fatalf("GET / = %q, want the post list", rec.Body.String())
+	}
+	if got := strings.Count(log.String(), "static homepage refused"); got != 1 {
+		t.Fatalf("refused WARNs = %d, want 1\n%s", got, log.String())
+	}
+	if got := strings.Count(log.String(), "static homepage file not found"); got != 1 {
+		t.Fatalf("missing-file WARNs = %d, want still 1\n%s", got, log.String())
+	}
+
+	// A content reload makes the refusal worth repeating once; the missing
+	// message stays at its one.
+	deps.SetIndex(deps.LoadIndex())
+	serveHome(t, deps)
+	if got := strings.Count(log.String(), "static homepage refused"); got != 2 {
+		t.Fatalf("refused WARNs = %d, want 2 after a content reload\n%s", got, log.String())
+	}
+	if got := strings.Count(log.String(), "static homepage file not found"); got != 1 {
+		t.Fatalf("missing-file WARNs = %d, want still 1\n%s", got, log.String())
+	}
+}
+
+// TestHomeHandler_PageHomepageMissingWarnedOncePerState: the page:<slug>
+// fallback logs one WARN for each published state, not one per visit (#499).
+func TestHomeHandler_PageHomepageMissingWarnedOncePerState(t *testing.T) {
+	log := captureDefaultLog(t)
+	deps := testDepsWithHomepage(t, []*content.Post{makePost("a", "Alpha", nil)}, nil, "page:nope")
+	for i := 0; i < 10; i++ {
+		rec := serveHome(t, deps)
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "posts=") {
+			t.Fatalf("GET / = %d %q, want the post list", rec.Code, rec.Body.String())
+		}
+	}
+	if got := strings.Count(log.String(), "homepage page not found"); got != 1 {
+		t.Fatalf("page WARNs = %d, want 1 for ten requests\n%s", got, log.String())
+	}
+	deps.SetIndex(deps.LoadIndex()) // a content reload
+	serveHome(t, deps)
+	if got := strings.Count(log.String(), "homepage page not found"); got != 2 {
+		t.Fatalf("page WARNs = %d, want 2 after a content reload\n%s", got, log.String())
+	}
+}
+
+// TestHomeHandler_StaticHomepageOverlayMissingWarnedOncePerState: the
+// overlay-not-configured fallback logs one WARN for each published state, not
+// one per visit (#499). A configuration reload makes it worth repeating once.
+func TestHomeHandler_StaticHomepageOverlayMissingWarnedOncePerState(t *testing.T) {
+	log := captureDefaultLog(t)
+	deps := testDepsWithHomepage(t, []*content.Post{makePost("a", "Alpha", nil)}, nil, "static:home.html")
+	if deps.Overlay != nil {
+		t.Fatal("the fixture must have no overlay")
+	}
+	for i := 0; i < 10; i++ {
+		rec := serveHome(t, deps)
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "posts=") {
+			t.Fatalf("GET / = %d %q, want the post list", rec.Code, rec.Body.String())
+		}
+	}
+	if got := strings.Count(log.String(), "overlay FS not configured"); got != 1 {
+		t.Fatalf("overlay WARNs = %d, want 1 for ten requests\n%s", got, log.String())
+	}
+	cfg := *deps.LoadConfig()
+	deps.SetConfig(&cfg) // a configuration reload
+	serveHome(t, deps)
+	if got := strings.Count(log.String(), "overlay FS not configured"); got != 2 {
+		t.Fatalf("overlay WARNs = %d, want 2 after a configuration reload\n%s", got, log.String())
+	}
+}

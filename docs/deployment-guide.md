@@ -3025,14 +3025,22 @@ strategy, a switch of a followed link in `--theme` or `--config` clears the cach
 starts a reload (see [What BlogFlow follows](#what-blogflow-follows)).
 
 BlogFlow sends no `Cache-Control` for files under `/static/`, so each browser decides
-when to ask whether its copy is still current. BlogFlow then compares the `ETag` of a
-built-in file, or the modification time of a file of your own. If the file of yours that
-it now serves is not newer than the browser's copy, the browser keeps showing the old
-one. This can happen with `cp -p`, `rsync -a`, an unpacked archive or a rollback to an
-older image, and when you remove a file and an older copy in another of your directories
-takes its place. To correct it, run `touch` on the file at its source, then copy it or
-build the image again. Build with `--no-cache`, because Docker's build cache ignores
-modification times.
+when to ask whether its copy is still current. Every file BlogFlow serves under
+`/static/`, built-in and your own, carries an `ETag` computed from the file's content; a
+file of your own on disk also carries a `Last-Modified`. A browser asks with the `ETag`,
+so a file you replace — with `cp -p`, `rsync -a`, an unpacked archive, a rollback to an
+older image, or an older copy of yours taking the place of a removed one — is sent again
+in full, even when the replacement carries an older modification time. A request for a
+file under `/static/` that carries only `If-Modified-Since`, with no `If-None-Match`, is
+answered with the file itself (200), which carries the `ETag`, so the client asks by
+`ETag` thereafter; the `/.well-known/security.txt` route serves `static/security.txt`
+under the same rules, `ETag` included. BlogFlow computes the `ETag` of a file of your own
+on its first request after a change or after a restart, and again whenever the file's
+modification time or size changes; on the machine measured that is about 0.07 ms for a
+17 KB stylesheet and about 4 ms per MB, each replica computing its own. The one shape
+BlogFlow cannot see is a replacement with the same modification time and the same size:
+it keeps the old `ETag`, and a browser that holds the earlier copy keeps showing it. The
+`touch`-at-the-source step this paragraph used to recommend is no longer needed.
 
 `site.homepage: "static:<path>"` may name an `index.html`. If the file is a link to a
 hidden file, BlogFlow shows the post list and logs `static homepage refused`. With
