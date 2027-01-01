@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"os"
 	"sync"
 	"time"
 
@@ -105,11 +107,25 @@ type contentInvalidator interface {
 	InvalidateAll()
 }
 
+// contentLayerLocator is implemented by overlayfs.OverlayFS. LayerDir("content")
+// returns the directory that the operator's content layer serves, and "" when
+// the overlay has no layer of that name: a start without --content builds the
+// embedded content into a layer named "defaults", not "content" (see
+// contentOverlay in main.go), so "" means "no operator content layer" and the
+// missing-directory guard does not apply.
+type contentLayerLocator interface {
+	LayerDir(string) string
+}
+
 // newContentReloader builds a ContentReloader that reloads config, theme
 // templates, and content (in that order), and after a successful content scan
 // drops the view series of content the new index no longer holds.
 // Config and theme reload failures are logged but do not prevent content
 // from being served — partial reload is better than no reload.
+// A site started with --content fails the reload when the content directory
+// is missing at the start of the reload, disappears during it, or cannot be
+// checked, and the previous content stays online; a start without --content
+// has no content layer and is not guarded.
 //
 // Reloads never overlap, so the snapshot published last comes from the reload that
 // started last among those that succeeded; one reloader belongs to one Deps.
@@ -128,6 +144,50 @@ func newContentReloader(
 	if !ok {
 		logger.Warn("content filesystem does not support cache invalidation; " +
 			"a path that missed during a sync may keep resolving to the embedded defaults until restart")
+	}
+	locator, okLoc := fsys.(contentLayerLocator)
+	if !okLoc {
+		logger.Warn("content filesystem does not report the content layer directory; " +
+			"a content directory that is missing at a reload will not stop the reload")
+	}
+
+	// The state of the content directory. Both guard call sites format their
+	// error from the classification, so neither sniffs the other's error text.
+	const (
+		contentDirOK = iota
+		contentDirMissing
+		contentDirNotDirectory
+		contentDirStatError
+	)
+
+	// contentDirGuard classifies the directory that the operator's content
+	// layer serves now: contentDirOK with dir "" when the overlay has no such
+	// layer (a start without --content); otherwise the directory and what is
+	// wrong with it — contentDirMissing when it is not there, contentDirNotDirectory
+	// when the path is not a directory, contentDirStatError (with the OS error)
+	// when it cannot be checked. The directory is read from the locator at each
+	// call, never captured: a sidecar relink installs a new directory
+	// mid-process, and the check after a scan must stat the directory that is
+	// current then.
+	contentDirGuard := func() (dir string, class int, statErr error) {
+		if locator == nil {
+			return "", contentDirOK, nil
+		}
+		dir = locator.LayerDir("content")
+		if dir == "" {
+			return "", contentDirOK, nil
+		}
+		info, err := os.Stat(dir)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return dir, contentDirMissing, nil
+			}
+			return dir, contentDirStatError, err
+		}
+		if !info.IsDir() {
+			return dir, contentDirNotDirectory, nil
+		}
+		return dir, contentDirOK, nil
 	}
 
 	var mu sync.Mutex
@@ -164,10 +224,39 @@ func newContentReloader(
 			}
 		}
 
+		// 2b. The content directory guard, before the scan: a scan of a missing
+		// content directory can answer "no content" — or whatever another layer
+		// answers, such as a theme's own `pages/` directory under the default
+		// `content.pages_dir` — and that answer would be published over a site
+		// that has content. The content scan is not run when the guard fails;
+		// the theme reload above may already have read through fsys.
+		if dir, class, statErr := contentDirGuard(); class != contentDirOK {
+			switch class {
+			case contentDirMissing:
+				return fmt.Errorf("content reload: content directory not found: %s", dir)
+			case contentDirNotDirectory:
+				return fmt.Errorf("content reload: content directory is not a directory: %s", dir)
+			default:
+				return fmt.Errorf("content reload: content directory: %w", statErr)
+			}
+		}
+
 		// 3. Content rescan.
 		newIdx, err := scanner.Scan(fsys)
 		if err != nil {
 			return fmt.Errorf("content reload: %w", err)
+		}
+
+		// 3b. The content directory guard, after the scan: a directory that
+		// disappeared during the scan leaves the scan's answer untrustworthy —
+		// another layer may have answered for the posts or pages the content
+		// directory held — so the scan result is not published. A directory that
+		// cannot be checked fails the reload the same way, with the OS error.
+		if dir, class, statErr := contentDirGuard(); class != contentDirOK {
+			if class == contentDirStatError {
+				return fmt.Errorf("content reload: content directory %s: %w", dir, statErr)
+			}
+			return fmt.Errorf("content reload: content directory %s disappeared during the scan", dir)
 		}
 
 		// 4. Rebuild search (if enabled at router build) and publish the

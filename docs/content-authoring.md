@@ -491,7 +491,12 @@ When a sync strategy triggers a reload, BlogFlow reads `site.yaml`, the theme
 templates and the content again. It converts the Markdown of all posts and pages
 at that time and keeps the result in memory, so a request for a post or page
 does not read its file. If BlogFlow cannot read the content, the previous
-content stays online, including posts that you deleted. To check that a deleted
+content stays online, including posts that you deleted. A site that you start
+with `--content` keeps its previous content online when the content directory
+is missing at the start of a reload, or disappears during it. To publish an
+empty site, keep the directory and remove its posts and pages: a directory
+that exists is served even when it holds no posts or pages. A start without
+`--content` is not affected. To check that a deleted
 post is offline, see [Removing a post](deployment-guide.md#removing-a-post).
 
 ---
