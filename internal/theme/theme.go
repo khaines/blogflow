@@ -69,20 +69,20 @@ func (e *Engine) Render(ctx context.Context, w io.Writer, name string, data any)
 	ctx, span := tracer.Start(ctx, "theme.Render")
 	defer span.End()
 	span.SetAttributes(attribute.String("theme.template_name", name))
+	// No error text on the span: it can quote a page-data value, and the export filter
+	// covers neither status text nor events. The five texts are what operators search for.
 
 	pages := *e.pages.Load()
 	entry, ok := pages[name]
 	if !ok {
 		err := fmt.Errorf("theme: template %q not found", name)
-		span.SetStatus(codes.Error, err.Error())
-		span.RecordError(err)
+		span.SetStatus(codes.Error, "template not found")
 		return err
 	}
 	// A page template that did not compile answers on its own route with the
 	// parse error, exactly as it did when parsing happened per request.
 	if entry.err != nil {
-		span.SetStatus(codes.Error, entry.err.Error())
-		span.RecordError(entry.err)
+		span.SetStatus(codes.Error, "template parse failed")
 		return entry.err
 	}
 	page := entry.tmpl
@@ -91,22 +91,19 @@ func (e *Engine) Render(ctx context.Context, w io.Writer, name string, data any)
 	select {
 	case <-ctx.Done():
 		err := ctx.Err()
-		span.SetStatus(codes.Error, err.Error())
-		span.RecordError(err)
+		span.SetStatus(codes.Error, "render cancelled")
 		return err
 	default:
 	}
 
 	var buf bytes.Buffer
 	if err := page.ExecuteTemplate(&buf, "templates/base.html", data); err != nil {
-		span.SetStatus(codes.Error, err.Error())
-		span.RecordError(err)
+		span.SetStatus(codes.Error, "template execution failed")
 		return err
 	}
 	_, writeErr := buf.WriteTo(w)
 	if writeErr != nil {
-		span.SetStatus(codes.Error, writeErr.Error())
-		span.RecordError(writeErr)
+		span.SetStatus(codes.Error, "response write failed")
 	}
 	return writeErr
 }
