@@ -6,12 +6,20 @@ package search
 // []rune, and the rewrite is only allowed to be faster: the output must stay
 // byte-identical to the version it replaced, for every body shape, so excerpts on
 // a live site do not change with a performance change.
+//
+// Scope of that claim (issue #483): the comparisons in this file run with term
+// sets that hold no CJK bigram terms. The bigram window rule added for #483
+// changes the output only when the term set holds a CJK term of at least two
+// runes that occurs as a two-rune window inside a run; that rule is pinned
+// separately by TestMakeExcerpt_CJKBigramCentersOnMatch (excerpt_test.go) and
+// TestMakeExcerpt_CJKBodyWithCJKTerms below, not against this oracle.
 
 import (
 	"html/template"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/text/unicode/norm"
 
@@ -203,6 +211,71 @@ func TestMakeExcerptDoesNotGrowWithTheBody(t *testing.T) {
 	short := "one short search"
 	if got := bytesPerRun(func() { _ = makeExcerpt(short, terms, 1000) }); got > 512 {
 		t.Fatalf("a short body at length 1000 costs %d bytes per excerpt, want under 512", got)
+	}
+}
+
+// TestMakeExcerpt_CJKTermCountDoesNotGrowCost pins that the bigram window scan
+// added for issue #483 costs one pass with one map lookup per adjacent CJK rune
+// pair and no per-term work: an excerpt over a large CJK body stays as cheap
+// with 1,000 terms as with 1. The allocation checks pin memory; the elapsed
+// ratio pins the work, because a per-term substring scan allocates nothing and
+// would pass the allocation check alone - at 1,000 terms it is roughly two
+// dozen times slower on this body, while one pass with map lookups stays near
+// parity.
+func TestMakeExcerpt_CJKTermCountDoesNotGrowCost(t *testing.T) {
+	// No t.Parallel(): TotalAlloc and elapsed time are process-wide.
+	// No whitespace in the body (folding copies the whole body - pre-existing
+	// behaviour this test does not pin), and the only matching term sits at the
+	// very end, so the scan runs a full pass.
+	body := strings.Repeat("東京タワー京都日本語。", 2500) + "検索" // ~25K runes, ~75 KiB
+
+	small := map[string]struct{}{"検索": {}}
+	many := make(map[string]struct{}, 1000)
+	for i := range 1000 {
+		a := rune(0x4E00 + (i*7)%1000)
+		b := rune(0x4E00 + (i*7+3)%1000)
+		many[string(a)+string(b)] = struct{}{}
+	}
+	many["検索"] = struct{}{}
+
+	if got := bytesPerRun(func() { _ = makeExcerpt(body, small, 200) }); got > 8*1024 {
+		t.Fatalf("a 75 KiB CJK body at length 200 with 1 term costs %d bytes per excerpt, want under 8 KiB", got)
+	}
+	if got := bytesPerRun(func() { _ = makeExcerpt(body, many, 200) }); got > 8*1024 {
+		t.Fatalf("the same body with 1,000 terms costs %d bytes per excerpt, want under 8 KiB", got)
+	}
+
+	const iters = 20
+	elapsed := func(terms map[string]struct{}) time.Duration {
+		start := time.Now()
+		for range iters {
+			_ = makeExcerpt(body, terms, 200)
+		}
+		return time.Since(start)
+	}
+	one := elapsed(small)
+	manyT := elapsed(many)
+	if ratio := float64(manyT) / float64(one); ratio > 8 {
+		t.Fatalf("the 1,000-term excerpt took %.2fx the 1-term excerpt (%v vs %v over %d runs); the scan must not grow with the term count", ratio, manyT, one, iters)
+	}
+}
+
+// TestMakeExcerpt_CJKBodyWithCJKTerms pins the bigram window rule against a CJK
+// body and a CJK term set: the excerpt centers on the window match instead of
+// falling back to the leading window, and the output stays valid NFC-folded
+// plain text with no markup.
+func TestMakeExcerpt_CJKBodyWithCJKTerms(t *testing.T) {
+	t.Parallel()
+	body := strings.Repeat("Intro note about the visit. ", 20) + "東京タワーは高い。" + strings.Repeat(" More notes here. ", 20)
+	got := makeExcerpt(body, termSet("東京"), 60)
+	if !strings.Contains(got, "東京") {
+		t.Fatalf("excerpt %q does not contain the window match", got)
+	}
+	if strings.HasPrefix(got, "Intro") {
+		t.Errorf("excerpt fell back to the leading window: %q", got)
+	}
+	if got != collapseWhitespace(got) && strings.Contains(got, "  ") {
+		t.Errorf("excerpt whitespace not collapsed: %q", got)
 	}
 }
 

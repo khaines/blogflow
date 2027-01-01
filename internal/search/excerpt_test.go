@@ -3,6 +3,7 @@ package search
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func termSet(terms ...string) map[string]struct{} {
@@ -61,6 +62,48 @@ func TestMakeExcerpt_Unicode(t *testing.T) {
 	// Ensure we did not split a multi-byte rune (valid UTF-8 result).
 	if !isValidRunes(got) {
 		t.Errorf("excerpt contains invalid runes: %q", got)
+	}
+}
+
+// TestMakeExcerpt_CJKBigramCentersOnMatch is the reader-facing condition for
+// issue #483: a bigram term inside a longer CJK run centers the excerpt on the
+// match instead of falling back to the leading window.
+func TestMakeExcerpt_CJKBigramCentersOnMatch(t *testing.T) {
+	filler := strings.Repeat(" introductory note about the visit ", 10)
+	plain := filler + "東京タワー is tall. " + filler
+	got := makeExcerpt(plain, termSet("東京"), 60)
+	if !strings.Contains(got, "東京") {
+		t.Fatalf("excerpt %q does not contain the bigram match", got)
+	}
+	// Centered on the match, not the leading window: the excerpt must not
+	// start with the filler's first word when the match sits in the middle.
+	if strings.HasPrefix(got, "introductory") {
+		t.Errorf("excerpt fell back to the leading window: %q", got)
+	}
+	if !strings.HasPrefix(got, "…") || !strings.HasSuffix(got, "…") {
+		t.Errorf("expected leading and trailing ellipsis, got %q", got)
+	}
+	if !isValidRunes(got) {
+		t.Errorf("excerpt contains invalid runes: %q", got)
+	}
+}
+
+// TestMakeExcerpt_CJKBigramMultiByteSafety: the window scan must cut only on
+// rune boundaries of multi-byte text, including astral runes next to the CJK
+// segment it scans.
+func TestMakeExcerpt_CJKBigramMultiByteSafety(t *testing.T) {
+	plain := strings.Repeat("\U0001F600 ", 40) + "東京タワーは高い。" + strings.Repeat(" tail", 40)
+	got := makeExcerpt(plain, termSet("東京"), 20)
+	if !utf8.ValidString(got) {
+		t.Fatalf("excerpt is not valid UTF-8: %q", got)
+	}
+	if !strings.Contains(got, "東京") {
+		t.Errorf("excerpt %q missing the match", got)
+	}
+	for _, r := range got {
+		if r == '\uFFFD' {
+			t.Errorf("excerpt contains a replacement rune (split rune): %q", got)
+		}
 	}
 }
 

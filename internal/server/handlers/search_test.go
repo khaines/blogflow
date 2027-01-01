@@ -6,6 +6,7 @@ import (
 	"html/template"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -277,4 +278,84 @@ func TestSearchHandlerCacheControl(t *testing.T) {
 			}
 		})
 	}
+}
+
+// cjkFixture is the exact post from issue #483: title "A visit guide", tag
+// 日本語, body containing 東京タワー, 京都 and 日本語.
+func cjkFixture() *content.Post {
+	return mkSearchPost("tokyo-guide", "A visit guide", []string{"日本語"}, 1,
+		"<p>東京タワー is a tower. The city of 京都 is nearby.</p><p>Some 日本語 text about the tower and the city.</p>")
+}
+
+// TestSearchHandler_CJKSubstringQueriesFindThePost runs the issue's five
+// searches at handler level: the full runs found before the change, and the
+// substrings inside CJK runs that the change adds (issue #483).
+func TestSearchHandler_CJKSubstringQueriesFindThePost(t *testing.T) {
+	deps := searchDeps(t, true, cjkFixture())
+	for _, q := range []string{"東京タワー", "東京", "タワー", "日本語", "日本"} {
+		rec := doSearch(t, deps, "/search?q="+q)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("q=%s: status = %d, want 200", q, rec.Code)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, `href="/posts/tokyo-guide"`) {
+			t.Errorf("q=%s: post not found in results", q)
+		}
+		if strings.Contains(body, "No results") {
+			t.Errorf("q=%s: unexpected no-results state", q)
+		}
+	}
+}
+
+// TestSearchHandler_CJKQueriesNotRefusedByTermCap pins decision D4: the
+// max_query_terms cap counts the query's typed runs before CJK bigram
+// expansion, so a long CJK query is served, while a query with more than
+// max_query_terms typed runs is still refused with the unchanged message.
+func TestSearchHandler_CJKQueriesNotRefusedByTermCap(t *testing.T) {
+	deps := searchDeps(t, true, cjkFixture())
+
+	tests := []struct {
+		name   string
+		q      string
+		status int
+	}{
+		// 128-rune single CJK run: one typed term, served (not 400).
+		{"128-rune CJK run", strings.Repeat("東", 128), http.StatusOK},
+		// A 40-rune CJK run containing the post's word returns results.
+		{"40-rune CJK run with results", strings.Repeat("東京タワー", 8), http.StatusOK},
+		// 31 typed runs (30 Latin + one 5-rune CJK run): within the cap.
+		{"31 typed runs with CJK", latinRuns(30) + " 東京タワー", http.StatusOK},
+		// 33 typed runs: over the cap, refused with the unchanged message.
+		{"33 typed runs", latinRuns(33), http.StatusBadRequest},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := doSearch(t, deps, "/search?q="+url.QueryEscape(tt.q))
+			if rec.Code != tt.status {
+				t.Fatalf("status = %d, want %d (body: %s)", rec.Code, tt.status, rec.Body.String())
+			}
+			if tt.status == http.StatusBadRequest {
+				if !strings.Contains(rec.Body.String(), "Search query is too complex. Please use fewer distinct words.") {
+					t.Errorf("missing the unchanged too-complex message")
+				}
+			}
+			if strings.Contains(tt.q, "タワー") && !strings.Contains(rec.Body.String(), `href="/posts/tokyo-guide"`) {
+				t.Errorf("q=%s: post not found in results", tt.q)
+			}
+		})
+	}
+}
+
+// latinRuns returns n distinct short Latin terms separated by spaces. The
+// terms stay short so the query itself stays under max_query_length and the
+// test exercises the term cap, not the length cap.
+func latinRuns(n int) string {
+	terms := ""
+	for i := range n {
+		if i > 0 {
+			terms += " "
+		}
+		terms += fmt.Sprintf("w%d", i)
+	}
+	return terms
 }
