@@ -233,6 +233,59 @@ func TestEnvOverrideInvalidMetricsPublic(t *testing.T) {
 	}
 }
 
+// #510: each of the two variables has parsing code of its own, and nothing
+// tested it. A good value reaches the configuration over another value in
+// site.yaml; a bad value stops the load.
+func TestEnvOverridePrivateHealth(t *testing.T) {
+	t.Setenv("BLOGFLOW_SERVER_PRIVATE_HEALTH", "true")
+	fsys := fstest.MapFS{
+		"site.yaml": &fstest.MapFile{Data: []byte("server:\n  private_health: false\n  ops_port: 9002\n")},
+	}
+	loader := NewLoader(fsys)
+	cfg, err := loader.Load()
+	if err != nil {
+		t.Fatalf("unexpected error for valid private_health: %v", err)
+	}
+	if !cfg.Server.PrivateHealth {
+		t.Error("server.private_health = false, want true")
+	}
+}
+
+func TestEnvOverrideInvalidPrivateHealth(t *testing.T) {
+	t.Setenv("BLOGFLOW_SERVER_PRIVATE_HEALTH", "yes")
+	fsys := fstest.MapFS{
+		"site.yaml": &fstest.MapFile{Data: []byte("server:\n  private_health: false\n  ops_port: 9002\n")},
+	}
+	loader := NewLoader(fsys)
+	if _, err := loader.Load(); err == nil || !strings.Contains(err.Error(), "BLOGFLOW_SERVER_PRIVATE_HEALTH") {
+		t.Errorf("expected an error naming BLOGFLOW_SERVER_PRIVATE_HEALTH, got %v", err)
+	}
+}
+
+func TestEnvOverrideTLSTerminated(t *testing.T) {
+	t.Setenv("BLOGFLOW_SERVER_TLS_TERMINATED", "false")
+	fsys := fstest.MapFS{
+		"site.yaml": &fstest.MapFile{Data: []byte("server:\n  tls_terminated: true\n")},
+	}
+	loader := NewLoader(fsys)
+	cfg, err := loader.Load()
+	if err != nil {
+		t.Fatalf("unexpected error for valid tls_terminated: %v", err)
+	}
+	if cfg.Server.TLSTerminated {
+		t.Error("server.tls_terminated = true, want false")
+	}
+}
+
+func TestEnvOverrideInvalidTLSTerminated(t *testing.T) {
+	t.Setenv("BLOGFLOW_SERVER_TLS_TERMINATED", "yes")
+	fsys := fstest.MapFS{}
+	loader := NewLoader(fsys)
+	if _, err := loader.Load(); err == nil || !strings.Contains(err.Error(), "BLOGFLOW_SERVER_TLS_TERMINATED") {
+		t.Errorf("expected an error naming BLOGFLOW_SERVER_TLS_TERMINATED, got %v", err)
+	}
+}
+
 func TestMetricsPublicFromYAML(t *testing.T) {
 	fsys := fstest.MapFS{
 		"site.yaml": &fstest.MapFile{Data: []byte("server:\n  metrics_public: true\n")},

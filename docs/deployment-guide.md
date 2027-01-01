@@ -4095,8 +4095,13 @@ deployment, change settings in Git, because it can undo a change made by hand:
   version, together with the version change.
 
 - **Fix empty variables.** The new version ignores a number, `true`/`false` or duration
-  variable that is set but empty, and names it in its log line `empty env vars ignored`.
-  With most of them, v0.5.0 does not start, and logs `cannot parse env var`. Give each one
+  variable that is set but empty, and an empty `BLOGFLOW_SYNC_BRANCH` or
+  `BLOGFLOW_SYNC_SPARSE_DIRS`, and names them in its log line `empty env vars ignored`.
+  With most of them, v0.5.0 does not start, and logs `cannot parse env var`. With the two
+  sync variables, v0.6.0 and older start and silently replace the `site.yaml` value: an
+  empty branch variable publishes `main` whatever `sync.branch` says, and an empty sparse
+  list checks out the whole repository, so directories left out on purpose, such as
+  `static/`, `templates/` and `scripts/`, become part of the published tree. Give each one
   the value that you want, or remove it. If an ops port variable is empty, set a port
   instead of removing it: see "Keep `/metrics` private" above.
 
@@ -4382,10 +4387,18 @@ BlogFlow does not start.
 For lists and texts, an empty variable does have an effect. BlogFlow does not start with
 an empty `BLOGFLOW_SERVER_CSP_*`, `BLOGFLOW_SERVER_OPS_HOST` or
 `BLOGFLOW_SERVER_CROSS_ORIGIN_RESOURCE_POLICY` variable or, with `sync.strategy: webhook`, an empty
-`BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS`. Any other empty list or text replaces the value from
-`site.yaml`. BlogFlow then does not start if the setting needs a value, such as
-`BLOGFLOW_SITE_BASE_URL`. The webhook secret, the Git token, the SSH key path and the two
-`_FILE` variables are different: if they are empty, they count as not set.
+`BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS`. An empty `BLOGFLOW_SYNC_BRANCH` or
+`BLOGFLOW_SYNC_SPARSE_DIRS` counts as not set instead: `sync.branch` or `sync.sparse_dirs`
+from `site.yaml` applies — for `sync.sparse_dirs`, the whole repository when `site.yaml`
+sets no list — and the log line `empty env vars ignored` names the variable. To check out
+the whole repository on purpose, set `sync.sparse_dirs: []` in `site.yaml` or remove the
+key. A `BLOGFLOW_SYNC_SPARSE_DIRS` that names no directory — only spaces or commas, or
+dot forms such as `.` and `posts/..` — or that holds an absolute entry or one that leaves
+the repository, such as `/` or `../etc`, is an error, and BlogFlow does not start.
+Any other empty list or text replaces the value from `site.yaml`.
+BlogFlow then does not start if the setting needs a value, such as `BLOGFLOW_SITE_BASE_URL`.
+The webhook secret, the Git token, the SSH key path and the two `_FILE` variables are
+different: if they are empty, they count as not set.
 
 | Variable | Description | Default | Used by |
 |---|---|---|---|

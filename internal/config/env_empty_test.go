@@ -39,11 +39,11 @@ func TestEmptyEnvVarClasses(t *testing.T) {
 	classes := map[string]string{
 		"unset": "CACHE_ENABLED SERVER_HSTS_MAX_AGE SERVER_IDLE_TIMEOUT SERVER_METRICS_PORT SERVER_METRICS_PUBLIC " +
 			"SERVER_OPS_PORT SERVER_PORT SERVER_PRIVATE_HEALTH SERVER_READ_TIMEOUT SERVER_TLS_TERMINATED " +
-			"SERVER_WRITE_TIMEOUT SYNC_ALLOW_INSECURE_REPO SYNC_CLONE_DEPTH SYNC_POLL_INTERVAL " +
-			"SYNC_WEBHOOK_RATE_LIMIT WEBHOOK_SECRET",
+			"SERVER_WRITE_TIMEOUT SYNC_ALLOW_INSECURE_REPO SYNC_BRANCH SYNC_CLONE_DEPTH SYNC_POLL_INTERVAL " +
+			"SYNC_SPARSE_DIRS SYNC_WEBHOOK_RATE_LIMIT WEBHOOK_SECRET",
 		"refused": "SERVER_CROSS_ORIGIN_RESOURCE_POLICY SERVER_OPS_HOST SERVER_CSP_FONT_SRC SERVER_CSP_IMG_SRC SERVER_CSP_STYLE_SRC SYNC_WEBHOOK_ALLOWED_IPS",
 		"value": "CONTENT_PAGES_DIR CONTENT_POSTS_DIR FEED_TYPE SITE_BASE_URL SITE_DESCRIPTION " +
-			"SITE_HOMEPAGE SITE_TITLE SYNC_BRANCH SYNC_REPO SYNC_SPARSE_DIRS SYNC_STRATEGY",
+			"SITE_HOMEPAGE SITE_TITLE SYNC_REPO SYNC_STRATEGY",
 	}
 	seen := map[string]string{}
 	for class, names := range classes {
@@ -198,6 +198,84 @@ func TestEmptyEnvVarsIgnoredLog(t *testing.T) {
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("log lacks %s:\n%s", want, got)
+		}
+	}
+}
+
+// The two sync variables join the ignored list by name, in the sorted order the
+// log line prints. Separate from TestEmptyEnvVarsIgnoredLog so the pinned pair
+// there stays as it is.
+func TestEmptySyncVarsNamedInIgnoredLog(t *testing.T) {
+	var logs bytes.Buffer
+	t.Setenv("BLOGFLOW_SYNC_BRANCH", "")
+	t.Setenv("BLOGFLOW_SYNC_SPARSE_DIRS", "")
+	if _, err := loadYAML("", WithLogger(slog.New(slog.NewTextHandler(&logs, nil)))); err != nil {
+		t.Fatal(err)
+	}
+	want := `level=WARN msg="empty env vars ignored" count=2 vars="[BLOGFLOW_SYNC_BRANCH BLOGFLOW_SYNC_SPARSE_DIRS]" hint=`
+	if got := logs.String(); !strings.Contains(got, want) {
+		t.Errorf("log lacks %s:\n%s", want, got)
+	}
+}
+
+// A value that names no directory is refused, not a silent full checkout: the
+// empty variable counts as not set, and a value of only spaces or commas, of
+// only dot forms, or holding an absolute or traversing entry stops the load.
+// The error names the variable, the class of the refusal and both remedies.
+// Entries that name a directory are stored cleaned, even when they mix with
+// dropped ones.
+func TestSyncSparseDirsWhitespaceValueIsRefused(t *testing.T) {
+	const yaml = "sync: {sparse_dirs: [posts]}\n"
+	const remedy = "Remove it to use sync.sparse_dirs from site.yaml, or give it a value"
+	// Each refused value states the class of its refusal, so a swapped error
+	// message fails too.
+	refused := []struct{ value, phrase string }{
+		// No directory names remain after the normalization.
+		{" ", "lists no directories"},
+		{",", "lists no directories"},
+		{" , ", "lists no directories"},
+		{".", "lists no directories"},
+		{"./", "lists no directories"},
+		{"./.", "lists no directories"},
+		{"posts/..", "lists no directories"},
+		{",., ", "lists no directories"},
+		// An absolute or path-traversing entry.
+		{"/", "absolute or leaves the repository"},
+		{"../etc", "absolute or leaves the repository"},
+		{"posts,/etc/passwd", "absolute or leaves the repository"},
+		{"posts,../../x", "absolute or leaves the repository"},
+	}
+	for _, c := range refused {
+		t.Setenv("BLOGFLOW_SYNC_SPARSE_DIRS", c.value)
+		_, err := loadYAML(yaml)
+		if err == nil {
+			t.Errorf("value %q: accepted, want refused", c.value)
+			continue
+		}
+		for _, want := range []string{"BLOGFLOW_SYNC_SPARSE_DIRS", remedy, c.phrase, "BlogFlow checks out the whole repository"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("value %q: err lacks %q: %v", c.value, want, err)
+			}
+		}
+	}
+	// Controls: a real list replaces the site.yaml value, entries that name a
+	// directory are stored cleaned, and the empty variable keeps the value.
+	for _, c := range [][2]string{
+		{"posts,pages", "posts,pages"},
+		{"posts,.", "posts"},
+		{"posts/", "posts"},
+		{"./posts", "posts"},
+		{"a/../posts", "posts"},
+		{"", "posts"},
+	} {
+		t.Setenv("BLOGFLOW_SYNC_SPARSE_DIRS", c[0])
+		cfg, err := loadYAML(yaml)
+		if err != nil {
+			t.Errorf("value %q: err = %v", c[0], err)
+			continue
+		}
+		if got := strings.Join(cfg.Sync.SparseDirs, ","); got != c[1] {
+			t.Errorf("value %q: got %q, want %q", c[0], got, c[1])
 		}
 	}
 }

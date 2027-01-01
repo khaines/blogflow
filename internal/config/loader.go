@@ -411,16 +411,27 @@ var envMap = map[string]func(*Config, string) error{
 		return nil
 	},
 	"BLOGFLOW_SYNC_SPARSE_DIRS": func(c *Config, v string) error {
-		if v == "" {
-			c.Sync.SparseDirs = nil
-			return nil
-		}
 		parts := strings.Split(v, ",")
 		dirs := make([]string, 0, len(parts))
 		for _, p := range parts {
-			if d := strings.TrimSpace(p); d != "" {
-				dirs = append(dirs, d)
+			d := strings.TrimSpace(p)
+			if d == "" {
+				continue
 			}
+			// The same normalization the consumer runs (validateSparseDirs in
+			// internal/gitops): a dot form names no directory, and an absolute
+			// or traversing entry is refused here instead of at pull time.
+			cleaned := path.Clean(d)
+			if cleaned == "." || cleaned == "" {
+				continue
+			}
+			if path.IsAbs(cleaned) || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.Contains(cleaned, "/../") {
+				return errors.New("env var BLOGFLOW_SYNC_SPARSE_DIRS is set but contains a directory entry that is absolute or leaves the repository. Remove it to use sync.sparse_dirs from site.yaml, or give it a value naming directories inside the repository. If you remove it and sync.sparse_dirs is not set, BlogFlow checks out the whole repository")
+			}
+			dirs = append(dirs, cleaned)
+		}
+		if len(dirs) == 0 {
+			return errors.New("env var BLOGFLOW_SYNC_SPARSE_DIRS is set but lists no directories. Remove it to use sync.sparse_dirs from site.yaml, or give it a value. If you remove it and sync.sparse_dirs is not set, BlogFlow checks out the whole repository")
 		}
 		c.Sync.SparseDirs = dirs
 		return nil
@@ -543,7 +554,10 @@ var secretEnvVars = map[string]bool{
 // An empty variable is in one of three classes; a new one states its class in
 // TestEmptyEnvVarClasses:
 //   - unset: int, bool, and duration by meaning (POLL_INTERVAL is a string in Go),
-//     and the webhook secret (through envfile);
+//     the webhook secret (through envfile), and a string or list whose empty
+//     value would silently widen what is published or change what is served:
+//     an empty SYNC_BRANCH is checked out as "main", an empty SYNC_SPARSE_DIRS
+//     as the whole repository;
 //   - refused: a string or list that limits who can reach BlogFlow, or what
 //     browsers may load or embed (the allowlist only with the webhook strategy;
 //     with any other it is a value, with a WARN);
@@ -555,7 +569,8 @@ var unsetWhenEmpty = map[string]bool{
 	"BLOGFLOW_SERVER_PORT": true, "BLOGFLOW_SERVER_PRIVATE_HEALTH": true,
 	"BLOGFLOW_SERVER_READ_TIMEOUT": true, "BLOGFLOW_SERVER_TLS_TERMINATED": true,
 	"BLOGFLOW_SERVER_WRITE_TIMEOUT": true, "BLOGFLOW_SYNC_ALLOW_INSECURE_REPO": true,
-	"BLOGFLOW_SYNC_CLONE_DEPTH": true, "BLOGFLOW_SYNC_POLL_INTERVAL": true,
+	"BLOGFLOW_SYNC_BRANCH": true, "BLOGFLOW_SYNC_CLONE_DEPTH": true,
+	"BLOGFLOW_SYNC_POLL_INTERVAL": true, "BLOGFLOW_SYNC_SPARSE_DIRS": true,
 	"BLOGFLOW_SYNC_WEBHOOK_RATE_LIMIT": true,
 }
 
