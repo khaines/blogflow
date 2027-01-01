@@ -230,7 +230,11 @@ func (si *SearchIndex) markTruncated(reason TruncationReason) {
 }
 
 // buildDoc tokenizes a post's title, tags, and body into per-field capped term
-// frequencies and the union of terms across fields.
+// frequencies and the union of terms across fields. CJK-class segments inside
+// each token additionally contribute their overlapping bigrams (issue #483),
+// so a query of a few CJK runes finds a word inside a longer run. The whole
+// run stays a term alongside its bigrams, so full-run search and the field
+// weights of today are unchanged.
 func buildDoc(post *content.Post) *docBuild {
 	d := &docBuild{
 		titleTF: map[string]uint8{},
@@ -238,11 +242,11 @@ func buildDoc(post *content.Post) *docBuild {
 		bodyTF:  map[string]uint8{},
 		terms:   map[string]struct{}{},
 	}
-	addField(d.titleTF, d.terms, tokenize(post.Title))
+	addField(d.titleTF, d.terms, expandWithCJKBigrams(tokenize(post.Title)))
 	for _, tag := range post.Tags {
-		addField(d.tagTF, d.terms, tokenize(tag))
+		addField(d.tagTF, d.terms, expandWithCJKBigrams(tokenize(tag)))
 	}
-	addField(d.bodyTF, d.terms, tokenize(post.PlainText()))
+	addField(d.bodyTF, d.terms, expandWithCJKBigrams(tokenize(post.PlainText())))
 	return d
 }
 

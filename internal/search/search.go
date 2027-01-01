@@ -106,8 +106,11 @@ func (si *SearchIndex) Search(ctx context.Context, src *content.Index, query str
 		offset = 0
 	}
 
-	terms := parseQueryTerms(query)
-	if len(terms) > si.cfg.MaxQueryTerms {
+	typed, terms := queryTerms(query)
+	if len(typed) > si.cfg.MaxQueryTerms {
+		// The cap counts the query's typed normalized runs BEFORE CJK bigram
+		// expansion (decision D4): expansion is bounded by max_query_length and
+		// must not turn a legitimate CJK query into a 400.
 		return SearchResponse{}, ErrQueryTooComplex
 	}
 
@@ -354,36 +357,71 @@ func makeExcerpt(plain string, termSet map[string]struct{}, length int) string {
 	return b.String()
 }
 
-// firstMatchByte returns the byte offset at which the first token that matches
-// any query term begins, or -1 if none match. Matching is case-insensitive;
-// tokens are compared against the normalized term set. It stops at the first
-// match, and it copies no part of the body except a token it lower-cases to
-// compare.
+// firstMatchByte returns the byte offset at which the first match begins, or
+// -1 if none. Two matching rules run in one left-to-right pass, mirroring the
+// index's term semantics: a term matches as a whole token run (case-insensitive,
+// compared after ToLower, which is needed only for scripts with case), and a
+// CJK-class term of at least two runes additionally matches as a two-rune window
+// inside a run (issue #483). The window match is deferred to the end of the
+// token run that holds it, so a whole-run term and a bigram of the same run
+// resolve to the earlier (whole-run) offset, and the earliest match across runs
+// keeps its ordering. The window comparison uses the original bytes of display
+// directly - inside a CJK segment every rune is case-invariant and display is
+// already NFC - with one map lookup per adjacent pair, never a per-term
+// substring search, and never on a lowercased copy whose byte length could
+// differ from the original. The returned offset is always a rune boundary of s.
+// It never copies any part of the body except the whole-run token it
+// lower-cases to compare.
 func firstMatchByte(s string, termSet map[string]struct{}) int {
 	if len(termSet) == 0 {
 		return -1
 	}
-	startByte := -1
+	runStart := -1
+	prevRune := rune(-1)
+	prevStart := -1
+	windowMatch := -1 // first two-rune window match seen in the current run
 	for i, r := range s {
 		if isTokenRune(r) {
-			if startByte < 0 {
-				startByte = i
+			// Two-rune CJK window starting at prevStart, when prev and r are
+			// adjacent CJK runes of the same run.
+			if windowMatch < 0 && isCJKRune(r) && isCJKRune(prevRune) && prevStart >= 0 {
+				if _, ok := termSet[s[prevStart:i+utf8.RuneLen(r)]]; ok {
+					windowMatch = prevStart
+				}
 			}
-			continue
-		}
-		if startByte >= 0 {
-			if _, ok := termSet[strings.ToLower(s[startByte:i])]; ok {
-				return startByte
+			if runStart < 0 {
+				runStart = i
 			}
-			startByte = -1
+		} else if runStart >= 0 {
+			if at, ok := resolveRunMatch(runStart, s[runStart:i], termSet, windowMatch); ok {
+				return at
+			}
+			runStart = -1
+			windowMatch = -1
 		}
+		prevRune = r
+		prevStart = i
 	}
-	if startByte >= 0 {
-		if _, ok := termSet[strings.ToLower(s[startByte:])]; ok {
-			return startByte
+	if runStart >= 0 {
+		if at, ok := resolveRunMatch(runStart, s[runStart:], termSet, windowMatch); ok {
+			return at
 		}
 	}
 	return -1
+}
+
+// resolveRunMatch resolves one token run's match at its end: the whole-run term
+// wins when it matches (its offset is never after the window's, so it is the
+// smaller of the two), else the first window match seen in the run, else no
+// match.
+func resolveRunMatch(runStart int, run string, termSet map[string]struct{}, windowMatch int) (int, bool) {
+	if _, ok := termSet[strings.ToLower(run)]; ok {
+		return runStart, true
+	}
+	if windowMatch >= 0 {
+		return windowMatch, true
+	}
+	return 0, false
 }
 
 // backRunes returns the byte offset n runes before at, clamped to the start of

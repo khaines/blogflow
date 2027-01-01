@@ -900,7 +900,7 @@ search:
   max_results: 20        # results per page
   min_query_length: 2    # minimum normalized query runes
   max_query_length: 128  # maximum normalized query runes
-  max_query_terms: 32    # maximum unique normalized query terms
+  max_query_terms: 32    # maximum unique query runs, counted before CJK bigram expansion
   excerpt_length: 200    # excerpt display runes
   max_docs: 10000        # index admission caps (memory safety)
   max_tokens: 2000000
