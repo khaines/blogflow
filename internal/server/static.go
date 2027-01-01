@@ -9,6 +9,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/khaines/blogflow/internal/overlayfs"
@@ -100,13 +101,27 @@ func (s safeStaticFS) Open(name string) (fs.File, error) {
 	return f, nil
 }
 
-// newStaticHandler serves fsys through safeStaticFS, with an
-// ETag for every embedded file.
+// newStaticHandler serves fsys through safeStaticFS, with an ETag for every
+// file: a built-in file's tag is a hash of its content, kept for the process
+// lifetime, and a file on disk gets a tag of its content too, computed again
+// when the file's modification time or size changes (#495).
 func newStaticHandler(fsys fs.FS) http.Handler {
 	safe := newSafeStaticFS(fsys)
 	tags := &sync.Map{} // name -> ETag of an embedded file
+	disk := &sync.Map{} // name -> diskTag of a file on disk
+	// Both maps are keyed by name and never evicted: they hold at most one
+	// entry per distinct static name ever requested.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.FileServerFS(etagFS{fsys: safe, tags: tags, header: w.Header()}).ServeHTTP(w, r)
+		// net/http consults If-Modified-Since only when If-None-Match is absent,
+		// and the date rule answers 304 for a file that is not newer, which is
+		// wrong now that the content decides the tag: a client that never stored
+		// an ETag would keep a copy it should not. Such a request is answered
+		// with the file itself, which carries the ETag, so the client asks by
+		// ETag thereafter (#495). If-None-Match is never touched.
+		if r.Header.Get("If-None-Match") == "" {
+			r.Header.Del("If-Modified-Since")
+		}
+		http.FileServerFS(etagFS{fsys: safe, tags: tags, disk: disk, header: w.Header()}).ServeHTTP(w, r)
 	})
 }
 
@@ -115,12 +130,24 @@ func newStaticHandler(fsys fs.FS) http.Handler {
 type etagFS struct {
 	fsys   fs.FS
 	tags   *sync.Map
+	disk   *sync.Map
 	header http.Header
 }
 
-// Open sets ETag for a file of the embedded defaults. A file on disk has a Sys
-// value, an embedded one has none. Tags are kept by name, so a layer without Sys
-// must never change while the process runs.
+// diskTag is the cached ETag of a file on disk, with the modification time and
+// the size it was computed from: a file whose time or size changed is hashed
+// again. The time is the full modification time Stat reports, not the second
+// the Last-Modified header shows (#495).
+type diskTag struct {
+	etag    string
+	modtime time.Time
+	size    int64
+}
+
+// Open sets ETag for every file it serves. A file on disk has a Sys value, an
+// embedded one has none. The two caches are separate, so a name that moves
+// between a directory and the embedded defaults can never inherit the other
+// kind's tag.
 func (e etagFS) Open(name string) (fs.File, error) {
 	f, err := e.fsys.Open(name)
 	if err != nil {
@@ -132,8 +159,16 @@ func (e etagFS) Open(name string) (fs.File, error) {
 		return nil, err
 	}
 	if info.Sys() != nil {
+		tag, err := e.diskTag(name, info, f)
+		if err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		e.header.Set("ETag", tag)
 		return f, nil
 	}
+	// Tags of embedded files are kept by name, so a layer without Sys must
+	// never change while the process runs.
 	tag, ok := e.tags.Load(name)
 	if !ok {
 		sum := sha256.New()
@@ -150,6 +185,35 @@ func (e etagFS) Open(name string) (fs.File, error) {
 	}
 	e.header.Set("ETag", tag.(string))
 	return f, nil
+}
+
+// diskTag returns the cached ETag of a file on disk. The cache entry is reused
+// only while the modification time and the size are the ones the tag was
+// computed from; anything else hashes the file again. A replacement with the
+// same modification time AND the same size keeps the cached tag: the one shape
+// #495 leaves to the operator.
+func (e etagFS) diskTag(name string, info fs.FileInfo, f fs.File) (string, error) {
+	modtime, size := info.ModTime(), info.Size()
+	if cached, ok := e.disk.Load(name); ok {
+		if dt := cached.(diskTag); dt.modtime.Equal(modtime) && dt.size == size {
+			return dt.etag, nil
+		}
+	}
+	sum := sha256.New()
+	if _, err := io.Copy(sum, f); err != nil {
+		return "", err
+	}
+	// ServeContent reads the file from the start: put it back.
+	seeker, ok := f.(io.Seeker)
+	if !ok {
+		return "", fmt.Errorf("static: %s: file is not seekable", name)
+	}
+	if _, err := seeker.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
+	tag := fmt.Sprintf(`"%x"`, sum.Sum(nil)[:16])
+	e.disk.Store(name, diskTag{etag: tag, modtime: modtime, size: size})
+	return tag, nil
 }
 
 // isPublicStaticPath reports whether name is a slash-separated path in which no

@@ -71,11 +71,13 @@ type Deps struct {
 	// request that starts after it.
 	staticHTML atomic.Pointer[staticHome]
 
-	// staticHomeWarned holds the key of the state whose refusal of the static
-	// homepage was last logged: one WARN for each published state (requests that
-	// a publish overtook can add a few), so that an unauthenticated visitor to
-	// "/" cannot fill the log.
-	staticHomeWarned atomic.Pointer[xmlKey]
+	// staticHomeWarned limits the homepage fallback warnings to one WARN for
+	// each message for each published state (requests that a publish overtook
+	// can add a few), so that an unauthenticated visitor to "/" cannot fill the
+	// log. Each message has its own slot, so a state that changes which message
+	// fires logs the new message too, and an operator can still tell a missing
+	// file from a refused one.
+	staticHomeWarned homepageWarns
 
 	// inlineCSP and staticCSP are the two policies that replace the middleware's
 	// strict one: pages that show a Mermaid diagram from a post or page, and a
@@ -92,6 +94,34 @@ type Deps struct {
 type staticHome struct {
 	key  xmlKey
 	body []byte
+}
+
+// warnSlot is one homepage message's once-per-published-state log state: it
+// holds the key of the state whose message was last logged.
+type warnSlot struct {
+	key atomic.Pointer[xmlKey]
+}
+
+// first reports whether key is the first published state this slot has logged,
+// and claims it. The load-then-CAS lets a publish that overtook a request add a
+// few lines without silencing the next state.
+func (s *warnSlot) first(key xmlKey) bool {
+	last := s.key.Load()
+	if last != nil && *last == key {
+		return false
+	}
+	return s.key.CompareAndSwap(last, new(key))
+}
+
+// homepageWarns holds one warnSlot per homepage fallback message. The slots are
+// separate so the messages stay separate: an operator must be able to tell a
+// missing file from a refused one, and a published state that changes which
+// message fires logs the new message too.
+type homepageWarns struct {
+	refused warnSlot
+	missing warnSlot
+	page    warnSlot
+	overlay warnSlot
 }
 
 // NewDeps creates a Deps with the given dependencies.
@@ -290,8 +320,10 @@ func HomeHandler(deps *Deps) http.HandlerFunc {
 		idx := deps.LoadIndex()
 		page, ok := idx.PageBySlug[slug]
 		if !ok {
-			slog.WarnContext(r.Context(), "homepage page not found, falling back to post list",
-				"slug", slug, "homepage", hp)
+			if deps.staticHomeWarned.page.first(st.key) {
+				slog.WarnContext(r.Context(), "homepage page not found, falling back to post list",
+					"slug", slug, "homepage", hp)
+			}
 			listFallback(w, r)
 			return
 		}
@@ -322,8 +354,10 @@ func serveStaticHome(w http.ResponseWriter, r *http.Request, deps *Deps, key xml
 
 	filePath := strings.TrimPrefix(hp, "static:")
 	if deps.Overlay == nil {
-		slog.WarnContext(r.Context(), "static homepage: overlay FS not configured, falling back to post list",
-			"path", filePath, "homepage", hp)
+		if deps.staticHomeWarned.overlay.first(key) {
+			slog.WarnContext(r.Context(), "static homepage: overlay FS not configured, falling back to post list",
+				"path", filePath, "homepage", hp)
+		}
 		fallback(w, r)
 		return
 	}
@@ -335,7 +369,7 @@ func serveStaticHome(w http.ResponseWriter, r *http.Request, deps *Deps, key xml
 			// through, a link to a hidden file or directory. Warn once for each
 			// published state (see staticHomeWarned), because every visitor to
 			// "/" would otherwise log the same line.
-			if last := deps.staticHomeWarned.Load(); (last == nil || *last != key) && deps.staticHomeWarned.CompareAndSwap(last, new(key)) {
+			if deps.staticHomeWarned.refused.first(key) {
 				slog.WarnContext(r.Context(), "static homepage refused, falling back to post list",
 					"path", filePath, "homepage", hp)
 			}
@@ -343,9 +377,13 @@ func serveStaticHome(w http.ResponseWriter, r *http.Request, deps *Deps, key xml
 			return
 		}
 		// Not a refusal: the file is missing, unreadable, or the filesystem
-		// faulted. An unreadable file must not be reported as refused.
-		slog.WarnContext(r.Context(), "static homepage file not found, falling back to post list",
-			"path", filePath, "homepage", hp, "error", err)
+		// faulted. An unreadable file must not be reported as refused. Warn once
+		// for each published state, as the refusal above does, so that every
+		// visitor to "/" does not log the same line.
+		if deps.staticHomeWarned.missing.first(key) {
+			slog.WarnContext(r.Context(), "static homepage file not found, falling back to post list",
+				"path", filePath, "homepage", hp, "error", err)
+		}
 		fallback(w, r)
 		return
 	}
