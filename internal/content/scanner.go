@@ -147,8 +147,9 @@ func (s *Scanner) ScanContext(ctx context.Context, contentFS fs.FS, opts ...Scan
 	duration := time.Since(start)
 
 	if err != nil {
-		span.SetStatus(codes.Error, err.Error())
-		span.RecordError(err)
+		// No error text on the span: a scan error can quote a slug from front
+		// matter, and the export filter covers neither status text nor events.
+		span.SetStatus(codes.Error, "content scan failed")
 		return nil, err
 	}
 

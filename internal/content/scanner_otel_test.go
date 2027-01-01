@@ -2,11 +2,13 @@ package content
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"testing/fstest"
 
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
@@ -106,5 +108,61 @@ func TestScanContext_ErrorSetsSpanStatus(t *testing.T) {
 	}
 	if !found {
 		t.Error("expected 'content.Scan' span")
+	}
+}
+
+// TestScanContext_ErrorSpanCarriesNoErrorText is the pin for #461: the
+// content.Scan span answers a failed scan with a fixed status text and no
+// exception event, so a slug from front matter cannot reach a trace backend
+// through the span. The returned error keeps the full text, which is what the
+// caller's log holds. ScanContext has no production caller today; the binary
+// emits no content span. Reverting the site to err.Error() or RecordError
+// fails this test.
+func TestScanContext_ErrorSpanCarriesNoErrorText(t *testing.T) {
+	exp := setupTestTracer(t)
+
+	const marker = "MARKER461-SLUG"
+	fs := fstest.MapFS{
+		"posts/hello.md": &fstest.MapFile{Data: []byte(mkPost("Hello", marker, "2025-06-01", nil, false, "Body.\n"))},
+		"pages/hello.md": &fstest.MapFile{Data: []byte(mkPage("Hello Page", marker, 0, "Body.\n"))},
+	}
+
+	idx, err := newTestScanner().ScanContext(context.Background(), fs)
+	if idx != nil {
+		t.Fatalf("a failed scan must return no index, got %d posts", len(idx.Posts))
+	}
+	if err == nil {
+		t.Fatal("expected the slug-conflict error")
+	}
+	if !strings.Contains(err.Error(), marker) {
+		t.Fatalf("the returned error must still hold the marker for the log: %v", err)
+	}
+
+	var found bool
+	for _, s := range exp.GetSpans() {
+		if s.Name != "content.Scan" {
+			continue
+		}
+		found = true
+		if s.Status.Code != codes.Error {
+			t.Errorf("status code = %v, want Error", s.Status.Code)
+		}
+		if want := "content scan failed"; s.Status.Description != want {
+			t.Errorf("status = %q, want the fixed %q", s.Status.Description, want)
+		}
+		if len(s.Events) != 0 {
+			t.Errorf("span holds %d events, want none (no RecordError)", len(s.Events))
+		}
+		if strings.Contains(s.Status.Description, marker) {
+			t.Errorf("status carries the marker: %q", s.Status.Description)
+		}
+		for _, a := range s.Attributes {
+			if strings.Contains(fmt.Sprint(a.Value.AsInterface()), marker) {
+				t.Errorf("attribute %s carries the marker: %v", a.Key, a.Value.AsInterface())
+			}
+		}
+	}
+	if !found {
+		t.Error("expected a 'content.Scan' span")
 	}
 }

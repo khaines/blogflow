@@ -2045,8 +2045,8 @@ other lines also hold an address, for example as `ip`, `peer_ip` or inside `erro
 If [tracing](#tracing) is on, BlogFlow also sends spans to your OTLP endpoint, which another
 company may run. A request span holds, among other things, the path, the method, the `Host`
 name and port, and the browser's user agent. BlogFlow removes the query string and the
-visitor's IP address before it sends the span. If a config reload fails, the log holds the full
-error, and the span says only that the reload failed. The `trace_id` on the `request` line
+visitor's IP address before it sends the span. If a config reload or a template render fails, the
+log holds the full error, and the span says only which step failed. The `trace_id` on the `request` line
 links the line to its trace. If `OTEL_METRICS_EXPORTER` is set too, the `http.server.*` metrics
 carry the `trace_id` and `span_id` of some requests.
 
@@ -2089,8 +2089,9 @@ that are already stored. Delete those that you no longer need, also in backups.
 **Traces from v0.5.0.** v0.5.0 also sends the visitor's address (`client.address`,
 `network.peer.address`) to the trace backend, and does so again after a rollback. Search those
 traces for the address itself, because v0.5.0 writes no `trace_id` on the `request` line. Do
-not rely on `client.address` alone: a visitor can choose its value. If a config reload fails,
-v0.5.0 also sends the error text, which can quote an address from your `site.yaml`.
+not rely on `client.address` alone: a visitor can choose its value. If a config reload or a template
+render fails, v0.6.0 and older also send the error text, which can quote an address from your `site.yaml`
+or a value from your content.
 
 ---
 
@@ -2634,11 +2635,10 @@ OTEL_SERVICE_NAME=blogflow        # default: "blogflow"
 
 - HTTP requests (method, path, `Host` name, status, duration, user agent)
 - Content views — span attributes: `content.type`, `content.slug`, `content.title`, `content.tags`
-- Content scans (directory walk, front-matter parsing)
-- Git operations (clone, pull, diff)
-- Template rendering (template name, render duration)
+- Git operations (each sync, and the clone, pull or reclone it runs)
+- Template rendering (template name)
 - Config reloads (whether the reload succeeded)
-- Overlay FS resolution (layer lookups, cache hits/misses)
+- Search (counts only: terms, results, index documents and tokens, and whether the index was cut short)
 
 BlogFlow removes query strings and visitors' IP addresses from spans before it sends them.
 [Visitor data in logs and traces](#visitor-data-in-logs-and-traces) says what remains and how
