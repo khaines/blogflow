@@ -320,7 +320,7 @@ var Defaults fs.FS
 | Theme engine | `templates/partials/*.html` | `templates/partials/header.html` |
 | Config system | `config/defaults.yaml` | `config/defaults.yaml` |
 | HTTP server (static) | `static/**` — a regular file with a public name; no directory, no dot-prefixed element, no backup name | `static/css/main.css` |
-| Content pipeline | `content/pages/*.md` | `content/pages/about.md` |
+| Content pipeline | `posts/*.md` and `pages/*.md` at the overlay root (the directories named by `content.posts_dir` and `content.pages_dir`) | `pages/about.md` — embedded at `content/pages/about.md`; with `--content` unset the overlay mounts the defaults' `content` tree at the overlay root, so with the default `posts` and `pages` directories it is served at `/pages/about`; with `--content` set the defaults' `content` tree is not mounted at the overlay root, so with the default `posts` and `pages` directories the scanner does not walk it; a `content.pages_dir` that names `content/pages` reaches the file in the defaults layer |
 
 ### 2.6 Dependencies
 
@@ -367,7 +367,7 @@ var Defaults fs.FS
 | 2 | Default CSS served at expected path | No theme layer | Request `GET /static/css/main.css` | Returns CSS content with `Content-Type: text/css` |
 | 3 | Default config loaded on startup | No external config file | Inspect loaded config | Site title is "My Blog", posts per page is 10 |
 | 4 | Default 404 page rendered | No external volumes | Request `GET /nonexistent` | Returns 404 status with friendly HTML from `404.html` |
-| 5 | Default about page accessible | No external content | Request `GET /about` | Returns rendered HTML from `about.md` |
+| 5 | Default about page accessible | No external content, no `--content` | Request `GET /pages/about` | Returns rendered HTML from the embedded `about.md`, via the `GET /pages/{slug}` route |
 | 6 | Default favicon served | No theme layer | Request `GET /static/images/favicon.svg` | Returns SVG with `Content-Type: image/svg+xml` |
 | 7 | All template partials available | No theme layer | Render any page | Header, footer, post-meta, pagination partials resolve correctly |
 | 8 | Dark mode CSS applies automatically | Browser sends `prefers-color-scheme: dark` | Inspect rendered CSS | Dark mode custom properties are active |
