@@ -697,6 +697,11 @@ BlogFlow enforces strict secret hygiene:
   [Repository URL rules](deployment-guide.md#repository-url-rules).
 - **YAML scanning**: BlogFlow scans YAML files for common secret patterns
   (tokens, keys, passwords) and rejects them before parsing.
-- **YAML safety**: aliases (`*name`) are refused in `site.yaml`, and so are most
-  anchors (`&name`), to prevent billion-laughs denial-of-service attacks.
+- **YAML safety**: an alias (`*name`) is refused in `site.yaml`; anchors
+  (`&name`) are allowed, and plain text such as `Q &A` or `feature/*` inside a
+  value is accepted. `site.yaml` must be UTF-8 and hold one YAML document: a
+  second document after the first is refused unless it is empty (`---` alone,
+  or `~`); a file that holds only comments uses the defaults. The rule and the
+  error texts are in
+  [configuration system design](engineering/design/configuration-system.md).
 - **Config file size**: Limited to 1 MB.

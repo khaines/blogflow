@@ -227,7 +227,7 @@ func TestLoad_AnchorAlias(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			name:    "bare anchor",
+			name:    "anchor with a merge alias",
 			content: "defaults: &defaults\n  port: 8080\nserver:\n  <<: *defaults",
 			wantErr: true,
 		},

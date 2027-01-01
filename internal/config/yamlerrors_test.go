@@ -21,7 +21,34 @@ const (
 	nearHint    = " (the cause can be above or below it): " + syntaxHint
 	noLine      = "not valid YAML: look in line 1 first for a missing quote or bracket, a tab, or a value that needs quotes because it contains a colon followed by a space; if line 1 is correct, save the file as UTF-8 without control characters"
 	cidrText    = ": invalid IP or CIDR: use an address such as 192.0.2.10 or a range such as 192.0.2.0/24 ([0] is the first entry)"
+
+	secondDocLine   = ": a second document starts here and is not read: BlogFlow reads only the first document of site.yaml; remove everything after the first document"
+	secondDocNoLine = "a second document (a second --- line) follows the first and is not read: BlogFlow reads only the first document of site.yaml; remove everything after the first document"
+	encodingText    = "site.yaml is not UTF-8, or holds a zero byte: save the file as UTF-8, without a zero byte (a UTF-8 byte order mark is allowed); a UTF-16 file is not read"
+	secretKeyText   = "secret pattern detected in config file: yaml content (pattern: sensitive YAML key with inline value) — use environment variables instead"
 )
+
+// utf16File returns s as a UTF-16 file, with or without a byte order mark,
+// in either byte order. The fixtures are ASCII, so every character is one
+// byte plus a zero byte.
+func utf16File(s string, bom, bigEndian bool) string {
+	var out []byte
+	if bom {
+		if bigEndian {
+			out = append(out, 0xFE, 0xFF)
+		} else {
+			out = append(out, 0xFF, 0xFE)
+		}
+	}
+	for i := range len(s) {
+		if bigEndian {
+			out = append(out, 0, s[i])
+		} else {
+			out = append(out, s[i], 0)
+		}
+	}
+	return string(out)
+}
 
 func TestLoad_SiteYAMLErrorsHoldNoValue(t *testing.T) {
 	const parsing = "parsing site.yaml: "
@@ -52,10 +79,52 @@ func TestLoad_SiteYAMLErrorsHoldNoValue(t *testing.T) {
 		{"encoding", "site:\n  title: \x01canary9\n", parsing + noLine},
 		{"unknown anchor", "site:\n  title: [*canary9]\n", parsing + "a value starts with *, which YAML reads as a reference to an anchor that does not exist: put quotes around the value"},
 		{"merge of a text", "site:\n  <<: canary9\n", parsing + unreadable},
-		{"alias past the byte scan", "sync:\n  sparse_dirs: [&canary9 posts,*canary9]\n", parsing + "line 2" + aliasText},
+		{"alias in a flow list", "sync:\n  sparse_dirs: [&canary9 posts,*canary9]\n", parsing + "line 2" + aliasText},
+		{"alias in a block merge", "defaults: &canary9\n  port: 1\nserver:\n  <<: *canary9\n", parsing + "line 4" + aliasText},
+		// §5.4 "YAML input rules" lists one arm per row here; a new refusal arm needs a row and a sentence there.
+		{"second document", "site:\n  title: canary9\n---\nsite:\n  title: canary9\n", parsing + "line 3" + secondDocLine},
+		{"second document after a blank and a comment line", "site:\n  title: a\n\n# c\n---\nsite:\n  title: b\n", parsing + "line 5" + secondDocLine},
+		{"third document after a null one", "site:\n  title: a\n---\n~\n---\nsite:\n  title: canary9\n", parsing + "line 5" + secondDocLine},
+		{"second document with an undefined alias", "site:\n  title: a\n---\nsite:\n  title: *canary9\n", parsing + secondDocNoLine},
+		{"dots-separated second document", "site:\n  title: a\n...\nsite:\n  title: canary9\n", parsing + secondDocNoLine},
+		{"empty mapping second document", "site:\n  title: canary9\n---\n{}\n", parsing + "line 3" + secondDocLine},
+		{"second document with a tab as its first token", "site:\n  title: canary9\n---\n\tbad\n", parsing + "not valid YAML near line 4" + nearHint},
+		{"second document the decoder cannot read", "site:\n  title: canary9\n---\n[a\n", parsing + secondDocNoLine},
+		{
+			// The refusal is complete on its own: above 64 KiB it does not
+			// fall into the "cannot be read" text.
+			"second document above 64 KiB",
+			"site:\n  title: a\n" + strings.Repeat("# pad\n", 33000) + "---\nsite:\n  title: b\n",
+			parsing + "line 33003" + secondDocLine,
+		},
+		{"invalid UTF-8 byte with a token", "\x80site:\n  title: ghp_" + strings.Repeat("A", 36), encodingText},
+		{"BOM before a sensitive key", "\xef\xbb\xbfpassword: canary9\n", secretKeyText},
+		{
+			"UTF-16LE with BOM and a token",
+			utf16File("site:\n  title: ghp_"+strings.Repeat("A", 36)+"\n# canary9\n", true, false),
+			encodingText,
+		},
+		{
+			"UTF-16BE with BOM and a token",
+			utf16File("site:\n  title: ghp_"+strings.Repeat("A", 36)+"\n# canary9\n", true, true),
+			encodingText,
+		},
+		{
+			// Without the zero-byte check the file still fails, at the parse,
+			// with the generic text; this row asserts the fixed one.
+			"UTF-16LE without BOM and a token",
+			utf16File("site:\n  title: ghp_"+strings.Repeat("A", 36)+"\n# canary9\n", false, false),
+			encodingText,
+		},
+		{
+			"UTF-16BE without BOM and a token",
+			utf16File("site:\n  title: ghp_"+strings.Repeat("A", 36)+"\n# canary9\n", false, true),
+			encodingText,
+		},
+		{"stray zero byte", "site:\n  title: a\x00b\n", encodingText},
+		{"invalid UTF-8 byte", "site:\n  title: \x80\x80\n", encodingText},
 		{"%TAG", "%TAG !e! tag:canary9,2000:\n--- \nsite: {}\n", parsing + "a %TAG directive is not allowed: remove it"},
 		{"too many keys", "site:\n" + strings.Repeat("  canary9: 1\n", 175), parsing + "too many keys, or one key too many times: keep only the settings of BlogFlow, each one once"},
-		{"comments only", "# canary9\n", parsing + "the file holds only comments: add a setting, or empty the file to use the defaults"},
 		{
 			"more than five", strings.Repeat("canary9: 1\n", 1) + "a: 1\nb: 1\nc: 1\nd: 1\ne: 1\n",
 			parsing + "line 1: unknown key at the top level" + unknownHint + "; line 2: unknown key at the top level" + unknownHint +

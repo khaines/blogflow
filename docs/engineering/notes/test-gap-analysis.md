@@ -61,7 +61,11 @@ When template includes call references a partial that doesn't exist the system s
 
 ### 11\. YAML anchor/alias rejection test for DOS prevention ✅ [✓] Closed
 
-**Resolved**: `internal/config/config_test.go:220-260` (`TestLoad_AnchorAlias`) verifies bare anchors and aliases are rejected with errors mentioning anchors/aliases, while a quoted glob containing `*` is accepted. This covers the defense-in-depth check before YAML aliases can allocate expanded structures.
+**Resolved**: `TestLoad_AnchorAlias`, the canary table and `siteyaml_input_test.go` pin the
+rule as it stands: an alias is refused; a second document after the first is
+refused; an anchor, plain text such as `Q &A`, and a quoted glob containing
+`*` are accepted. The rule and its messages are in `configuration-system.md`
+§5.4.
 
 ### 12\. Hot-reload path through sync invalidating fewer layers 🔴 Open (no coverage)
 

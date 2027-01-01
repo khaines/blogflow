@@ -31,18 +31,87 @@ func decodeSiteYAML(data []byte, cfg *Config) error {
 	err := yamlsafe.Guard(func() error {
 		dec := yaml.NewDecoder(bytes.NewReader(data))
 		dec.KnownFields(true)
-		return dec.Decode(cfg)
+		if err := dec.Decode(cfg); err != nil {
+			return err
+		}
+		return checkForSecondDocument(dec)
 	})
 	switch {
 	case err == nil:
 		return nil
 	case errors.Is(err, io.EOF):
-		return siteError("the file holds only comments: add a setting, or empty the file to use the defaults")
+		// The file holds no document at all, as a file of only comments does:
+		// the defaults apply, as they do for an empty file.
+		return nil
+	}
+	// The second-document refusal is handled before the size and explanation
+	// fallbacks below: it is complete on its own, and a file above 64 KiB is
+	// refused the same way.
+	var second *secondDocumentError
+	if errors.As(err, &second) {
+		return second
+	}
+	switch {
 	case len(data) > maxExplainedSize:
 		return siteError("cannot be read. BlogFlow names the line only in a file up to 64 KiB: look for an unknown key, a key used twice, a value of the wrong kind, or text pasted in by mistake")
 	}
 	doc, _ := yamlsafe.Parse(data) // passed above
 	return siteError(explainSettings(doc))
+}
+
+// secondDocumentError refuses a document after the first that sets any value.
+// The error text never holds a key or a value of the file, and never wraps the
+// error of the second document: a parse error of that document can quote its
+// text, such as an undefined alias.
+type secondDocumentError struct {
+	// Line is the line the second document starts at, or 0 when the line is
+	// not known: the remainder of the file then cannot be parsed at all, or
+	// the decoder gave no line.
+	Line int
+}
+
+func (e *secondDocumentError) Error() string {
+	const prefix = "parsing site.yaml: "
+	const tail = "is not read: BlogFlow reads only the first document of site.yaml; remove everything after the first document"
+	if e.Line > 0 {
+		return prefix + fmt.Sprintf("line %d: a second document starts here and %s", e.Line, tail)
+	}
+	return prefix + "a second document (a second --- line) follows the first and " + tail
+}
+
+// checkForSecondDocument refuses a document after the first that sets any
+// value. A document that is empty — "---" alone, or "~" — is not a second
+// document: it holds no setting, and a trailing "---" is a common shape.
+// The later documents are read until one that sets a value is found or the
+// stream ends.
+//
+// Each later document is decoded into a *yaml.Node only, never into typed
+// values, so nothing in it is checked for repeated keys: the tree is bounded
+// by the 1 MB size limit of the whole file and gets no budget of its own.
+func checkForSecondDocument(dec *yaml.Decoder) error {
+	for {
+		var extra yaml.Node
+		err := dec.Decode(&extra)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			// The remainder after the first document cannot be parsed. It is
+			// still a second document, and the error is never quoted: it can
+			// hold the file's text.
+			return &secondDocumentError{}
+		}
+		if !isNullDocument(&extra) {
+			return &secondDocumentError{Line: extra.Line}
+		}
+	}
+}
+
+// isNullDocument reports whether a document holds no value: it holds no
+// content, or a single content node tagged !!null.
+func isNullDocument(doc *yaml.Node) bool {
+	return len(doc.Content) == 0 ||
+		(len(doc.Content) == 1 && doc.Content[0].ShortTag() == "!!null")
 }
 
 // maxExplainedSize bounds the second parse and the decodes that explain a
