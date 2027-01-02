@@ -230,6 +230,19 @@ func (l *Loader) Load() (*Config, error) {
 		return nil, err
 	}
 
+	// content.date_format: a value with no Go date-format element would be
+	// printed as it stands (YYYY-MM-DD prints YYYY-MM-DD), so it never reaches
+	// the templates: replace it with the default layout and name the setting in
+	// one WARN. "" is skipped — the Validate above already refuses it, and a
+	// failed-Validate load returns before this point, so it logs no date_format
+	// WARN. Runs on every Load, so startup and every reload each log one line
+	// while such a value stands. No part of the value is echoed.
+	if cfg.Content.DateFormat != "" && !hasDateLayout(cfg.Content.DateFormat) {
+		l.logger.Warn("content.date_format has no date layout, so the default layout is used",
+			"hint", `the value is a Go time layout, for example 2006-01-02 or January 2, 2006; see "Date Format" in docs/content-authoring.md`)
+		cfg.Content.DateFormat = Default().Content.DateFormat
+	}
+
 	// No warning here about sync.allow_insecure_repo. Load runs before the flag
 	// overrides and again on every reload, so a warning emitted here could name a
 	// value that is not in use, or repeat itself. The process warns once at
@@ -246,6 +259,26 @@ func (l *Loader) Load() (*Config, error) {
 
 // utf8BOM is the UTF-8 byte order mark, which a site.yaml may carry.
 var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
+
+// dateLayoutProbes are two times differing in every field a Go layout token
+// can render — year, month, day, hour, minute, second, fractional second,
+// weekday and zone (one UTC, one a fixed non-UTC zone) — and neither carrying
+// Go's reference values (no year 2006, no month 1 day 2, no 15:04:05).
+var (
+	dateLayoutProbeUTC    = time.Date(1987, 3, 4, 1, 23, 45, 678901000, time.UTC)
+	dateLayoutProbeOffset = time.Date(2021, 11, 9, 12, 34, 56, 789012000, time.FixedZone("UTC-7", -7*60*60))
+)
+
+// hasDateLayout reports whether layout holds at least one Go date-format
+// element. A layout with no element prints as it stands for every time
+// ("YYYY-MM-DD" prints "YYYY-MM-DD"), so it fails the probe equality for
+// BOTH probes; a layout with any element renders some part of at least one
+// probe time and differs from its literal. Time-only layouts such as "3:04PM"
+// hold an element (they print a real time) and are kept.
+func hasDateLayout(layout string) bool {
+	return dateLayoutProbeUTC.Format(layout) != layout ||
+		dateLayoutProbeOffset.Format(layout) != layout
+}
 
 // secretPatterns are scanned against raw YAML bytes before parsing.
 var secretPatterns = []struct {

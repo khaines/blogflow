@@ -148,6 +148,7 @@ functions:
 | Function      | Signature                            | Description                                |
 |---------------|--------------------------------------|--------------------------------------------|
 | `formatDate`  | `(t time.Time, layout string) string` | Format a time value using a Go time layout string. |
+| `displayDate` | `(t time.Time) string`                | Format a date as visitors see it: the layout in `content.date_format` ([Date Format](content-authoring.md#date-format)). |
 | `now`         | `() time.Time`                       | Returns the current time.                  |
 | `lower`       | `(s string) string`                  | Convert string to lowercase.               |
 | `upper`       | `(s string) string`                  | Convert string to uppercase.               |
@@ -164,9 +165,9 @@ functions:
 ### Usage Examples
 
 ```html
-<!-- Format a post date -->
+<!-- Show a post date as visitors see it (content.date_format) -->
 <time datetime="{{ formatDate .Date "2006-01-02" }}">
-  {{ formatDate .Date "January 2, 2006" }}
+  {{ displayDate .Date }}
 </time>
 
 <!-- Show reading time (readingTime always returns at least 1) -->

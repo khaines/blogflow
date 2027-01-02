@@ -77,14 +77,36 @@ Dates in front matter accept:
 - **Full RFC 3339**: `2026-03-20T14:30:00Z`
 - **With timezone**: `2026-03-20T14:30:00-07:00`
 
-The built-in templates show dates as `January 2, 2006`. The setting
-`content.date_format` has no effect yet (#509). To change the format, copy
-`post-meta.html` and `search-result.html` from
-[`defaults/templates/partials/`](../defaults/templates/partials/) to
-`templates/partials/` in your [theme](theme-development.md). In both files,
-replace `"January 2, 2006"` by the same date in your format, for example
-`"2 January 2006"`. Do not change `"2006-01-02"`, which is for browsers.
-BlogFlow v0.5.0 and older do not start with these copies: see
+The setting `content.date_format` sets the format of the dates visitors see on post pages,
+list pages (home `/`, `/page/{page}`, `/posts` and tag pages `/tags/{tag}`) and search
+results in the built-in templates. The value is a Go time layout, not a pattern such as
+`YYYY-MM-DD`: a layout is written with Go's reference time. The default is `January 2, 2006`;
+`2 January 2006` and `2006-01-02` are other valid layouts. A reload applies a changed value;
+no restart is needed.
+
+A value that has no date layout, such as `YYYY-MM-DD` or `%Y-%m-%d`, is never printed as it
+stands: the built-in templates print the default layout, and BlogFlow logs one WARN at the
+start and at each reload while such a value stands, naming `content.date_format`
+(`content.date_format has no date layout, so the default layout is used`).
+
+The `datetime` attribute of the `<time>` element, the feeds and the sitemap keep their fixed
+machine-readable formats — `2006-01-02` for the attribute and the sitemap's lastmod, RFC 3339
+for the Atom feed and RFC 1123 with a numeric time zone for RSS — because readers and search
+engines parse them; `content.date_format` does not change them.
+
+To write the layout in the partials instead of the setting, copy `post-meta.html` and
+`search-result.html` from [`defaults/templates/partials/`](../defaults/templates/partials/) to
+`templates/partials/` in your [theme](theme-development.md). In both files, replace
+`{{displayDate .Date}}` by the same date written with `.Date.Format` in your layout, for
+example `{{.Date.Format "2 January 2006"}}`. A copy that keeps `{{displayDate .Date}}` follows
+`content.date_format`; a copy that formats `.Date` itself keeps its own layout whatever the
+setting says.
+
+A theme that copies the new `post-meta.html` or `search-result.html` does not start on
+BlogFlow v0.6.0 and older: the template fails to load (the error says `function "displayDate"
+not defined`). Remove such a copy from your theme before you roll back to one of those
+versions. A copy that writes the date with `.Date.Format` also calls `tagURL`, which BlogFlow
+v0.5.0 and older do not have: see
 [Links to Posts, Pages and Tags](theme-development.md#links-to-posts-pages-and-tags).
 
 ### Tags and Categories
@@ -574,7 +596,7 @@ content:
   posts_dir: "posts"                 # string — relative path to posts directory
   pages_dir: "pages"                 # string — relative path to pages directory
   posts_per_page: 10                 # int    — posts per listing page (1–100)
-  date_format: "January 2, 2006"    # string — no effect yet (#509)
+  date_format: "January 2, 2006"    # string — Go time layout for the dates visitors see (see Date Format)
   summary_length: 200               # int    — auto-summary character count (50–1000)
 
 # ─── Server ───────────────────────────────────────────────────
@@ -646,9 +668,6 @@ names them in the log line `settings without effect ignored`.
 | `content.media_dir` | Remove it. Put images in `static/media/`. |
 | `theme.name` | Remove it. |
 | `theme.path` | Remove it. To use your own theme, start BlogFlow with `--theme <directory>`. |
-
-`content.date_format` has no effect yet either, but you can keep it: see
-[Date Format](#date-format).
 
 BlogFlow 0.6.0 and older check the values and do not start with one that they
 refuse, such as an absolute `theme.path`. Remove the settings before you go back

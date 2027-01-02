@@ -196,7 +196,15 @@ func main() {
 	logger.Info("content scanned", "posts", len(idx.Posts), "pages", len(idx.Pages))
 
 	// 4. Initialize theme engine
-	themeEngine, err := theme.NewEngine(contentOverlay)
+	themeEngine, err := theme.NewEngine(contentOverlay, theme.WithDateLayout(func() string {
+		// Read the loader's current snapshot at render time, not at start:
+		// there is no CLI flag for content.date_format (flag overrides copy
+		// only Server.Port and the repo fields), so the loader's snapshot is
+		// the only source, and a reload publishes a new one that the next
+		// render picks up. If a flag is ever added, this wiring moves to
+		// deps.LoadConfig().
+		return cfgLoader.Get().Content.DateFormat
+	}))
 	if err != nil {
 		logger.Error("failed to initialize theme engine", "error", err)
 		os.Exit(1)

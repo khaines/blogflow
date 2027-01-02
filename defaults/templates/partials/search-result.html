@@ -8,7 +8,7 @@
 <article class="search-result-item">
     <h2 class="search-result-title"><a href="{{.URL}}">{{.Title}}</a></h2>
     <div class="post-meta">
-        <time datetime="{{.Date.Format "2006-01-02"}}">{{.Date.Format "January 2, 2006"}}</time>
+        <time datetime="{{.Date.Format "2006-01-02"}}">{{displayDate .Date}}</time>
     </div>
     {{if .Excerpt}}<p class="search-result-excerpt">{{.Excerpt}}</p>{{end}}
     {{if .Tags}}
