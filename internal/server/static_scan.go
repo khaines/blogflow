@@ -157,7 +157,7 @@ func (s *StaticScanner) walk(r *staticScanRun) {
 			continue
 		}
 
-		mount := isAtomicWriterMount(entries)
+		mount := overlayfs.IsAtomicWriterMount(entries)
 		stop := false
 		for _, entry := range entries {
 			r.visited++
@@ -201,22 +201,6 @@ func (s *StaticScanner) walk(r *staticScanRun) {
 			return
 		}
 	}
-}
-
-// isAtomicWriterMount reports whether a listing is a Kubernetes atomic-writer
-// mount, which is what carries ..data as a symlink. A symlink named ..data
-// anywhere in the merged listing counts as a mount. So a hand-made ..data link,
-// or a real ..data or ..<timestamp> directory in a lower layer beside a mount, is
-// skipped and not reported. A committed real directory named ..data in a listing
-// with no ..data link is content, and is reported like any other hidden
-// directory.
-func isAtomicWriterMount(entries []fs.DirEntry) bool {
-	for _, entry := range entries {
-		if entry.Name() == "..data" && entry.Type()&fs.ModeSymlink != 0 {
-			return true
-		}
-	}
-	return false
 }
 
 // classify reports one non-directory entry.

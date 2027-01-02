@@ -2469,6 +2469,39 @@ the next delivery or file change; a restart also reads the content again. Until 
 a running site keeps its previous
 content, including posts that you have just removed.
 
+A linked directory below the posts or pages directory is **not** a skip: it is
+not counted in `blogflow_content_scan_skipped_files`, the five reasons above
+are unchanged, and the alert above does not fire for it — the alert is for
+files. BlogFlow logs it as `skipping linked directory`, and every `content
+scan completed` line carries `linked_dirs_skipped`, zeros included:
+
+```
+level=WARN msg="skipping linked directory" path=posts/linked
+level=INFO msg="content scan completed" … linked_dirs_skipped=1
+```
+
+To list them:
+
+```bash
+# Kubernetes (add -n <namespace>; the examples/k8s manifests use -n blogflow)
+kubectl logs deployment/blogflow -c blogflow | grep -e 'skipping linked directory' -e 'content scan completed'
+
+# Docker Compose
+docker compose logs blogflow | grep -e 'skipping linked directory' -e 'content scan completed'
+```
+
+Read the last scan in the output. `linked_dirs_skipped=0` on its `content scan
+completed` line means no linked directory was skipped. **No output does not
+mean that**: the process may be an older version (its `content scan completed`
+lines carry no `linked_dirs_skipped`), or its log may have rotated. Restart it
+to scan again. The line repeats on every scan while the link points at a
+directory. A directory whose name starts with `..` is left out without a log
+line — Kubernetes creates such names for ConfigMap and Secret mounts — and a
+link whose name ends in `.md` is handled as a file instead: a link that leads
+to a directory is a `skipping file`. The fix is a copy of the directory, which
+works in v0.5.0 and 0.6.0 too: see [Content directory
+structure](content-authoring.md#3-content-directory-structure).
+
 Valid drafts and files with no front matter block are not counted. A draft is
 counted if its front matter is refused, and any `.md` file in the posts or pages
 directory is counted if it is over the file cap or cannot be read. The skip

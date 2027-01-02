@@ -321,13 +321,27 @@ defaults above are conventional. Put images under `static/`.
 > and the rest of the site still publishes. A duplicate slug stops the whole
 > scan: BlogFlow will not start, and a running site keeps its previous content.
 > Run `blogflow --content ./content --dev` before pushing and look for
-> `skipping file` and `blocked link or image destinations`.
+> `skipping file`, `skipping linked directory` and `blocked link or image
+> destinations`.
 
 - Only `.md` files are processed.
 - Posts require both `title` and `date` in front matter.
 - Pages require only `title`.
 - Draft posts (`draft: true`) are excluded from all outputs.
 - Files with no front matter block are left out silently; invalid front matter is logged as `skipping file` and counted.
+- A directory that is a link, below the posts directory and the pages directory
+  (default `posts` and `pages`, set by `content.posts_dir` and
+  `content.pages_dir`), is not read: its files are left out of the site, and
+  BlogFlow logs one `skipping linked directory` line per scan while the link
+  points at a directory. Two names are not logged this way: a directory whose
+  name starts with `..` is left out without a log line (Kubernetes creates such
+  names for ConfigMap and Secret mounts), and a link whose name ends in `.md`
+  is handled as a file, like any `.md` path (so a link that leads to a
+  directory is a `skipping file`). A linked directory is not counted in
+  `blogflow_content_scan_skipped_files`. The fix is a copy of the directory,
+  which works in v0.5.0 and 0.6.0 too. Under `static/`, links are followed
+  under a different rule: see [Static asset
+  rules](deployment-guide.md#static-asset-rules).
 
 **Content indexing**: Posts are indexed into several structures for fast lookups:
 
