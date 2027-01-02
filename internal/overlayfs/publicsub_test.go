@@ -495,3 +495,46 @@ func TestWithoutCacheWrites(t *testing.T) {
 	_ = loud.Close()
 	assertNegCacheContains(t, ofs, "static/css/lower.css", true)
 }
+
+// listingEntry is the fs.DirEntry stub IsAtomicWriterMount's contract test
+// needs: the predicate reads Name and Type alone.
+type listingEntry struct {
+	name string
+	typ  fs.FileMode
+}
+
+func (e listingEntry) Name() string      { return e.name }
+func (e listingEntry) IsDir() bool       { return e.typ.IsDir() }
+func (e listingEntry) Type() fs.FileMode { return e.typ.Type() }
+func (e listingEntry) Info() (fs.FileInfo, error) {
+	return nil, errors.New("listingEntry: Info is not used")
+}
+
+// TestIsAtomicWriterMountContract pins the exported mount predicate the static
+// check and the content scan share, following TestIsDeniedEntryNameContract: a
+// ..data symlink anywhere in the listing is a mount; a real ..data or
+// ..<timestamp> directory beside no link is content.
+func TestIsAtomicWriterMountContract(t *testing.T) {
+	dir, sym, reg := fs.ModeDir, fs.ModeSymlink, fs.FileMode(0)
+	rows := []struct {
+		name    string
+		entries []fs.DirEntry
+		want    bool
+	}{
+		{"empty listing", nil, false},
+		{"only a real ..data directory", []fs.DirEntry{listingEntry{"..data", dir}}, false},
+		{"only a ..<timestamp> directory", []fs.DirEntry{listingEntry{testAtomicTimestamp, dir}}, false},
+		{"..data as a symlink", []fs.DirEntry{listingEntry{"..data", sym}}, true},
+		{"a mount's shape: real timestamp dir and a ..data symlink", []fs.DirEntry{
+			listingEntry{testAtomicTimestamp, dir},
+			listingEntry{"hello.md", reg},
+			listingEntry{"..data", sym},
+		}, true},
+		{"..data as a regular file", []fs.DirEntry{listingEntry{"..data", reg}}, false},
+	}
+	for _, row := range rows {
+		if got := IsAtomicWriterMount(row.entries); got != row.want {
+			t.Errorf("IsAtomicWriterMount(%s) = %v, want %v", row.name, got, row.want)
+		}
+	}
+}

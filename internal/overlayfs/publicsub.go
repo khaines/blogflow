@@ -69,6 +69,25 @@ func IsAtomicWriterName(name string) bool {
 	return name == "..data" || atomicWriterDir.MatchString(name)
 }
 
+// IsAtomicWriterMount reports whether a directory listing is a Kubernetes
+// atomic-writer mount, which is what carries ..data as a symlink. A symlink
+// named ..data anywhere in the listing counts as a mount: the predicate looks
+// at the entry's name and type alone and resolves no target, so a hand-made
+// ..data link, or a real ..data or ..<timestamp> directory in a lower layer
+// beside a mount, counts as a mount too. A committed real directory named
+// ..data in a listing with no ..data link is not a mount: it is content.
+//
+// It is a pure predicate over entries: it opens nothing and adds no door to
+// PublicSub, whose "no other door" contract stays true.
+func IsAtomicWriterMount(entries []fs.DirEntry) bool {
+	for _, entry := range entries {
+		if entry.Name() == "..data" && entry.Type()&fs.ModeSymlink != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // publicSub is the view PublicSub returns.
 type publicSub struct {
 	o       *OverlayFS

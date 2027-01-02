@@ -335,7 +335,7 @@ func TestScan_BlockedLogCarriesNoContent(t *testing.T) {
 	want := []string{
 		`level=INFO msg="content scan started" posts_dir=posts pages_dir=pages best_effort=false`,
 		`level=WARN msg="blocked link or image destinations" path=posts/marks\.md blocked_destinations=9`,
-		`level=INFO msg="content scan completed" posts=1 pages=0 errors_skipped=0 collected_errors=0 blocked_destinations=9 duration=\S+`,
+		`level=INFO msg="content scan completed" posts=1 pages=0 errors_skipped=0 collected_errors=0 blocked_destinations=9 linked_dirs_skipped=0 duration=\S+`,
 	}
 	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
 	if len(lines) != len(want) {

@@ -19,6 +19,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 
+	"github.com/khaines/blogflow/internal/overlayfs"
 	"github.com/khaines/blogflow/internal/urlpath"
 )
 
@@ -174,6 +175,11 @@ func (s *Scanner) ScanContext(ctx context.Context, contentFS fs.FS, opts ...Scan
 // An absent posts or pages directory holds no content, but a file or directory
 // that disappears after the scan found it fails the scan. A linked file is
 // skipped instead.
+// A linked directory below a scan directory is left out and logged as "skipping
+// linked directory", except a name that starts with ".." or ends in ".md" (such
+// a link is handled as a file). An atomic-writer mount is skipped as plumbing
+// at any depth in the walk: a "..<timestamp>" directory is not walked when its
+// parent directory's listing carries a "..data" symlink.
 //
 // Pass WithBestEffort() to collect errors instead of failing fast.
 // In best-effort mode, the partial Index is returned with a nil error;
@@ -203,22 +209,24 @@ func (s *Scanner) Scan(contentFS fs.FS, opts ...ScanOption) (*Index, error) {
 	// actually left out of the index.
 	skips := newSkipCounts()
 
-	var blockedTotal int
+	var blockedTotal, linkedDirsTotal int
 
 	// Posts first: a root seen here and missing at its walk has disappeared.
 	_, postsErr := fs.Stat(contentFS, s.postsDir)
 	_, pagesErr := fs.Stat(contentFS, s.pagesDir)
 
 	// Scan posts
-	blocked, err := s.scanDir(contentFS, s.postsDir, idx, false, cfg.bestEffort, !errors.Is(postsErr, fs.ErrNotExist), skips)
+	blocked, linked, err := s.scanDir(contentFS, s.postsDir, idx, false, cfg.bestEffort, !errors.Is(postsErr, fs.ErrNotExist), skips)
 	blockedTotal += blocked
+	linkedDirsTotal += linked
 	if err != nil {
 		return nil, scanError(false, err)
 	}
 
 	// Scan pages
-	blocked, err = s.scanDir(contentFS, s.pagesDir, idx, true, cfg.bestEffort, !errors.Is(pagesErr, fs.ErrNotExist), skips)
+	blocked, linked, err = s.scanDir(contentFS, s.pagesDir, idx, true, cfg.bestEffort, !errors.Is(pagesErr, fs.ErrNotExist), skips)
 	blockedTotal += blocked
+	linkedDirsTotal += linked
 	if err != nil {
 		return nil, scanError(true, err)
 	}
@@ -271,6 +279,7 @@ func (s *Scanner) Scan(contentFS fs.FS, opts ...ScanOption) (*Index, error) {
 		"errors_skipped", errCount,
 		"collected_errors", len(idx.scanErrors),
 		"blocked_destinations", blockedTotal,
+		"linked_dirs_skipped", linkedDirsTotal,
 		"duration", time.Since(start),
 	)
 
@@ -314,9 +323,19 @@ func scanError(isPage bool, err error) error {
 // in best-effort mode it is collected in idx.scanErrors and the walk continues.
 // existed is false only if dir was absent when the scan started.
 // When bestEffort is true, duplicate slug errors are collected in idx.scanErrors
-// instead of stopping the scan.
-func (s *Scanner) scanDir(contentFS fs.FS, dir string, idx *Index, isPage, bestEffort, existed bool, skips map[string]int) (int, error) {
+// instead of stopping the scan. It returns the count of blocked link and image
+// destinations and of linked directories left out.
+//
+// A linked directory below dir is left out — the walk does not enter it — and
+// logged as "skipping linked directory" with its walk path, except a name that
+// starts with "..", which Kubernetes creates for its ConfigMap and Secret
+// mounts. The mount check runs only inside this walk: a "..data" symlink beside
+// a "..<timestamp>"-named directory suppresses that directory; it cannot
+// publish or read outside the tree, and a "..data" symlink that is itself
+// refused by the overlay still counts as a mount.
+func (s *Scanner) scanDir(contentFS fs.FS, dir string, idx *Index, isPage, bestEffort, existed bool, skips map[string]int) (int, int, error) {
 	blockedTotal := 0
+	linkedDirs := 0
 	err := fs.WalkDir(contentFS, dir, func(filePath string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if d == nil && !existed && errors.Is(err, fs.ErrNotExist) {
@@ -333,9 +352,31 @@ func (s *Scanner) scanDir(contentFS fs.FS, dir string, idx *Index, isPage, bestE
 			return err
 		}
 		if d.IsDir() {
+			// The real ..<timestamp> directory of an atomic-writer mount is
+			// plumbing: the files it holds are linked through ..data and read
+			// under their own names, so walking it too would publish every post
+			// twice. Skip it only when the directory's own listing really is a
+			// mount, so a committed real ..data/ stays content. The check never
+			// runs at the walk root: the content root's listing is outside this
+			// walk, so a scan directory that is itself atomic-writer-named —
+			// only a programmatic caller can configure one — is still walked.
+			if filePath != dir && overlayfs.IsAtomicWriterName(d.Name()) && isAtomicWriterMount(contentFS, path.Dir(filePath)) {
+				return fs.SkipDir
+			}
 			return nil
 		}
 		if !strings.HasSuffix(filePath, ".md") {
+			// A linked directory here is left out without the walk entering it:
+			// log it, except for the names Kubernetes creates for its mounts.
+			// A stat that fails proves nothing — a broken link and a refused
+			// entry stay silent, as they are. A link named *.md keeps the
+			// read-error skip below, whatever it leads to.
+			if d.Type()&fs.ModeSymlink != 0 && !strings.HasPrefix(d.Name(), "..") {
+				if info, statErr := fs.Stat(contentFS, filePath); statErr == nil && info.IsDir() {
+					linkedDirs++
+					s.logger.Warn("skipping linked directory", "path", filePath)
+				}
+			}
 			return nil
 		}
 
@@ -487,7 +528,22 @@ func (s *Scanner) scanDir(contentFS fs.FS, dir string, idx *Index, isPage, bestE
 
 		return nil
 	})
-	return blockedTotal, err
+	return blockedTotal, linkedDirs, err
+}
+
+// isAtomicWriterMount reports whether dir's listing is a Kubernetes atomic-writer
+// mount: overlayfs.IsAtomicWriterMount over one ReadDir of dir. The content scan
+// pays one extra ReadDir per atomic-writer-named directory it meets (two per
+// mount during a Kubernetes switch, while both timestamp directories stand).
+// A listing that cannot be read is treated as not a mount: the walk proceeds as
+// it does for any other directory, and a directory that then disappears fails
+// the scan as it does today.
+func isAtomicWriterMount(contentFS fs.FS, dir string) bool {
+	entries, err := fs.ReadDir(contentFS, dir)
+	if err != nil {
+		return false
+	}
+	return overlayfs.IsAtomicWriterMount(entries)
 }
 
 // dropUnusableTags splits tags into the ones urlpath.UsableTag keeps and the
