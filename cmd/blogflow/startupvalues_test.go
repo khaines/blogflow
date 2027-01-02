@@ -123,6 +123,29 @@ func TestReloadHandler_StartupScopedOpsHost(t *testing.T) {
 	})
 }
 
+// The content scanner keeps the directories and the summary length it was
+// built with, and the /feed.xml route keeps its registration: a reload that
+// changes one of them logs the line once, and a reload that changes only
+// feed.type or feed.items — which a reload does apply — logs nothing. #502
+func TestReloadHandler_StartupScopedContentAndFeed(t *testing.T) {
+	const linePosts = `level=WARN msg="content.posts_dir change ignored until restart — the content scanner is built at startup"`
+	const linePages = `level=WARN msg="content.pages_dir change ignored until restart — the content scanner is built at startup"`
+	const lineSummary = `level=WARN msg="content.summary_length change ignored until restart — the content scanner is built at startup"`
+	const lineFeed = `level=WARN msg="feed.enabled change ignored until restart — the /feed.xml route is fixed at startup"`
+	one := func(f func(*config.Config)) []func(*config.Config) { return []func(*config.Config){f} }
+
+	runStartupRows(t, func(*config.Config) {}, []startupRow{
+		{"posts_dir", nil, one(func(c *config.Config) { c.Content.PostsDir = "articles" }), []string{linePosts + ` running_content.posts_dir=posts config_content.posts_dir=articles`}},
+		{"posts_dir changed away, back and away again", func(c *config.Config) { c.Content.PostsDir = "articles" }, []func(*config.Config){func(c *config.Config) { c.Content.PostsDir = "posts" }, func(c *config.Config) { c.Content.PostsDir = "writing" }}, []string{linePosts + ` running_content.posts_dir=articles config_content.posts_dir=posts`, linePosts + ` running_content.posts_dir=articles config_content.posts_dir=writing`}},
+		{"posts_dir spelled the same", nil, one(func(c *config.Config) { c.Content.PostsDir = "posts/" }), nil},
+		{"pages_dir", nil, one(func(c *config.Config) { c.Content.PagesDir = "about" }), []string{linePages + ` running_content.pages_dir=pages config_content.pages_dir=about`}},
+		{"summary_length", nil, one(func(c *config.Config) { c.Content.SummaryLength = 300 }), []string{lineSummary + ` running_content.summary_length=200 config_content.summary_length=300`}},
+		{"feed.enabled off", nil, one(func(c *config.Config) { c.Feed.Enabled = false }), []string{lineFeed + ` running_feed_enabled=true config_feed_enabled=false`}},
+		{"feed.enabled on", func(c *config.Config) { c.Feed.Enabled = false }, one(func(c *config.Config) { c.Feed.Enabled = true }), []string{lineFeed + ` running_feed_enabled=false config_feed_enabled=true`}},
+		{"feed.type and feed.items only — a reload applies them", nil, one(func(c *config.Config) { c.Feed.Type = "rss"; c.Feed.Items = 50 }), nil},
+	})
+}
+
 // The /static/ route keeps the header value it was built with. #425
 func TestReloadHandler_StartupScopedResourcePolicy(t *testing.T) {
 	const line = `level=WARN msg="server.cross_origin_resource_policy change ignored until restart — the header of /static/ is fixed at startup"`

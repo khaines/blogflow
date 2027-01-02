@@ -65,6 +65,14 @@ type Deps struct {
 	// affordances cannot diverge from whether the /search route is registered.
 	searchEnabled bool
 
+	// feedEnabled is the router-build value of feed.enabled, for the same
+	// reason and the same shape: the /feed.xml route is registered once at
+	// startup, so the feed link in the pages follows this value and not the
+	// reloaded config. feed.type and feed.items are NOT router-build state:
+	// the feed handler reads them from the published config on every request,
+	// so only Enabled is overridden here.
+	feedEnabled bool
+
 	// staticHTML caches the bytes of the static homepage with the key of the
 	// state they were read under. They are served only while that key is the
 	// published one, so bytes read before a publish are never served to a
@@ -202,6 +210,26 @@ func (d *Deps) SetSearchEnabled(v bool) { d.searchEnabled = v }
 
 // SearchEnabled reports whether the /search route is registered.
 func (d *Deps) SearchEnabled() bool { return d.searchEnabled }
+
+// SetFeedEnabled records the router-build value of feed.enabled. Call once
+// during wiring, before serving traffic, beside SetSearchEnabled.
+func (d *Deps) SetFeedEnabled(v bool) { d.feedEnabled = v }
+
+// FeedEnabled reports whether the /feed.xml route is registered.
+func (d *Deps) FeedEnabled() bool { return d.feedEnabled }
+
+// applyRouterState applies the router-build state to the page data before it
+// is rendered: the search affordance when the handler has not set one, and the
+// feed link, which follows the value the router was built with and not the
+// reloaded config (the /feed.xml route is fixed at startup). feed.type and
+// feed.items keep following the published config. data.Feed is a value copy,
+// so setting Enabled does not mutate the shared config.
+func (d *Deps) applyRouterState(data *PageData) {
+	if data.Search == nil {
+		data.Search = &SearchData{Enabled: d.searchEnabled}
+	}
+	data.Feed.Enabled = d.feedEnabled
+}
 
 // LoadSnapshot returns the current content+search snapshot. Safe for concurrent
 // use; the returned snapshot and the maps/slices inside it are immutable.
@@ -702,12 +730,12 @@ func setPageURLs(pag *Pagination, urlFunc func(int) string) {
 
 // renderTemplate renders the named template into a buffer, then writes
 // the response. If rendering fails the client receives a 500 error
-// without any partial content. It injects the global search affordance
-// state (PageData.Search.Enabled) when a handler has not already set it.
+// without any partial content. It applies the router-build state first
+// (applyRouterState): the search affordance state (PageData.Search.Enabled)
+// when a handler has not set it, and the feed link (PageData.Feed.Enabled),
+// which follows the value the router was built with.
 func renderTemplate(w http.ResponseWriter, r *http.Request, deps *Deps, name string, data *PageData, statusCode int) {
-	if data.Search == nil {
-		data.Search = &SearchData{Enabled: deps.searchEnabled}
-	}
+	deps.applyRouterState(data)
 	// A HEAD response carries no body, so the page is not built for it. A
 	// template that parses but fails at execution still answers the success
 	// status: CheckTemplate cannot see it. The error is already handled inside

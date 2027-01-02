@@ -61,6 +61,10 @@ type startupServerConfig struct {
 	cloneDepth     int
 	sparseDirs     string
 	pollInterval   string // parsed: 5m and 300s are one value
+	postsDir       string // cleaned: posts and posts/ are one value
+	pagesDir       string // cleaned: pages and pages/ are one value
+	summaryLength  int
+	feedEnabled    bool // feed.enabled only: the /feed.xml route is fixed at startup
 }
 
 // startupServerConfigFrom takes those values out of a loaded config.
@@ -84,6 +88,10 @@ func startupServerConfigFrom(cfg *config.Config) startupServerConfig {
 		cloneDepth:     cfg.Sync.CloneDepth,
 		sparseDirs:     canonicalSparseDirs(cfg.Sync.SparseDirs),
 		pollInterval:   canonicalInterval(cfg.Sync.PollInterval),
+		postsDir:       path.Clean(cfg.Content.PostsDir),
+		pagesDir:       path.Clean(cfg.Content.PagesDir),
+		summaryLength:  cfg.Content.SummaryLength,
+		feedEnabled:    cfg.Feed.Enabled,
 	}
 }
 
@@ -222,6 +230,14 @@ func warnStartupServerDrift(running startupServerConfig, logger *slog.Logger) fu
 			{"webhook_rate_limit", "sync.webhook.rate_limit change ignored until restart — webhook settings are fixed at startup", running.webhook.rateLimit, next.webhook.rateLimit},
 			{"webhook_max_body_size", "sync.webhook.max_body_size change ignored until restart — webhook settings are fixed at startup", running.webhook.maxBodySize, next.webhook.maxBodySize},
 			{"webhook_secret", "sync.webhook.secret change ignored until restart — the old secret stays valid until then, and deliveries signed with the new one are refused", running.webhook.secret, next.webhook.secret},
+			{"content.posts_dir", "content.posts_dir change ignored until restart — the content scanner is built at startup", running.postsDir, next.postsDir},
+			{"content.pages_dir", "content.pages_dir change ignored until restart — the content scanner is built at startup", running.pagesDir, next.pagesDir},
+			{"content.summary_length", "content.summary_length change ignored until restart — the content scanner is built at startup", running.summaryLength, next.summaryLength},
+			// feed.enabled only: the /feed.xml route is fixed at startup and the
+			// page link follows the router-build value, while feed.type and
+			// feed.items are read from the published config on every feed request
+			// and do change on a reload.
+			{"feed_enabled", "feed.enabled change ignored until restart — the /feed.xml route is fixed at startup", running.feedEnabled, next.feedEnabled},
 		} {
 			if f.configured == f.running {
 				delete(reported, f.name)

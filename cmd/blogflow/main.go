@@ -220,6 +220,9 @@ func main() {
 		deps.Overlay = homepageFS
 	}
 	deps.SetSearchEnabled(cfg.Search.Enabled)
+	// The feed link follows the value the router is built with, like search:
+	// the /feed.xml route is registered once, below, from this same config.
+	deps.SetFeedEnabled(cfg.Feed.Enabled)
 
 	// Build the initial search index (when enabled) and publish the
 	// content+search snapshot atomically. Disabled search leaves the gen-0
@@ -358,28 +361,30 @@ func main() {
 
 	// opsStartCh mirrors opsErrCh only when a separate ops
 	// port is configured.  A nil channel is never selected, so the
-	// readiness select below naturally ignores it when no ops port is set
+	// readiness wait below naturally ignores it when no ops port is set
 	// (where StartOps returns nil immediately).
 	var opsStartCh <-chan error
+	var opsReadyCh <-chan struct{}
 	if cfg.Server.EffectiveOpsPort() > 0 {
 		opsStartCh = opsErrCh
+		opsReadyCh = srv.OpsReady()
 	}
 
-	// Wait for listener to bind or an immediate failure
-	select {
-	case err := <-errCh:
-		logger.Error("server failed to start", "error", err)
-		os.Exit(1)
-	case err := <-opsStartCh:
-		logger.Error("ops server failed to start", "error", err)
-		os.Exit(1)
-	case <-srv.Ready():
-		srv.SetReady(true)
-		logger.Info("server ready")
-	case <-time.After(5 * time.Second):
-		logger.Error("server did not become ready within timeout")
+	// Wait for both listeners to bind before the process reports ready: a
+	// failed ops bind exits 1 through the same path as before, but never
+	// after a "server ready" line. Without an ops port the ops channels are
+	// nil and nothing changes.
+	if err := waitUntilReady(srv.Ready(), opsReadyCh, errCh, opsStartCh, 5*time.Second); err != nil {
+		var failure *startFailure
+		if errors.As(err, &failure) {
+			logger.Error(failure.what.Error(), "error", failure.err)
+			os.Exit(1)
+		}
+		logger.Error(err.Error())
 		os.Exit(1)
 	}
+	srv.SetReady(true)
+	logger.Info("server ready")
 
 	// Wait for both servers to finish (shutdown or error).
 	// Using a select ensures that an ops-server failure (e.g. port
@@ -402,6 +407,103 @@ func main() {
 		}
 	}
 	logger.Info("server stopped")
+}
+
+// Sentinel startup failures of waitUntilReady. The two listener sentinels wrap
+// the listener's own error (which may be nil, as the pre-#508 select logged
+// it); errReadyTimeout carries no error field, as before.
+var (
+	errServerFailed    = errors.New("server failed to start")
+	errOpsServerFailed = errors.New("ops server failed to start")
+	errReadyTimeout    = errors.New("server did not become ready within timeout")
+)
+
+// startFailure is a listener that failed to start: what is the sentinel main
+// logs the message of, and err is the error the listener's channel carried
+// (possibly nil).
+type startFailure struct {
+	what error
+	err  error
+}
+
+func (f *startFailure) Error() string { return f.what.Error() }
+
+// Unwrap returns the sentinel, so errors.Is separates the two listener
+// failures from the timeout.
+func (f *startFailure) Unwrap() error { return f.what }
+
+// bindingError is one listener's error channel together with the sentinel a
+// value from it is wrapped in. A zero bindingError has a nil channel, which a
+// select never takes, so a stage that waits on one error channel passes a
+// single element.
+type bindingError struct {
+	sentinel error
+	ch       <-chan error
+}
+
+// waitBinding waits for one listener to bind, sharing the startup deadline.
+// It returns nil when ready closes, the first sentinel-wrapped value any of
+// errs delivers (a nil value included, as the pre-#508 select treated it), or
+// errReadyTimeout when deadline fires first. waitUntilReady calls it twice —
+// once for the public listener, once for the ops listener — with the same
+// deadline, so the two stages cannot drift into different time budgets. #508
+func waitBinding(ready <-chan struct{}, errs []bindingError, deadline <-chan time.Time) error {
+	if len(errs) == 1 {
+		select {
+		case <-ready:
+			return nil
+		case <-deadline:
+			return errReadyTimeout
+		case err := <-errs[0].ch:
+			return &startFailure{what: errs[0].sentinel, err: err}
+		}
+	}
+	select {
+	case <-ready:
+		return nil
+	case <-deadline:
+		return errReadyTimeout
+	case err := <-errs[0].ch:
+		return &startFailure{what: errs[0].sentinel, err: err}
+	case err := <-errs[1].ch:
+		return &startFailure{what: errs[1].sentinel, err: err}
+	}
+}
+
+// waitUntilReady blocks until both configured listeners are bound, one fails
+// to start, or timeout elapses — one shared deadline for the whole wait.
+// "server ready" is reported only when it returns nil: with an ops port set,
+// the ops listener must be bound (or its failure seen) before the process
+// reports ready, so a restart loop can never log ready for a process whose
+// ops port failed to bind. #508
+//
+// publicErr and opsErr carry the listeners' own errors (buffered, cap 1); a
+// value from either channel in the startup window is a failure, as the
+// pre-#508 select treated it, including nil. opsReady and opsErr are nil when
+// no ops port is configured: the wait then ends when the public listener is
+// bound, exactly as before. Both stages are waitBinding, so the ops listener's
+// error branch — the real-world ordering where the public listener binds first
+// and the ops bind fails a moment later — is the same code the readiness tests
+// pin.
+func waitUntilReady(publicReady, opsReady <-chan struct{}, publicErr, opsErr <-chan error, timeout time.Duration) error {
+	deadline := time.After(timeout)
+	// Stage 1: the public listener. An ops bind failure that arrives now is
+	// caught here too, exactly as the single pre-#508 select caught it.
+	if err := waitBinding(publicReady, []bindingError{
+		{errServerFailed, publicErr},
+		{errOpsServerFailed, opsErr},
+	}, deadline); err != nil {
+		return err
+	}
+	if opsReady == nil && opsErr == nil {
+		return nil // no ops port: the public listener alone is what waits
+	}
+	// Stage 2: the public listener is bound; wait for the ops listener on the
+	// same deadline. This is the ordering #508 is about: a failed ops bind is
+	// seen before the process reports ready, never after.
+	return waitBinding(opsReady, []bindingError{
+		{errOpsServerFailed, opsErr},
+	}, deadline)
 }
 
 // contentOverlay builds the content overlay: the theme, content and config

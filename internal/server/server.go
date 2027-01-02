@@ -32,14 +32,17 @@ type ContentChecker interface {
 
 // Server is the BlogFlow HTTP server.
 type Server struct {
-	httpServer     *http.Server
-	opsServer      *http.Server // ops/observability listener; nil when no ops port is configured
-	mux            *http.ServeMux
-	config         *config.Config
-	logger         *slog.Logger
-	ready          atomic.Bool
-	readyCh        chan struct{}
-	readyOnce      sync.Once
+	httpServer *http.Server
+	opsServer  *http.Server // ops/observability listener; nil when no ops port is configured
+	mux        *http.ServeMux
+	config     *config.Config
+	logger     *slog.Logger
+	ready      atomic.Bool
+	readyCh    chan struct{}
+	readyOnce  sync.Once
+	// opsReadyCh is closed once the ops listener is bound; see OpsReady.
+	opsReadyCh     chan struct{}
+	opsReadyOnce   sync.Once
 	ipResolver     *ClientIPResolver
 	strictCSP      string // Content-Security-Policy sent by securityHeadersMiddleware
 	hsts           string // Strict-Transport-Security sent by it; "" sends none
@@ -73,6 +76,7 @@ func New(cfg *config.Config, logger *slog.Logger) *Server {
 		config:     cfg,
 		logger:     logger,
 		readyCh:    make(chan struct{}),
+		opsReadyCh: make(chan struct{}),
 		ipResolver: ipResolver,
 		// The strict policy never changes for the life of the process (it is
 		// built from the startup config), so build it once instead of joining
@@ -332,6 +336,14 @@ func (s *Server) Ready() <-chan struct{} {
 	return s.readyCh
 }
 
+// OpsReady returns a channel that is closed once the ops listener is bound.
+// It stays open when no ops port is configured (StartOps returns without
+// binding) and stays open after a failed ops bind, so a caller that waits on
+// it alongside the ops error channel sees the failure there instead. #508
+func (s *Server) OpsReady() <-chan struct{} {
+	return s.opsReadyCh
+}
+
 // Start begins serving HTTP. Blocks until the server stops.
 func (s *Server) Start() error {
 	addr := s.httpServer.Addr
@@ -404,6 +416,11 @@ func (s *Server) StartOps() error {
 	if err != nil {
 		return fmt.Errorf("ops server: %w", err)
 	}
+	// Closed only after the listener is bound: a failed bind above returns
+	// first, and the caller learns of it through the error, not through this
+	// channel. A second Once guards a second StartOps call; a double close
+	// panics. #508
+	s.opsReadyOnce.Do(func() { close(s.opsReadyCh) })
 	s.logger.Info("ops server listening", "addr", ln.Addr().String())
 	if err := s.opsServer.Serve(ln); err != nil && err != http.ErrServerClosed {
 		return fmt.Errorf("ops server: %w", err)

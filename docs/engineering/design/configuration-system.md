@@ -228,12 +228,12 @@ type AuthorConfig struct {
 }
 
 type ContentConfig struct {
-    PostsDir      string `yaml:"posts_dir"       validate:"required,relpath"`
-    PagesDir      string `yaml:"pages_dir"       validate:"required,relpath"`
+    PostsDir      string `yaml:"posts_dir"       validate:"required,relpath"`  // restart-scoped
+    PagesDir      string `yaml:"pages_dir"       validate:"required,relpath"`  // restart-scoped
     MediaDir      retired `yaml:"media_dir"`
     PostsPerPage  int    `yaml:"posts_per_page"  validate:"required,min=1,max=100"`
     DateFormat    string `yaml:"date_format"     validate:"required"`
-    SummaryLength int    `yaml:"summary_length"  validate:"required,min=50,max=1000"`
+    SummaryLength int    `yaml:"summary_length"  validate:"required,min=50,max=1000"`  // restart-scoped
 }
 
 type ThemeConfig struct {
@@ -526,8 +526,8 @@ Environment variables use a `BLOGFLOW_` prefix with underscore-separated paths f
 | `sync.sparse_dirs` | `BLOGFLOW_SYNC_SPARSE_DIRS` | `BLOGFLOW_SYNC_SPARSE_DIRS="posts,pages"` |
 | `sync.clone_depth` | `BLOGFLOW_SYNC_CLONE_DEPTH` | `BLOGFLOW_SYNC_CLONE_DEPTH=10` |
 | `feed.type` | `BLOGFLOW_FEED_TYPE` | `BLOGFLOW_FEED_TYPE=rss` |
-| `content.posts_dir` | `BLOGFLOW_CONTENT_POSTS_DIR` | `BLOGFLOW_CONTENT_POSTS_DIR=posts` |
-| `content.pages_dir` | `BLOGFLOW_CONTENT_PAGES_DIR` | `BLOGFLOW_CONTENT_PAGES_DIR=pages` |
+| `content.posts_dir` (restart-scoped) | `BLOGFLOW_CONTENT_POSTS_DIR` | `BLOGFLOW_CONTENT_POSTS_DIR=posts` |
+| `content.pages_dir` (restart-scoped) | `BLOGFLOW_CONTENT_PAGES_DIR` | `BLOGFLOW_CONTENT_PAGES_DIR=pages` |
 | N/A (`yaml:"-"`) | `BLOGFLOW_WEBHOOK_SECRET`, or `BLOGFLOW_WEBHOOK_SECRET_FILE` | `BLOGFLOW_WEBHOOK_SECRET=whsec_abc123` |
 
 Git authentication environment variables used directly by `internal/gitops` are outside the configuration override `envMap` and are not listed here.
@@ -570,7 +570,7 @@ An empty variable is in one of three classes. **Unset** (`site.yaml` or the defa
 
 > **Restart-scoped sync fields.** `sync.repo`, `sync.branch` and `sync.allow_insecure_repo` are validated through the ordinary reload path, and the handlers do pick up new values, but the sync path captures the target at startup: the bootstrap clone in `cmd/blogflow/bootstrap.go` and the strategy's pull target are fixed for the life of the process. A reload that changes `sync.repo` or `sync.branch` logs `sync.repo change ignored until restart` (or the `sync.branch` twin) once per distinct configured value, and only when a restart would actually apply the change — a value supplied by `--content-repo` or `--content-branch` still wins after a restart, so a differing file value is not reported. While the process is still pulling an unencrypted or local repository, every successful reload also logs the `insecure content repository` WARN, keyed on the running target and not on the reloaded opt-in, because the opt-in cannot take effect until a restart either. Dropping the opt-in while `site.yaml` still names an unencrypted repository makes the reload fail validation: the old configuration stays active and `config reload failed` is logged. `sync.poll_interval` is read at startup too: where the interval runs, a reload that changes it logs `sync.poll_interval change ignored until restart`. Treat all of these as restart-scoped, like `search.enabled` (`001-full-text-search.md`), and never document a restart as optional for them. Tracking: #379.
 
-> **Listeners, HSTS and the git puller.** A reload that changes `server.port`, `server.ops_port`, `server.ops_host`, `sync.clone_depth` or `sync.sparse_dirs` logs `<setting> change ignored until restart`, and one that would change the `Strict-Transport-Security` header (from `server.tls_terminated` and `server.hsts_max_age`) logs `Strict-Transport-Security change ignored until restart`. Not reported: `server.port` when `--port` is set, `server.hsts_max_age` without `server.tls_terminated`, `metrics_port` renamed to `ops_port` with the same number, the same `sparse_dirs` entries in another order or spelling, another spelling of the same `ops_host`, `::` in place of no value, and `ops_host` when the ops port itself is added or removed (the `server.ops_port` line reports that), and the two `sync` values when the process started without a repository. A changed `server.cross_origin_resource_policy` logs the same kind of line.
+> **Listeners, HSTS and the git puller.** A reload that changes `server.port`, `server.ops_port`, `server.ops_host`, `sync.clone_depth` or `sync.sparse_dirs` logs `<setting> change ignored until restart`, and one that would change the `Strict-Transport-Security` header (from `server.tls_terminated` and `server.hsts_max_age`) logs `Strict-Transport-Security change ignored until restart`. A reload that changes `content.posts_dir`, `content.pages_dir` or `content.summary_length` logs the same kind of line (the content scanner is built at startup), and one that changes `feed.enabled` logs `feed.enabled change ignored until restart — the /feed.xml route is fixed at startup` (the page feed link follows the value the router was built with; `feed.type` and `feed.items` do change on a reload and log nothing). Not reported: `server.port` when `--port` is set, `server.hsts_max_age` without `server.tls_terminated`, `metrics_port` renamed to `ops_port` with the same number, the same `sparse_dirs` entries in another order or spelling, another spelling of the same `ops_host`, `::` in place of no value, `ops_host` when the ops port itself is added or removed (the `server.ops_port` line reports that), the two `sync` values when the process started without a repository, `content.posts_dir` or `content.pages_dir` when only the trailing slash differs (the comparison cleans both), and a reload that changes only `feed.type` or `feed.items`. A changed `server.cross_origin_resource_policy` logs the same kind of line.
 
 > **Reload rate contract**: the active sync strategy decides when the configuration is read again, and the loader adds no interval of its own. The watch strategy waits for 500 ms without a further change; the poll and webhook strategies reload on their worker when a pull changed content or an earlier attempt failed. A delivery starts a webhook pull, at least 10 s after the start of the one before; with `sync.poll_interval`, either strategy also pulls when that time has passed since the end of its last pull ([guide](../../deployment-guide.md#webhook-with-poll_interval)). Without a puller, the webhook strategy reloads once per accepted delivery, bounded by `sync.webhook.rate_limit` per client address; the sidecar strategy has its own contract (`overlay-filesystem.md`). The loader serialises reloads, so two callers cannot parse and swap at once, but it does not merge them: each call that arrives is served in turn.
 
@@ -655,19 +655,20 @@ If any pattern is detected, config loading fails with a `SecretInYAMLError` dire
 | 30 | Server timeout below the floor | `read_timeout: "200ms"` | `server.read_timeout: must be at least 1s (got 200ms)`; startup exits 1, or a reload keeps the running config |
 | 31 | Server timeouts changed on reload | `site.yaml` changes `idle_timeout` | Reload succeeds and `Get()` returns the new value, but both listeners keep the startup value. One WARN per changed field: `server.idle_timeout change ignored until restart` |
 | 32 | Empty env var for a CSP list | `BLOGFLOW_SERVER_CSP_IMG_SRC=` | Error `env var BLOGFLOW_SERVER_CSP_IMG_SRC is set but lists no sources`; startup exits 1 |
-| 33 | Webhook path that the public listener answers with 404 | `sync.webhook.path: /metrics` (or `/metrics/`, `//metrics`, `/%6Detrics`), `/healthz`, `/readyz` or `/readyz/content`, with `sync.strategy: webhook` | `/metrics` is refused whatever `metrics_public` is: `sync.webhook.path: must not be /metrics, which is reserved for metrics; use another path, for example /api/webhook, and change the webhook URL at your Git provider too`. The three health paths are refused only with `server.private_health: true`: startup exits 1, and a reload keeps the running configuration. With `false` they load. `/metrics-hook`, `/metrics/hook` and `/api/metrics` load; so does `/metrics` with `sync.strategy: watch` |
+| 33 | Webhook path that the public listener answers with 404 | `sync.webhook.path: /metrics` (or `/metrics/`, `//metrics`, `/%6Detrics`), `/healthz`, `/readyz` or `/readyz/content`, with `sync.strategy: webhook` | `/metrics` is refused whatever `metrics_public` is: `sync.webhook.path: must not be /metrics, which is reserved for metrics; use another path, for example /api/webhook, and change the webhook URL at your Git provider too`. The three health paths are refused only with `server.private_health: true`: startup exits 1, and a reload keeps the running configuration. With `false` they load. `/metrics-hook`, `/metrics/hook` and `/api/metrics` load; so does `/metrics` with `sync.strategy: watch`. The same refusal applies to a path outside the allowed form (row 46), and the operator-facing rule and examples live in the [deployment guide](../../deployment-guide.md#private-health--isolate-probes-from-public-traffic), under the webhook-path paragraph |
 | 34 | Request ID and trace headers from an unlisted peer | A peer outside server.trusted_proxy_cidrs sends X-Request-Id, traceparent, tracestate and baggage | None of the sent values reaches a handler. The response, the access log and the request header carry one new UUID v4. The span is a new root with no parent and no link, and the request context holds no baggage |
 | 35 | Trusted proxies changed on reload | site.yaml changes server.trusted_proxy_cidrs | Reload succeeds and Get() returns the new list, but the process keeps trusting the startup list, including a proxy that was removed. One WARN: server.trusted_proxy_cidrs change ignored until restart. A different spelling of the same list (10.0.0.1 and 10.0.0.1/32, order, duplicates) does not warn |
 | 36 | Webhook settings changed on reload | `site.yaml` changes `sync.strategy` or, with the webhook strategy running, any value under `sync.webhook` (path, allowed_events, allowed_ips, branch_filter, rate_limit, max_body_size) | Reload succeeds and Get() returns the new values, but the running webhook handler keeps the ones it was built from. One WARN per changed value, once until the value changes again, and again after a value returns to the running one and changes away again: `sync.strategy change ignored until restart`, `sync.webhook.allowed_ips change ignored until restart` with no fields, and the twins for the other keys with `running_webhook_…` and `config_webhook_…`. The webhook rows appear only while both the running and the reloaded strategy are webhook; a reloaded configuration that names another strategy gives only the sync.strategy line, and the old webhook settings stay in force. Another spelling of the same address list, another order of the same events, a repeated event and `max_body_size: 0` against 1048576 do not warn |
 | 37 | Secret file rotated while running | `BLOGFLOW_WEBHOOK_SECRET_FILE` names a file whose contents were replaced | Reload succeeds and Get() returns the new secret, but the running handler keeps the old one: deliveries signed with the old secret are still `200` and deliveries signed with the new one are `401` until the process restarts. One WARN: `sync.webhook.secret change ignored until restart`, with no value, length or digest. A file that is missing, unreadable or shorter than 32 bytes after trimming fails the whole reload (`config reload failed`), the running configuration and secret stay, and no drift row fires |
 | 38 | Webhook allowlist variable without an address | `sync.strategy: webhook` and `BLOGFLOW_SYNC_WEBHOOK_ALLOWED_IPS=` (or only commas and spaces) | Refused: startup exits 1, and a reload keeps the running configuration |
 | 39 | Costly or unsafe structure | A key that is a list or a mapping, an alias, or too many keys | Return an error, exit code 1; a reload keeps the running configuration |
-| 40 | Port, HSTS or puller setting changed on reload | `site.yaml` changes `server.port`, `server.ops_port`, `server.ops_host`, `server.cross_origin_resource_policy`, `server.tls_terminated`, `server.hsts_max_age`, `sync.clone_depth` or `sync.sparse_dirs` | Reload succeeds, the process keeps the startup value and logs a WARN as described in the note "Listeners, HSTS and the git puller" in [2.6 Dependencies](#26-dependencies) |
+| 40 | Port, HSTS, puller, content or feed setting changed on reload | `site.yaml` changes `server.port`, `server.ops_port`, `server.ops_host`, `server.cross_origin_resource_policy`, `server.tls_terminated`, `server.hsts_max_age`, `sync.clone_depth`, `sync.sparse_dirs`, `content.posts_dir`, `content.pages_dir`, `content.summary_length` or `feed.enabled` | Reload succeeds, the process keeps the startup value and logs a WARN as described in the note "Listeners, HSTS and the git puller" in [2.6 Dependencies](#26-dependencies) |
 | 41 | Ops host variable without an address | `BLOGFLOW_SERVER_OPS_HOST=` (or only spaces) | Refused: startup exits 1, and a reload keeps the running configuration |
 | 42 | A second YAML document | A `site.yaml` holds one YAML document; a file that holds only comments uses the defaults | Refused: the line the decoder reports for that document is named, and none is named when the decoder reports none. A document that is empty (`---` alone, or `~`) is accepted. A second document whose first token is a scanner error is refused by the first-document parse as `not valid YAML near line N`. Startup exits 1, and a reload keeps the running configuration. The error holds no value of the file. The messages and the empty exception are in §5.4 and in `TestLoad_SiteYAMLErrorsHoldNoValue`. |
 | 43 | A document that is empty | A trailing `---` with nothing after it; `---` and `~` between documents | Not a second document: the settings of the first document load. A null document between the first and a real second does not excuse it: the real second is refused by the rule in row 42 |
 | 44 | A file that holds only comments | `site.yaml` holds comments and whitespace only | The defaults apply, as they do for an empty file; the `config file loaded` line is logged |
 | 45 | A file that is not UTF-8 | `site.yaml` saved as UTF-16, with or without a byte order mark, in either byte order; invalid UTF-8; a zero byte | Refused: `site.yaml is not UTF-8, or holds a zero byte: save the file as UTF-8, without a zero byte (a UTF-8 byte order mark is allowed); a UTF-16 file is not read`. A UTF-8 byte order mark is stripped first and still accepted, and the secret scan sees the bytes without it |
+| 46 | Webhook path outside the allowed form | `sync.webhook.path: /hook{x}` (or `//hook`, `/hooks/../blog`, `/hook?a=1`, `/hook%zz`, `/healthz/{$}`, `/{1x}`, `/a/{x}/b`, `/hook+a`, `/wéb`), with `sync.strategy: webhook` | Refused: `sync.webhook.path: must be / or a path of segments of letters, digits, -, _, . and ~, optionally ending in one {name} or {name...} wildcard whose name starts with a letter or _, and may end in one trailing /; use another path, for example /api/webhook, and change the webhook URL at your Git provider too`. Startup exits 1, and a reload keeps the running configuration. The check runs after the reserved-path check, so a path that is both malformed and blocked (for example `//metrics`) keeps the reserved-path message. The operator-facing rule and the upgrade row live in the deployment guide; the guarantee is in §5.3 |
 
 ### 3.3 Integration Test Boundaries
 
@@ -839,6 +840,34 @@ rewrites an http(s) URL that carries userinfo into the same URL without it and
 passes the credential as auth instead; that rewrite never changes the class, and
 the credential refusal has already happened by then, so the two layers cannot
 disagree about a value that is accepted.
+
+**Webhook path guarantee.** `sync.webhook.path` (site.yaml only) is governed by
+one form rule (`webhookPathFormOK`), checked in `config.Validate` after the
+reserved-path check. The allowed shape is `/` or `/` + segments of letters,
+digits, `-`, `_`, `.` and `~` (a whole segment may not be `.` or `..`),
+optionally ending in one `{name}` or `{name...}` wildcard whose name is a valid
+ASCII Go identifier, and at most one trailing `/`. Two consequences follow from
+the shape, and together they are the guarantee:
+
+- **W1 — one string, three viewers.** An accepted value contains no `%` and no
+  `?` and no empty or `.`/`..` segment, so `url.PathUnescape` and `path.Clean`
+  are the identity on it (modulo one trailing `/`, which `webhookPathAsGuardSees`
+  drops and the router keeps as a subtree). The validator, the public-path guard
+  and the router's pattern parser therefore all see the same string; there is no
+  decode step that could make one of them route a delivery somewhere another
+  refuses or panics on.
+- **W2 — accepted means registerable and deliverable.** Every accepted shape is
+  a pattern the router parses without panicking (no unclean path, no malformed
+  or non-final wildcard, no wildcard name the parser rejects), and a delivery to
+  the configured path reaches the webhook handler (no query, no undecodable
+  escape, no `{$}` that matches only a path the guard 404s). The registration
+  test in `internal/server` registers every accepted form through the real
+  `RegisterRoutes`; the refused forms are refused by `Validate`, so a refused
+  value never reaches registration.
+
+The operator-facing rule, its examples and the upgrade row live in the
+deployment guide (row 46 above points there); this section holds the contract
+and the guarantee, not the operator prose.
 
 **Saved-origin rule.** A checkout's `.git/config` holds the URL it was cloned from,
 and older versions fetch from that URL and not from the configured one. Before the

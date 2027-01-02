@@ -1109,6 +1109,13 @@ func TestMetricsNotOnMainPort_DefaultIsCheap404(t *testing.T) {
 // A webhook path that the guard blocks can never receive a delivery, so the
 // validator refuses it. One list of paths drives both: Validate, and a request
 // to the running guard. /metrics is refused even when it is published. #355 #424
+//
+// Since #503 the validator refuses a superset of the guard's list: three rows
+// below are also invalid in FORM (an empty segment, a percent-encoded letter,
+// a percent-encoded slash), so the router cannot register them or deliver to
+// them even when the guard lets them through — the form rule refuses them
+// whatever the flags are, and the request branch of those rows runs on the
+// substituted /api/webhook.
 func TestWebhookPath_GuardAndValidatorShareOneList(t *testing.T) {
 	const metrics, health, free = "metrics", "health", "free"
 	paths := map[string]string{
@@ -1118,10 +1125,13 @@ func TestWebhookPath_GuardAndValidatorShareOneList(t *testing.T) {
 		"/api/webhook": free, "/metrics-hook": free, "/metrics/hook": free, "/api/metrics": free,
 		"/healthz-hook": free, "/healthz/hook": free,
 	}
+	formInvalid := map[string]bool{
+		"//healthz": true, "/%68ealthz": true, "/readyz%2Fcontent": true,
+	}
 	for _, flags := range []struct{ private, public bool }{{false, false}, {false, true}, {true, false}, {true, true}} {
 		for target, kind := range paths {
 			t.Run(fmt.Sprintf("private=%t public=%t %s", flags.private, flags.public, target), func(t *testing.T) {
-				refused := kind == metrics || kind == health && flags.private
+				refused := kind == metrics || kind == health && flags.private || formInvalid[target]
 				blocked := kind == metrics && !flags.public || kind == health && flags.private
 
 				cfg := defaultTestConfig()
