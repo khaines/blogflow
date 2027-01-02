@@ -232,3 +232,38 @@ func TestMainReadyOnlyAfterBothListenersBind(t *testing.T) {
 		}
 	})
 }
+
+// TestMainDateFormatWired asserts the #509 acceptance criterion through the
+// real binary: main wires the loader's current content.date_format into the
+// theme engine, so a non-default layout reaches the rendered page. It kills
+// the mutant that drops the WithDateLayout line — an unwired source falls
+// back silently, which is the original defect with no error.
+func TestMainDateFormatWired(t *testing.T) {
+	if testing.Short() {
+		t.Skip("subprocess test")
+	}
+	bin := buildBlogflowBinary(t)
+
+	contentDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(contentDir, "posts"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	post := "---\ntitle: \"a\"\nslug: \"a\"\ndate: 2026-03-30\n---\n\nbody\n"
+	if err := os.WriteFile(filepath.Join(contentDir, "posts", "a.md"), []byte(post), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgDir := t.TempDir()
+	writeSiteYAML(t, cfgDir, "site:\n  title: \"T\"\n  base_url: \"http://localhost:8080\"\ncontent:\n  date_format: \"2006-01-02\"\n")
+	port := strconv.Itoa(freePort(t))
+	_, out, waiter := startBlogflowMain(t, bin, cfgDir, contentDir, port)
+	waitForServerReady(t, out, waiter)
+
+	body := bodyOf(t, "http://127.0.0.1:"+port+"/posts/a")
+	if !strings.Contains(body, `<time datetime="2026-03-30">2026-03-30</time>`) {
+		t.Errorf("the configured layout does not reach the page:\n%s", body)
+	}
+	if strings.Contains(body, "March 30, 2026") {
+		t.Errorf("the default layout still prints with a non-default setting:\n%s", body)
+	}
+}

@@ -18,7 +18,7 @@ content:
   posts_dir: "posts"
   pages_dir: "pages"
   posts_per_page: 10
-  date_format: "January 2, 2006"  # no effect yet
+  date_format: "January 2, 2006"  # Go time layout for the dates visitors see (see "Date Format" in docs/content-authoring.md)
   summary_length: 200
 
 server:

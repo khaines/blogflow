@@ -12,7 +12,7 @@ import (
 // context they land in.
 func TestLinkFunctions(t *testing.T) {
 	t.Parallel()
-	fm := defaultFuncMap()
+	fm := defaultFuncMap(nil)
 
 	postURL, ok := fm["postURL"].(func(string, ...string) (string, error))
 	if !ok {
@@ -88,7 +88,7 @@ func TestLinkFunctionsInTemplates(t *testing.T) {
 		`{{ range .Tags }}` +
 		`<a href="{{ tagURL . }}">t</a>{{ end }}` +
 		`<meta property="og:url" content="{{ pageURL .Slug .Site.BaseURL }}">`
-	tmpl, err := template.New("t").Funcs(defaultFuncMap()).Parse(src)
+	tmpl, err := template.New("t").Funcs(defaultFuncMap(nil)).Parse(src)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}

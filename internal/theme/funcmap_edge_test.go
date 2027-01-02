@@ -11,7 +11,7 @@ import (
 
 func TestTemplateFunctionEdgeCases(t *testing.T) {
 	t.Parallel()
-	fm := defaultFuncMap()
+	fm := defaultFuncMap(nil)
 	if fm == nil {
 		t.Fatal("defaultFuncMap returned nil")
 	}
@@ -108,7 +108,7 @@ func TestTemplateFunctionEdgeCases(t *testing.T) {
 
 func TestTemplateFuncNilInputs(t *testing.T) {
 	t.Parallel()
-	fm := defaultFuncMap()
+	fm := defaultFuncMap(nil)
 	if fm == nil {
 		t.Fatal("defaultFuncMap returned nil")
 	}
@@ -124,6 +124,8 @@ func TestTemplateFuncNilInputs(t *testing.T) {
 			switch fn := fn.(type) {
 			case func(time.Time, string) string:
 				_ = fn(time.Time{}, "")
+			case func(time.Time) string:
+				_ = fn(time.Time{})
 			case func() time.Time:
 				_ = fn()
 			case func(string) string:
@@ -156,7 +158,7 @@ func TestTemplateFuncNilInputs(t *testing.T) {
 
 func TestURLizeEdgeCases(t *testing.T) {
 	t.Parallel()
-	fm := defaultFuncMap()
+	fm := defaultFuncMap(nil)
 	if fm == nil {
 		t.Fatal("defaultFuncMap returned nil")
 	}
@@ -186,7 +188,7 @@ func TestURLizeEdgeCases(t *testing.T) {
 
 func TestTemplateLongInputEdgeCases(t *testing.T) {
 	t.Parallel()
-	fm := defaultFuncMap()
+	fm := defaultFuncMap(nil)
 	if fm == nil {
 		t.Fatal("defaultFuncMap returned nil")
 	}

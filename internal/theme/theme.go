@@ -45,15 +45,39 @@ type Engine struct {
 	// clone or re-parse (html/template execution is safe for concurrent use as
 	// long as the set is not modified).
 	pages atomic.Pointer[map[string]pageTemplate]
-	funcs template.FuncMap
+	// dateLayout, when set, answers the layout displayDate formats with. It is
+	// read at render time, never cached, and never swapped on a config reload.
+	dateLayout func() string
+	funcs      template.FuncMap
+}
+
+// defaultDateLayout is the layout displayDate falls back to when no layout
+// source is set or the source answers empty. It is a plain literal, kept equal
+// to config.Default().Content.DateFormat by TestDisplayDate_FallbackMatchesConfigDefault.
+const defaultDateLayout = "January 2, 2006"
+
+// EngineOption configures an Engine at construction. The engine is immutable
+// afterwards; an option that needs a changing value takes a getter.
+type EngineOption func(*Engine)
+
+// WithDateLayout sets the source of the layout displayDate uses. The getter is
+// read at render time, not at construction, so a config reload that changes
+// content.date_format applies to the next render without a template re-parse
+// (html/template binds the func map at parse time, so swapping the map is not
+// an option). An engine without this option falls back to defaultDateLayout.
+func WithDateLayout(get func() string) EngineOption {
+	return func(e *Engine) { e.dateLayout = get }
 }
 
 // NewEngine creates a theme engine that reads templates from the given fs.FS.
-func NewEngine(fsys fs.FS) (*Engine, error) {
+func NewEngine(fsys fs.FS, opts ...EngineOption) (*Engine, error) {
 	e := &Engine{
-		fs:    fsys,
-		funcs: defaultFuncMap(),
+		fs: fsys,
 	}
+	for _, opt := range opts {
+		opt(e)
+	}
+	e.funcs = defaultFuncMap(e.dateLayout)
 	if err := e.loadTemplates(); err != nil {
 		return nil, err
 	}
@@ -275,10 +299,24 @@ func (e *Engine) loadTemplates() error {
 	return nil
 }
 
-// defaultFuncMap returns the standard template functions.
-func defaultFuncMap() template.FuncMap {
+// defaultFuncMap returns the standard template functions. The dateLayout
+// source is the one WithDateLayout set, or nil.
+func defaultFuncMap(dateLayout func() string) template.FuncMap {
 	return template.FuncMap{
 		"formatDate": func(t time.Time, layout string) string {
+			return t.Format(layout)
+		},
+		// displayDate formats a date the way visitors see it: the layout in
+		// content.date_format. It returns a plain string; html/template
+		// applies the escaping its own context needs.
+		"displayDate": func(t time.Time) string {
+			layout := ""
+			if dateLayout != nil {
+				layout = dateLayout()
+			}
+			if layout == "" {
+				layout = defaultDateLayout
+			}
 			return t.Format(layout)
 		},
 		"now": func() time.Time {

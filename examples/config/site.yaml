@@ -34,7 +34,7 @@ content:
   posts_dir: "posts"          # Directory for blog posts (relative to content root)
   pages_dir: "pages"          # Directory for static pages (about, contact, etc.)
   posts_per_page: 10          # Number of posts on the index page (1–100)
-  date_format: "January 2, 2006"  # no effect yet
+  date_format: "January 2, 2006"  # Go time layout for the dates visitors see (see "Date Format" in docs/content-authoring.md)
   summary_length: 200         # Characters to extract for post summaries (50–1000)
 
 # ---------------------------------------------------------------------------
