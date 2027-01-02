@@ -29,6 +29,7 @@ func pageDeps(t *testing.T, searchEnabled bool, posts ...*content.Post) *handler
 	idx := searchIndex(posts...)
 	deps := handlers.NewDeps(cfg, idx, eng)
 	deps.SetSearchEnabled(searchEnabled)
+	deps.SetFeedEnabled(cfg.Feed.Enabled) // the default config enables the feed
 	if searchEnabled {
 		si := search.Build(context.Background(), idx, cfg.Search, 1)
 		deps.SetSnapshot(1, idx, si)

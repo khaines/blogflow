@@ -626,6 +626,86 @@ func webhookPathAsGuardSees(configured string) string {
 	return path.Clean(decoded)
 }
 
+// webhookPathFormOK reports whether a configured sync.webhook.path is in the one
+// form the router, the guard and this validator all see as the same string: / or
+// / followed by segments of letters, digits, -, _, . and ~ (a whole segment may
+// not be . or ..), optionally ending in ONE wildcard {name} or {name...} whose
+// name is a valid ASCII Go identifier (a letter or _ first, then letters, digits
+// or _), and at most one trailing /. No percent-encoding, no query, no empty or
+// ./.. segments, no wildcard that is not the last segment: after this rule a
+// value needs no decode and no clean except a trailing /, which webhookPathAsGuardSees
+// drops and the router keeps as a subtree, so the validator, the guard
+// (webhookPathAsGuardSees) and the router all see the same string. #503
+func webhookPathFormOK(p string) bool {
+	if p == "/" {
+		return true
+	}
+	if !strings.HasPrefix(p, "/") {
+		return false // the leading-slash rule reports this first; never reached here
+	}
+	trailing := strings.HasSuffix(p, "/")
+	body := p
+	if trailing {
+		body = body[:len(body)-1] // strip at most one trailing slash
+	}
+	segs := strings.Split(body[1:], "/")
+	for i, seg := range segs {
+		if i == len(segs)-1 && !trailing && webhookPathWildcard(seg) {
+			return true
+		}
+		if !webhookPathPlainSegment(seg) {
+			return false
+		}
+	}
+	return true
+}
+
+// webhookPathPlainSegment reports whether seg is one or more of letters, digits,
+// -, _, . and ~, and not the whole segment . or .. (a clean would move it).
+func webhookPathPlainSegment(seg string) bool {
+	if seg == "" || seg == "." || seg == ".." {
+		return false
+	}
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '-' || c == '_' || c == '.' || c == '~':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// webhookPathWildcard reports whether seg is {name} or {name...} with a name
+// that is a valid ASCII Go identifier: the router's pattern parser refuses any
+// other name with "bad wildcard name", a panic at route registration. {$},
+// {...} and a name with - or a leading digit are therefore refused here. #503
+func webhookPathWildcard(seg string) bool {
+	if len(seg) < 3 || seg[0] != '{' || seg[len(seg)-1] != '}' {
+		return false
+	}
+	name := seg[1 : len(seg)-1]
+	name = strings.TrimSuffix(name, "...")
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == '_':
+		case c >= '0' && c <= '9':
+			if i == 0 {
+				return false // a name may not start with a digit
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // Validate checks a Config for structural and semantic correctness.
 func Validate(cfg *Config) error {
 	var errs []FieldError
@@ -957,6 +1037,17 @@ func Validate(cfg *Config) error {
 				Field:   "sync.webhook.path",
 				Value:   cfg.Sync.Webhook.Path,
 				Message: msg + "; use another path, for example /api/webhook, and change the webhook URL at your Git provider too",
+			})
+		} else if !webhookPathFormOK(cfg.Sync.Webhook.Path) {
+			// Every other shape either panics the router's pattern parser at
+			// registration (an unclean path, a malformed wildcard) or never
+			// receives a delivery (a query, an escape that does not decode, {$}).
+			// The message never echoes the configured value: it can carry control
+			// characters or arbitrary text. #503
+			errs = append(errs, FieldError{
+				Field:   "sync.webhook.path",
+				Value:   cfg.Sync.Webhook.Path,
+				Message: "must be / or a path of segments of letters, digits, -, _, . and ~, optionally ending in one {name} or {name...} wildcard whose name starts with a letter or _, and may end in one trailing /; use another path, for example /api/webhook, and change the webhook URL at your Git provider too",
 			})
 		}
 		if cfg.Sync.Webhook.RateLimit < 1 || cfg.Sync.Webhook.RateLimit > 100 {

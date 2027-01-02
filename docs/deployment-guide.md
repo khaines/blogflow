@@ -376,17 +376,23 @@ password but no username.
   an empty directory, so keep a file in it, such as `docs/.gitkeep`.
 - **The checkout can supply the configuration too.** A `--config` path inside a followed
   link is read from the new checkout on the next reload, so settings that apply on reload
-  (`site.title`, `site.base_url`, `site.homepage`, the feed settings, the search tunables)
+  (`site.title`, `site.base_url`, `site.homepage`, `feed.type` and `feed.items`, the search tunables)
   change without a restart. Settings fixed at startup keep their startup values until the
   process restarts, and a reload logs a warning saying so when they differ: `server.port`,
   `server.ops_port`, `server.ops_host`, `server.metrics_public`, `server.private_health`,
   `server.trusted_proxy_cidrs`, the timeouts, the Content-Security-Policy (`server.csp.*`),
   `server.tls_terminated`, `server.hsts_max_age`, `server.cross_origin_resource_policy`,
-  the sync strategy and its settings, and the webhook settings including its secret. A
-  change to `site.base_url` still does not recompute the Content-Security-Policy header:
+  the sync strategy and its settings, and the webhook settings including its secret.
+  `feed.enabled` is fixed at startup too: the `/feed.xml` route is registered once, and the
+  feed link in the pages follows the value the router was built with, so a reload that
+  changes `feed.enabled` logs `feed.enabled change ignored until restart` until a restart
+  applies it. A change to `site.base_url` still does not recompute the Content-Security-Policy header:
   the policy is composed once at startup, so `upgrade-insecure-requests` does not follow a
-  `site.base_url` change until BlogFlow restarts. `content.posts_dir` and `content.pages_dir`
-  are read once at startup and also need a restart.
+  `site.base_url` change until BlogFlow restarts. `content.posts_dir`, `content.pages_dir` and
+  `content.summary_length` are read once at startup and also need a restart: a reload that
+  changes one logs `content.<name> change ignored until restart` — for example
+  `content.posts_dir change ignored until restart` — and keeps the startup value. A different
+  spelling of the same directory, `posts` against `posts/`, is not a change.
 
 Paths in `site.yaml` start at the directory in `--content`. Write `posts_dir: posts`, not
 `posts_dir: current/posts`.
@@ -2231,6 +2237,8 @@ This protects against denial-of-service floods and readiness-state probing on th
 
 With `sync.strategy: webhook`, do not use one of these three paths as `sync.webhook.path`, not even with extra slashes or percent-encoding. BlogFlow does not start with such a path, because the main port answers these paths with `404`.
 
+`sync.webhook.path` comes only from `site.yaml`. The path must be `/` or `/` followed by segments of letters, digits, `-`, `_`, `.` and `~`, optionally ending in one `{name}` or `{name...}` wildcard whose name starts with a letter or `_`, and may end in one trailing `/`: `/api/webhook`, `/.well-known/security.txt` and `/{x...}` are accepted shapes. With `sync.strategy: webhook`, BlogFlow does not start with any other shape: the validator refuses it when the configuration loads, before the router is built, and a reload that carries such a path is refused and keeps the running settings. That covers a percent-encoded value such as `/hook%2F`, a query such as `/hook?a=1`, an undecodable escape such as `/hook%zz`, `{$}` such as `/healthz/{$}`, a wildcard that is not the last segment such as `/a/{x}/b`, a wildcard name that does not start with a letter or `_` such as `/{1x}`, a segment with braces such as `/hook{x}`, an unclean path (an empty segment, or `.` or `..`), and a segment with a character outside letters, digits, `-`, `_`, `.` and `~` such as `/hook+a`. On v0.5.0 and the current main, a percent-encoded value, a wildcard that is not the last segment, or a segment with a character outside that set such as `/hook+a` or `/wéb`, started and received deliveries; a query, an undecodable escape or `{$}` started but never received one; and an unclean path, a segment with braces such as `/hook{x}`, or a malformed wildcard name such as `/{1x}`, panicked the router's pattern parser at startup. An accepted value needs no decode and no clean except a trailing `/`, which no blocked path ends in: the validator, the public-path guard and the router all see the same string.
+
 | Port | `/healthz` | `/readyz` | `/readyz/content` | `/metrics` |
 |------|-----------|-----------|-------------------|------------|
 | Main (8080) | ❌ 404 | ❌ 404 | ❌ 404 | ❌ 404, unless `metrics_public: true` |
@@ -3590,7 +3598,9 @@ Restart it after a change, and check the `metrics exposure` line in the log. For
 check the address in the line `ops server listening`. A content sync also reloads the config,
 but it does not change which port serves what. A changed `metrics_public`, `private_health`,
 `ops_port` or `ops_host` logs a WARN,
-`server.<name> change ignored until restart`, with the running and the configured value.
+`server.<name> change ignored until restart`, with the running and the configured value. The
+other restart-scoped settings log the same shape under their own names:
+`content.posts_dir`, `content.pages_dir`, `content.summary_length` and `feed.enabled`.
 
 **If your scraper gets no data**
 
@@ -3625,6 +3635,7 @@ every row here that fits:
 | Helm, and the port in `service.opsPort` or `service.metricsPort` is 8080, is the same as `service.port`, or differs from the port that `env` sets | Change it before the upgrade or together with it. If `env` sets a port, use that number. Otherwise choose another free port. Until you do, the new chart does not render. Argo CD and Flux then keep the old version running, with `/metrics` public unless `env` sets an ops port |
 | `sync.webhook.path` is `/metrics`, also with extra slashes | Change it together with the upgrade, for example to `/api/webhook`, and change the URL in your Git provider's webhook settings too. The new version does not start with this path. In Kubernetes, the old version then keeps running. With Docker Compose or without a container, the site is down. If you roll back, keep the new path: v0.5.0 accepts it too. If old settings bring `/metrics` back, change the URL at your Git provider back as well. Otherwise pushes get a 404, and new content does not appear |
 | `sync.webhook.path` is `/healthz`, `/readyz` or `/readyz/content`, also with a slash at the end, and `server.private_health` is on | Change it together with the upgrade, for example to `/api/webhook`, and change the URL in your Git provider's webhook settings too. Versions after 0.6.0 do not start with this path. In Kubernetes, the old version then keeps running. With Docker Compose or without a container, the site is down. If you roll back, keep the new path: older versions accept it too |
+| `sync.webhook.path` is any shape outside the allowed form: a percent-encoded value such as `/hook%2F`, a query such as `/hook?a=1`, an undecodable escape such as `/hook%zz`, `{$}` such as `/healthz/{$}`, a wildcard that is not the last segment, a wildcard name that does not start with a letter or `_` such as `/{1x}`, or a segment with a character outside letters, digits, `-`, `_`, `.` and `~` such as `/hook+a` or `/wéb` | Change it together with the upgrade, for example to `/api/webhook`, and change the URL in your Git provider's webhook settings too. Versions after 0.6.0 do not start with these paths. On v0.5.0 and the current main, a percent-encoded value, a wildcard that is not the last segment, or a segment with a character outside the allowed set (such as `/hook+a` or `/wéb`) started and received deliveries; a query, an undecodable escape or `{$}` started but never received one; and an unclean path, a segment with braces (such as `/hook{x}`) or a malformed wildcard name (such as `/{1x}`) panicked the router's pattern parser at startup. In Kubernetes, the old version then keeps running. With Docker Compose or without a container, the site is down. If you roll back, keep the new path: v0.5.0 accepts it too |
 | You must keep scraping the main port | Set `BLOGFLOW_SERVER_METRICS_PUBLIC=true`, and block `/metrics` for the internet at your proxy or ingress. Do not put `metrics_public` in `site.yaml` before the upgrade: v0.5.0 does not start with it |
 
 1. Choose a port that is free where BlogFlow runs. The examples use 9090, which is also

@@ -265,6 +265,9 @@ func (d *Deps) renderSearch(w http.ResponseWriter, r *http.Request, data *Search
 		Title:  searchTitle(data.Query),
 		Search: data,
 	}
+	// The feed link follows the router-build value, as on every other page
+	// (applyRouterState); feed.type and feed.items keep following the config.
+	d.applyRouterState(pd)
 	// A HEAD response carries no body, so the page is not built for it. A
 	// template that parses but fails at execution still answers the success
 	// status: CheckTemplate cannot see it. The search page never widens its
